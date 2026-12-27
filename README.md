@@ -163,6 +163,19 @@ Automod leaves existing manual blocks under your control. If you remove a block 
 
 Before writing to Bluesky, automod records its intent. If a response is lost, it checks the exact record before claiming ownership or retrying. It checks both the repository revision and the owned record's content ID before removing a block.
 
+### Find a block
+
+Open **Block history** and search for a handle or DID. A handle resolves to its current DID through Bluesky. Use the original DID if the handle has changed hands. **Show all** clears the search. Tracked accounts are sorted by DID and changes are newest first, with 25 rows per page. **Undo this run** still covers the entire run, including accounts outside the search results.
+
+```bash
+./automod history page account=@example.bsky.social
+./automod history page tracked=2
+./automod history page changes=2 through=150
+./automod history page batch=PREVIEW_ID candidates=2
+```
+
+For stable event paging, pass the first response's `changes.total` as `through` on subsequent requests with the same filter. The `newer` count shows how many events arrived since then. Omit `through` to see the latest changes. Tracked accounts and pending candidates always reflect current state. Use `./automod history` for the complete export.
+
 ### Automatic recovery for Block once
 
 The host saves the approved batch in SQLite before responding. You can close the browser or sign out. The worker checks for due jobs at startup and every five seconds, independently of scheduled rule checks. Standalone installations run due jobs on each `tick` or `recover` invocation.
@@ -171,7 +184,7 @@ Open **Block history → Pending batches** to see remaining accounts and retry s
 
 Pausing stops automatic retries after any write in progress. **Discard remaining** leaves existing blocks alone. **Undo this run** covers all attempts. Changing the active rules or list definitions invalidates unfinished previews. Preview alone never queues work.
 
-From the CLI, find the `previewId` in `./automod history` under `interruptedBatches`. Run `./automod rules once PREVIEW_ID` again to resume, or `./automod rules discard PREVIEW_ID` to stop.
+From the CLI, find the `previewId` in `./automod history page` under `interruptedBatches`. Use `./automod history page batch=PREVIEW_ID` to inspect the remaining candidates. Run `./automod rules once PREVIEW_ID` again to resume, or `./automod rules discard PREVIEW_ID` to stop.
 
 ## CLI reference
 
@@ -195,6 +208,7 @@ In standalone mode the examples use the default `rules.json`. To select another 
 | Run active rules now | `./automod apply` |
 | Preview or apply pruning | `./automod plan --prune` or `./automod apply --prune` |
 | View history | `./automod history [DID]` |
+| [Search or page through history](#find-a-block) | `./automod history page [account=HANDLE_OR_DID] [tracked=N] [changes=N] [through=N] [batch=PREVIEW_ID] [candidates=N]` |
 | Keep, release, or clear a hold | `./automod keep DID`, `./automod release DID`, or `./automod resume DID` |
 | Undo a run | `./automod undo RUN_ID` |
 | Pause or resume automatic writes | `./automod pause` or `./automod unpause` |

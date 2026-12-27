@@ -3,6 +3,7 @@ import { didPattern, profiles } from '../pds.mjs';
 import { idPattern } from '../review.mjs';
 import { validListArgs } from '../lists.mjs';
 import { validImportArgs } from '../imports.mjs';
+import { validHistoryArgs } from '../history.mjs';
 
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -75,6 +76,16 @@ export async function api(run, method, url, body) {
       return (await run(did ? ['history', did] : ['history']))[0];
     }
   } else if (method === 'POST') {
+    if (path === '/api/history/page') {
+      // Keep search terms out of URLs and reverse proxy access logs.
+      const options = Object.entries(body);
+      if (!options.every(([, value]) => typeof value === 'string' || Number.isSafeInteger(value))) {
+        throw new RequestError(400, 'Invalid history options.');
+      }
+      const args = ['history', 'page', ...options.map(([key, value]) => key + '=' + value)];
+      if (!validHistoryArgs(args)) throw new RequestError(400, 'Enter a valid history page, handle or DID.');
+      return (await run(args))[0];
+    }
     if (path.startsWith('/api/imports/')) {
       const action = path.slice('/api/imports/'.length);
       let args = ['imports', action];

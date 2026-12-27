@@ -276,6 +276,16 @@ test('dashboard and CLI share private rules, scheduled pause, and block history'
   await request('/api/rules/activate', draft, 409);
   assert.deepEqual(after, plan(run('rules', 'show'))[0]);
   const blocked = await request('/api/history');
+  const found = await request('/api/history/page', { account: '@author.example' });
+  assert.equal(found.subject, automated);
+  assert.deepEqual(found, plan(run('history', 'page', 'account=' + automated))[0]);
+  assert.deepEqual(found.events, blocked.events.filter(event => event.did === automated));
+  assert.deepEqual(found.entries, blocked.entries.filter(entry => entry.did === automated));
+  assert.deepEqual(found.undoableRuns, [blocked.lastRun.id]);
+  for (const query of [{ changes: 0 }, { changes: [1, 2] }, { through: -1 }, { tracked: 1.5 }, { account: '--help' },
+    { candidates: 1 }, { batch: 'bad' }, { '--config': 'other' }, { account: 'https://other.example' }]) {
+    await request('/api/history/page', query, 400);
+  }
   assert.equal(blocked.lastRun.status, 'complete');
   assert.ok(blocked.events.some(event => event.did === automated && event.action === 'blocked' &&
     event.rules[0] === 'Private rule' && event.provenance.evidence[0].post === post &&
@@ -285,6 +295,7 @@ test('dashboard and CLI share private rules, scheduled pause, and block history'
   const remaining = JSON.parse(readFileSync(repositoryPath, 'utf8'));
   assert.deepEqual(Object.keys(remaining.records), [manualUri]);
   const released = await request('/api/history?did=' + automated);
+  assert.deepEqual((await request('/api/history/page', {})).undoableRuns, []);
   assert.equal(released.entries[0].kind, 'held');
   assert.equal(released.events[0].action, 'released');
   assert.deepEqual(released, plan(run('history', automated))[0]);

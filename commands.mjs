@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { didPattern, matches, Pds, profiles, readConfig } from './pds.mjs';
+import { didPattern, matches, Pds, profiles, readConfig, resolveAccount } from './pds.mjs';
+import { pageRange, validHistoryArgs } from './history.mjs';
 import { normalizePolicy, policyOf, revisionOf } from './policy.mjs';
 import { execute, reconcile, recordEvent } from './reconcile.mjs';
 import {
@@ -21,6 +22,7 @@ const usage = `Usage:
   ./automod [--config FILE] tick|recover
   ./automod [--config FILE] pause|unpause
   ./automod [--config FILE] history [DID]
+  ./automod [--config FILE] history page [account=HANDLE_OR_DID] [tracked=N] [changes=N] [through=N] [batch=PREVIEW_ID] [candidates=N]
   ./automod [--config FILE] keep|release|resume DID
   ./automod [--config FILE] undo RUN_ID
   ./automod [--config FILE] submit FILE [LIST]
@@ -135,11 +137,14 @@ function activeConfig(config, state) {
 async function runAccountCommand({ values, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, workerActive }) {
   const [command, argument, input] = positionals;
   const did = config.accountDid;
+  const page = command === 'history' && argument === 'page'
+    ? Object.fromEntries(positionals.slice(2).map(arg => arg.split('='))) : undefined;
+  if (page?.account) page.account = await resolveAccount(page.account);
   const revision = revisionOf(original);
   const includePreviews = command === 'undo' || (command === 'imports' && ['snapshot', 'mirror'].includes(argument)) ||
     (command === 'rules' && ['preview', 'queue', 'once', 'discard', 'activate'].includes(argument));
   const includeEntries = command === 'rules' ? ['preview', 'once'].includes(argument) :
-    !['profiles', 'pause', 'unpause'].includes(command);
+    !page && !['profiles', 'pause', 'unpause'].includes(command);
   const subject = ['history', 'keep', 'resume', 'release'].includes(command) ? argument : undefined;
   const { state, save } = accounts.load(did, { includeEntries, includePreviews, subject });
   const pds = makePds(config);
@@ -321,20 +326,30 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
   }
 
   if (command === 'history') {
-    const entries = Object.entries(state.entries).filter(([did]) => !argument || did === argument);
+    const result = page ? accounts.historyPage(did, page) : {
+      entries: Object.entries(state.entries).map(([did, entry]) => ({ did, ...entry })),
+      events: accounts.history(did, argument),
+    };
+    for (const entry of result.entries) if (entry.key) entry.uri = pds.uri(entry.key);
+    if (page || !argument) {
+      result.interruptedBatches = accounts.interruptedPreviews(did)
+        .filter(preview => preview.editRevision === editRevision)
+        .map(preview => {
+          const batch = { previewId: preview.id, runId: preview.runId, startedAt: preview.startedAt,
+            retryAt: preview.retryAt, suspended: preview.suspended, failures: preview.failures, error: preview.error };
+          if (!page) return { ...batch, remaining: remaining(preview) };
+          const done = accounts.completedSubjects(did, preview.runId);
+          const pending = preview.plan.filter(row => !done.has(row.did));
+          const candidates = pageRange(pending.length, page.batch === preview.id ? page.candidates : 1);
+          return { ...batch, candidates, remaining: page.batch === preview.id
+            ? pending.slice(candidates.start, candidates.end) : undefined };
+        });
+    }
     emit({
       account: state.account,
       paused: state.paused ?? false,
       lastRun: state.lastRun?.status === 'running' && !workerActive ? { ...state.lastRun, status: 'interrupted' } : state.lastRun,
-      entries: entries.map(([did, entry]) => ({
-        did, ...entry, ...(entry.key ? { uri: pds.uri(entry.key) } : {}),
-      })),
-      events: accounts.history(did, argument),
-      interruptedBatches: argument ? undefined : accounts.interruptedPreviews(did)
-        .filter(preview => preview.editRevision === editRevision)
-        .map(preview => ({ previewId: preview.id, runId: preview.runId, startedAt: preview.startedAt,
-          retryAt: preview.retryAt, suspended: preview.suspended, failures: preview.failures,
-          error: preview.error, remaining: remaining(preview) })),
+      ...result,
     });
     return;
   }
@@ -445,7 +460,7 @@ function validInvocation(args, prune) {
   if (command === 'lists') return validListArgs(args);
   if (command === 'imports') return validImportArgs(args);
   if (command === 'profiles') return count >= 2 && count <= 26 && args.slice(1).every(did => didPattern.test(did));
-  if (command === 'history') return count === 1 || (count === 2 && didPattern.test(argument));
+  if (command === 'history') return validHistoryArgs(args);
   if (['keep', 'resume', 'release'].includes(command)) return count === 2 && didPattern.test(argument);
   return ['plan', 'apply', 'tick', 'recover', 'pause', 'unpause'].includes(command) && count === 1;
 }

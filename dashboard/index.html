@@ -167,6 +167,16 @@
         </div>
       </div>
 
+      <form id="history-search" class="panel history-panel">
+        <label for="history-account">Find an account</label>
+        <div class="button-row">
+          <input id="history-account" type="search" placeholder="@handle or DID" maxlength="2048" autocapitalize="none" spellcheck="false">
+          <button type="submit" class="button primary" data-busy>Search</button>
+          <button type="button" class="button secondary" id="history-clear" data-busy hidden>Show all</button>
+        </div>
+        <p id="history-filter" class="detail" role="status"></p>
+      </form>
+
       <div id="batches" class="panel history-panel" hidden>
         <h3>Pending batches</h3>
         <p>Automatic retries check only the original accounts. Discarding leaves existing blocks alone. Changing active rules or lists clears unfinished batches.</p>
@@ -174,7 +184,10 @@
       </div>
 
       <div class="panel history-panel">
-        <h3>Tracked accounts</h3>
+        <div class="section-head">
+          <h3>Tracked accounts</h3>
+          <div class="button-row" id="tracked-pages" tabindex="-1" aria-live="polite"></div>
+        </div>
         <p id="tracked-empty" class="empty" hidden>Tracked accounts will appear after a run.</p>
         <div id="tracked-table" class="table-wrap">
           <table>
@@ -185,7 +198,10 @@
       </div>
 
       <div class="panel history-panel">
-        <h3>Changes</h3>
+        <div class="section-head">
+          <h3>Changes</h3>
+          <div class="button-row" id="changes-pages" tabindex="-1" aria-live="polite"></div>
+        </div>
         <p id="events-empty" class="empty" hidden>There are no recorded changes yet.</p>
         <ol id="events" class="events"></ol>
       </div>

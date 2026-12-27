@@ -6,6 +6,7 @@ import { SubmissionError } from '../submission.mjs';
 import { flowSeconds, sessionSeconds } from './store.mjs';
 import { validListArgs, validListName } from '../lists.mjs';
 import { validImportArgs } from '../imports.mjs';
+import { validHistoryArgs } from '../history.mjs';
 
 const browserCookie = '__Host-automod';
 const flowCookie = '__Host-automod-flow';
@@ -39,7 +40,7 @@ function validRemoteArgs(args, draft) {
   if (command === 'undo') return args.length === 2 && idPattern.test(argument);
   if (command === 'profiles') return args.length >= 2 && args.length <= 26 &&
     args.slice(1).every(did => did.length <= 2048 && didPattern.test(did));
-  if (command === 'history') return args.length === 1 || (args.length === 2 && didPattern.test(argument));
+  if (command === 'history') return validHistoryArgs(args);
   if (['keep', 'release', 'resume'].includes(command)) return args.length === 2 && didPattern.test(argument);
   if (['plan', 'apply'].includes(command)) return args.length === 1 || (args.length === 2 && argument === '--prune');
   return ['tick', 'recover', 'pause', 'unpause', 'connection', 'disconnect'].includes(command) && args.length === 1;

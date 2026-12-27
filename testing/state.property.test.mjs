@@ -121,3 +121,85 @@ test('a failed event insert rolls back the block ownership checkpoint', () => {
     db.close();
   }
 });
+
+test('history pages cover the original changes exactly once while newer events arrive', async () => {
+  await check(fc.property(fc.integer({ min: 1, max: 160 }), fc.boolean(), fc.integer({ min: 1, max: 30 }),
+    (count, filter, extra) => {
+      const db = new DatabaseSync(':memory:');
+      try {
+        const store = accountStore(db);
+        const did = subjects[0];
+        const entries = Object.fromEntries(Array.from({ length: count }, (_, n) => ['did:plc:s' + n, { kind: 'held' }]));
+        const history = Array.from({ length: count }, (_, n) => ({ did: n % 3 ? did : subjects[1], action: 'held', n }));
+        store.importAccount(owner, null, { entries, history });
+        const expected = history.filter(row => !filter || row.did === did).reverse();
+        const options = filter ? { account: did } : {};
+        const first = store.historyPage(owner, options);
+        assert.equal(first.changes.total, expected.length);
+        const seen = [...first.events];
+        for (let changes = 2; changes <= first.changes.pages; changes++) {
+          const { state, save } = store.load(owner, { includeEntries: false });
+          state.history = Array.from({ length: extra }, () => ({ did, action: 'resumed' }));
+          save();
+          const next = store.historyPage(owner, { ...options, changes, through: first.changes.total });
+          assert.equal(next.newer, (changes - 1) * extra);
+          assert.ok(next.events.length <= 25);
+          seen.push(...next.events);
+        }
+        assert.deepEqual(seen, expected);
+        const trackedDids = [];
+        for (let tracked = 1; tracked <= first.tracked.pages; tracked++) {
+          const rows = store.historyPage(owner, { ...options, tracked }).entries;
+          assert.ok(rows.length <= 25);
+          trackedDids.push(...rows.map(entry => entry.did));
+        }
+        assert.deepEqual(trackedDids, filter ? [] : Object.keys(entries).sort());
+      } finally {
+        db.close();
+      }
+    }), 100);
+});
+
+test('paged history keeps Undo for off-page blocks and bounds large batch evidence', async () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    const accounts = accountStore(db);
+    const config = JSON.stringify({ accountDid: owner, pds: 'https://test.example', rules: [] });
+    const candidates = Array.from({ length: 60 }, (_, i) => 'did:plc:s' + i);
+    accounts.importAccount(owner, config);
+    const repo = new Repository();
+    async function command(...args) {
+      const output = [];
+      await runCommand(args, { accounts, expectedAccount: owner, makePds: () => repo, emit: row => output.push(row),
+        inputText: JSON.stringify({ allow: [], rules: [{ name: 'Once', subjects: candidates }] }) });
+      return output[0];
+    }
+    const { previewId } = await command('rules', 'preview', '-');
+    const { runId } = await command('rules', 'queue', previewId);
+    const { state, save } = accounts.load(owner);
+    const provenance = { run: runId };
+    for (const did of candidates) state.entries[did] = { kind: 'held' };
+    const last = candidates.toSorted().at(-1);
+    state.entries[last] = { kind: 'owned', provenance };
+    state.history = [{ did: last, action: 'blocked', provenance }];
+    save();
+    const [full] = (await command('history')).interruptedBatches;
+    assert.equal(full.remaining.length, 59);
+    const page = await command('history', 'page');
+    assert.equal(page.interruptedBatches[0].candidates.total, 59);
+    assert.equal(page.interruptedBatches[0].remaining, undefined);
+    assert.ok(!page.entries.some(entry => entry.did === last));
+    assert.deepEqual(page.undoableRuns, [runId]);
+    const remaining = [];
+    for (const n of [1, 2, 3]) {
+      const result = await command('history', 'page', 'batch=' + previewId, 'candidates=' + n);
+      remaining.push(...result.interruptedBatches[0].remaining);
+    }
+    assert.deepEqual(remaining, full.remaining);
+    state.entries[last] = { kind: 'held' };
+    save();
+    assert.deepEqual((await command('history', 'page')).undoableRuns, []);
+  } finally {
+    db.close();
+  }
+});

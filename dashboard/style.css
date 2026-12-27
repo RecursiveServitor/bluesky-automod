@@ -79,7 +79,10 @@ textarea, input, select {
   background: #fbfcff; font-weight: 450;
 }
 textarea { min-height: 4.9rem; resize: vertical; }
-#new-list input { flex: 1; min-width: 8rem; max-width: 24rem; margin: 0; }
+#new-list input, #history-account { flex: 1; min-width: 8rem; max-width: 24rem; margin: 0; }
+#history-search .button-row { margin-top: .35rem; }
+#history-filter { overflow-wrap: anywhere; }
+#history-view .section-head { flex-wrap: wrap; }
 #list-cards { margin: .8rem 0 1.6rem; }
 #members { margin-bottom: 1.4rem; }
 #members h3, #list-cards summary, #list-cards label { overflow-wrap: anywhere; }

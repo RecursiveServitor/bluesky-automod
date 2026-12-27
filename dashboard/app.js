@@ -332,19 +332,63 @@ function formatTime(date) {
   return singleDate.format(new Date(date));
 }
 
+function historyQuery() {
+  const query = {};
+  if (history?.subject) query.account = history.subject;
+  if (history?.tracked.page > 1) query.tracked = history.tracked.page;
+  if (history?.changes.page > 1) {
+    query.changes = history.changes.page;
+    query.through = history.changes.total;
+  }
+  const batch = history?.interruptedBatches.find(item => item.remaining);
+  if (batch) {
+    query.batch = batch.previewId;
+    query.candidates = batch.candidates.page;
+  }
+  return query;
+}
+
+function navigateHistory(query, focus) {
+  task(async () => {
+    await refreshHistory(query);
+    $(focus)?.focus();
+    notify('');
+  });
+}
+
+function pageControls(container, key, range) {
+  const { page, pages, total, start, end } = range;
+  container.replaceChildren();
+  if (!total) return;
+  const go = number => {
+    const query = { ...historyQuery(), [key]: number };
+    if (key === 'changes') query.through = total;
+    navigateHistory(query, container.id);
+  };
+  if (page > 1) container.append(button('Previous', () => go(page - 1)));
+  container.append(element('span', (start + 1) + '–' + end + ' of ' + total));
+  if (page < pages) container.append(button('Next', () => go(page + 1)));
+}
+
 function showBatches(batches) {
   $('batch-count').textContent = batches.length ? ' · ' + batches.length + ' pending' : '';
   $('batches').hidden = !batches.length;
   const expanded = new Set([...$('batch-list').querySelectorAll('details[open]')].map(card => card.dataset.id));
-  $('batch-list').replaceChildren(...batches.map(({ previewId, runId, startedAt, remaining, retryAt, suspended, error }) => {
+  $('batch-list').replaceChildren(...batches.map(({ previewId, runId, startedAt, candidates, remaining, retryAt, suspended, error }) => {
     const details = element('details');
     details.dataset.id = previewId;
     details.open = expanded.has(previewId);
-    const count = remaining.length;
+    const count = candidates.total;
     const summary = element('summary', formatTime(startedAt) + ' · ' + count +
       (count === 1 ? ' account' : ' accounts') + ' to recheck · Run ' + runId.slice(0, 8));
     const list = element('ul');
-    for (const candidate of remaining) {
+    const pages = element('div', undefined, 'button-row');
+    pages.id = 'batch-' + previewId;
+    pages.tabIndex = -1;
+    if (remaining) pageControls(pages, 'candidates', candidates);
+    else if (count) pages.append(button('View accounts', () =>
+      navigateHistory({ ...historyQuery(), batch: previewId, candidates: 1 }, pages.id)));
+    for (const candidate of remaining ?? []) {
       const item = element('li');
       item.append(profile(candidate.did), ruleEvidence(candidate));
       list.append(item);
@@ -362,7 +406,7 @@ function showBatches(batches) {
       hosted && $('connection').textContent.endsWith('disconnected') ? 'Enable automation to start' :
       hosted ? 'Queued' : 'Waiting for the next scheduled check';
     summary.append(element('span', status, 'detail'));
-    details.append(summary, element('p', error), list, controls);
+    details.append(summary, element('p', error), pages, list, controls);
     return details;
   }));
   clearTimeout(recoveryTimer);
@@ -375,7 +419,7 @@ async function pollBatches() {
   const previous = history;
   if (!busy && !document.hidden) {
     try {
-      const next = await api('history');
+      const next = await api('history/page', historyQuery());
       if (history !== previous) return;
       if (!busy && JSON.stringify(next) !== JSON.stringify(previous)) {
         showHistory(next);
@@ -402,6 +446,18 @@ function showHistory(data) {
   $('run-error').hidden = !last?.error;
   showBatches(data.interruptedBatches);
 
+  $('history-filter').textContent = data.subject ? 'Showing tracked status and changes for ' + data.subject : '';
+  $('history-clear').hidden = !data.subject;
+  $('tracked-empty').textContent = data.subject ? 'This account is currently untracked.' : 'Tracked accounts will appear after a run.';
+  $('events-empty').textContent = data.subject ? 'No changes recorded for this account.' : 'There are no recorded changes yet.';
+  pageControls($('tracked-pages'), 'tracked', data.tracked);
+  pageControls($('changes-pages'), 'changes', data.changes);
+  if (data.newer) $('changes-pages').append(button('Show latest (' + data.newer + ' new)', () => {
+    const query = historyQuery();
+    delete query.changes;
+    delete query.through;
+    navigateHistory(query, 'changes-pages');
+  }));
   $('tracked-empty').hidden = data.entries.length > 0;
   $('tracked-table').hidden = data.entries.length === 0;
   $('tracked').replaceChildren(...data.entries.map(entry => {
@@ -450,8 +506,7 @@ function showHistory(data) {
       const info = element('p', 'Run ' + provenance.run.slice(0, 8) + ruleRevision);
       info.title = 'Run ' + provenance.run + (ruleRevision ? ' · Rules ' + provenance.revision : '');
       detail.append(info);
-      if (!displayedRuns.has(provenance.run) && data.entries.some(entry =>
-        ['owned', 'deleting', 'creating'].includes(entry.kind) && entry.provenance?.run === provenance.run)) {
+      if (!displayedRuns.has(provenance.run) && data.undoableRuns.includes(provenance.run)) {
         displayedRuns.add(provenance.run);
         detail.append(button('Undo this run', () => undo(provenance.run)));
       }
@@ -461,9 +516,19 @@ function showHistory(data) {
   }));
 }
 
-async function refreshHistory() {
-  showHistory(await api('history'));
+async function refreshHistory(query = historyQuery()) {
+  showHistory(await api('history/page', query));
 }
+
+$('history-search').addEventListener('submit', event => {
+  event.preventDefault();
+  const account = $('history-account').value.trim();
+  navigateHistory(account ? { account } : {}, 'history-account');
+});
+$('history-clear').addEventListener('click', () => {
+  $('history-account').value = '';
+  navigateHistory({}, 'history-account');
+});
 
 function closeResult() {
   previewId = undefined;
@@ -529,7 +594,7 @@ function showTab(name) {
 }
 
 function undo(id) {
-  if (!confirm('Release blocks still owned by this run and put those accounts on hold? Blocks shared with other active lists stay in place.')) return;
+  if (!confirm('Undo this entire run, including accounts outside the current view? Released accounts go on hold. Blocks shared with other active lists stay in place.')) return;
   task(async () => {
     const result = await api('undo', { id });
     await refreshHistory();
@@ -623,10 +688,8 @@ function blockOnce(id, runId) {
       return;
     }
     await refreshHistory();
-    const count = runId
-      ? history.events.filter(event => event.action === 'blocked' && event.provenance?.run === runId).length
-      : result.filter(row => row.applied === 'create').length;
-    notify('Batch complete. Created ' + count + (count === 1 ? ' block.' : ' blocks.'));
+    const count = result.filter(row => row.applied === 'create').length;
+    notify('Batch complete. Created ' + count + (count === 1 ? ' block' : ' blocks') + (runId ? ' on this attempt.' : '.'));
   }, 'Checking accounts from the original preview…');
 }
 $('once').addEventListener('click', () => blockOnce(previewId));

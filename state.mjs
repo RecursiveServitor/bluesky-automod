@@ -1,6 +1,7 @@
 import { chmodSync, closeSync, lstatSync, openSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
+import { historyReader } from './history.mjs';
 
 export function openDatabase(path) {
   try {
@@ -46,6 +47,8 @@ export function accountStore(db) {
       account TEXT NOT NULL REFERENCES state_accounts(did), subject TEXT NOT NULL, value TEXT NOT NULL,
       PRIMARY KEY (account, subject)
     );
+    CREATE INDEX IF NOT EXISTS state_owned_run ON state_entries(account, json_extract(value, '$.provenance.run'))
+      WHERE json_extract(value, '$.kind') IN ('owned','creating','deleting');
     CREATE TABLE IF NOT EXISTS state_events (
       id INTEGER PRIMARY KEY, account TEXT NOT NULL REFERENCES state_accounts(did),
       subject TEXT NOT NULL, run TEXT, value TEXT NOT NULL
@@ -116,6 +119,8 @@ export function accountStore(db) {
   const events = prepare('SELECT value FROM state_events WHERE account = ? ORDER BY id DESC');
   const subjectEvents = prepare('SELECT value FROM state_events WHERE account = ? AND subject = ? ORDER BY id DESC');
   const runEvents = prepare('SELECT value FROM state_events WHERE account = ? AND run = ? ORDER BY id');
+  const completed = prepare(`SELECT subject FROM state_events WHERE account = ? AND run = ?
+    AND json_extract(value, '$.action') = 'blocked'`);
   const previews = prepare('SELECT id AS key, value FROM state_previews WHERE account = ?');
   const interrupted = prepare(`SELECT value FROM state_previews
     WHERE account = ? AND json_extract(value, '$.runId') IS NOT NULL ORDER BY rowid DESC`);
@@ -234,6 +239,8 @@ export function accountStore(db) {
     removeMember: (did, name, subject) => dropMember.run(did, name, subject).changes > 0,
     interruptedPreviews: did => decode(interrupted.all(did)),
     dueAccounts: () => pending.all(new Date().toISOString()).map(row => row.account),
+    historyPage: historyReader(db),
+    completedSubjects: (did, run) => new Set(completed.all(did, run).map(row => row.subject)),
     history: (did, subject) => decode(subject ? subjectEvents.all(did, subject) : events.all(did)),
     runHistory: (did, run) => decode(runEvents.all(did, run)),
     submission: (did, key) => key === undefined ? undefined : JSON.parse(submission.get(did, key)?.value ?? 'null') ?? undefined,

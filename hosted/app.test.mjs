@@ -268,6 +268,15 @@ test('hosted accounts have isolated rules, browser sessions, jobs, and OAuth gra
   assert.equal((await a.send('/api/session')).data.authorized, true);
   const aliceHistory = (await a.send('/api/history')).data;
   assert.equal(aliceHistory.events[0].rules[0], 'Private Alice rule');
+  const page = (await a.send('/api/history/page', { body: {} })).data;
+  assert.deepEqual(page.events, aliceHistory.events);
+  assert.deepEqual((await app.admin({ did: alice, args: ['history', 'page'] }))[0], page);
+  await assert.rejects(app.admin({ did: alice, args: ['history', 'page', '--config=oops'] }), /Unsupported/);
+  const other = (await b.send('/api/history/page', { body: { account: page.events[0].did } })).data;
+  assert.deepEqual(other.events, []);
+  assert.deepEqual(other.entries, []);
+  assert.deepEqual(other.undoableRuns, []);
+  assert.equal(other.changes.total, 0);
   assert.equal(JSON.stringify(aliceHistory).includes('private-test-refresh-token'), false);
   assert.deepEqual((await b.send('/api/history')).data.events, []);
   await a.send('/auth/disconnect', { body: {} });
@@ -292,6 +301,12 @@ test('interrupted previews stay private across sign-in, discard and operator ret
   const [batch] = (await a.send('/api/history')).data.interruptedBatches;
   assert.equal(batch.previewId, id);
   assert.equal(batch.remaining[0].did, target);
+  const summary = (await a.send('/api/history/page', { body: {} })).data.interruptedBatches[0];
+  assert.equal(summary.candidates.total, 1);
+  assert.equal(summary.remaining, undefined);
+  const query = { body: { batch: id, candidates: 1 } };
+  assert.deepEqual((await a.send('/api/history/page', query)).data.interruptedBatches[0].remaining, batch.remaining);
+  assert.deepEqual((await b.send('/api/history/page', query)).data.interruptedBatches, []);
   assert.deepEqual((await b.send('/api/history')).data.interruptedBatches, []);
   await b.send('/api/rules/discard', { body: { id }, expected: 422 });
   const separate = await preview();
