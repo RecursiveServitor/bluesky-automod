@@ -1,0 +1,161 @@
+import { chmodSync, closeSync, lstatSync, openSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+
+export function openDatabase(path) {
+  try {
+    closeSync(openSync(path, 'wx', 0o600));
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.uid !== process.getuid()) throw new Error('The state database must be a file owned by you.');
+  if (stat.mode & 0o077) chmodSync(path, 0o600);
+  const db = new DatabaseSync(path);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+function transaction(db, work) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    work();
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function metadata(state) {
+  return JSON.stringify({ activePolicy: state.activePolicy, paused: state.paused, lastRun: state.lastRun,
+    retiredDrafts: state.retiredDrafts });
+}
+
+export function accountStore(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS state_accounts (
+      did TEXT PRIMARY KEY NOT NULL, config TEXT, metadata TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS state_entries (
+      account TEXT NOT NULL REFERENCES state_accounts(did), subject TEXT NOT NULL, value TEXT NOT NULL,
+      PRIMARY KEY (account, subject)
+    );
+    CREATE TABLE IF NOT EXISTS state_events (
+      id INTEGER PRIMARY KEY, account TEXT NOT NULL REFERENCES state_accounts(did),
+      subject TEXT NOT NULL, run TEXT, value TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS state_events_account ON state_events(account, id);
+    CREATE INDEX IF NOT EXISTS state_events_subject ON state_events(account, subject, id);
+    CREATE INDEX IF NOT EXISTS state_events_run ON state_events(account, run, id);
+    CREATE TABLE IF NOT EXISTS state_previews (
+      account TEXT NOT NULL REFERENCES state_accounts(did), id TEXT NOT NULL, value TEXT NOT NULL,
+      PRIMARY KEY (account, id)
+    );
+    CREATE TABLE IF NOT EXISTS state_submissions (
+      account TEXT NOT NULL REFERENCES state_accounts(did), key TEXT NOT NULL, value TEXT NOT NULL,
+      PRIMARY KEY (account, key)
+    );
+  `);
+  const prepare = sql => db.prepare(sql);
+  const account = prepare('SELECT config, metadata FROM state_accounts WHERE did = ?');
+  const ids = prepare('SELECT did FROM state_accounts WHERE config IS NOT NULL');
+  const insertAccount = prepare('INSERT INTO state_accounts (did, config, metadata) VALUES (?, ?, ?)');
+  const updateAccount = prepare('UPDATE state_accounts SET metadata = ? WHERE did = ?');
+  const entries = prepare('SELECT subject AS key, value FROM state_entries WHERE account = ? ORDER BY rowid');
+  const subjectEntry = prepare('SELECT subject AS key, value FROM state_entries WHERE account = ? AND subject = ?');
+  const updateEntry = prepare(`INSERT INTO state_entries (account, subject, value) VALUES (?, ?, ?)
+    ON CONFLICT (account, subject) DO UPDATE SET value = excluded.value`);
+  const removeEntry = prepare('DELETE FROM state_entries WHERE account = ? AND subject = ?');
+  const appendEvent = prepare('INSERT INTO state_events (account, subject, run, value) VALUES (?, ?, ?, ?)');
+  const events = prepare('SELECT value FROM state_events WHERE account = ? ORDER BY id DESC');
+  const subjectEvents = prepare('SELECT value FROM state_events WHERE account = ? AND subject = ? ORDER BY id DESC');
+  const runEvents = prepare('SELECT value FROM state_events WHERE account = ? AND run = ? ORDER BY id');
+  const previews = prepare('SELECT id AS key, value FROM state_previews WHERE account = ?');
+  const updatePreview = prepare(`INSERT INTO state_previews (account, id, value) VALUES (?, ?, ?)
+    ON CONFLICT (account, id) DO UPDATE SET value = excluded.value`);
+  const removePreview = prepare('DELETE FROM state_previews WHERE account = ? AND id = ?');
+  const submission = prepare('SELECT value FROM state_submissions WHERE account = ? AND key = ?');
+  const updateSubmission = prepare(`INSERT INTO state_submissions (account, key, value) VALUES (?, ?, ?)
+    ON CONFLICT (account, key) DO UPDATE SET value = excluded.value WHERE value <> excluded.value`);
+
+  const append = (did, event) => appendEvent.run(did, event.did, event.provenance?.run ?? null, JSON.stringify(event));
+  const decode = rows => rows.map(row => JSON.parse(row.value));
+
+  function importAccount(did, config, state = {}) {
+    transaction(db, () => {
+      if (account.get(did)) return;
+      insertAccount.run(did, config, metadata(state));
+      for (const [subject, entry] of Object.entries(state.entries ?? {})) updateEntry.run(did, subject, JSON.stringify(entry));
+      for (const event of state.history ?? []) append(did, event);
+      for (const [id, preview] of Object.entries(state.previews ?? {})) updatePreview.run(did, id, JSON.stringify(preview));
+      for (const [key, result] of Object.entries(state.submissions ?? {})) updateSubmission.run(did, key, JSON.stringify(result));
+    });
+  }
+
+  function load(did, { includeEntries = true, subject, includePreviews = false } = {}) {
+    const row = account.get(did);
+    let persisted = row?.metadata;
+    const entryRows = includeEntries ? (subject ? subjectEntry.all(did, subject) : entries.all(did)) : [];
+    const previewRows = includePreviews ? previews.all(did) : [];
+    const index = rows => new Map(rows.map(({ key, value }) => [key, value]));
+    const entryIndex = index(entryRows);
+    const previewIndex = index(previewRows);
+    const unpack = rows => Object.fromEntries(rows.map(({ key, value }) => [key, JSON.parse(value)]));
+    const state = { ...JSON.parse(persisted ?? '{}'), account: did,
+      entries: unpack(entryRows), previews: includePreviews ? unpack(previewRows) : undefined };
+
+    function changes(values, before, key) {
+      const keys = key ? [key] : new Set([...before.keys(), ...Object.keys(values ?? {})]);
+      return [...keys].map(id => [id, values?.[id] === undefined ? undefined : JSON.stringify(values[id])])
+        .filter(([id, value]) => before.get(id) !== value);
+    }
+
+    function save(changedSubject) {
+      const next = changedSubject && persisted !== undefined ? persisted : metadata(state);
+      const entryChanges = includeEntries ? changes(state.entries, entryIndex, changedSubject) : [];
+      const previewChanges = includePreviews && !changedSubject ? changes(state.previews, previewIndex) : [];
+      const pending = state.history ?? [];
+      transaction(db, () => {
+        if (persisted === undefined) insertAccount.run(did, null, next);
+        else if (persisted !== next) updateAccount.run(next, did);
+        for (const [id, value] of entryChanges) {
+          if (value === undefined) removeEntry.run(did, id);
+          else updateEntry.run(did, id, value);
+        }
+        for (const [id, value] of previewChanges) {
+          if (value === undefined) removePreview.run(did, id);
+          else updatePreview.run(did, id, value);
+        }
+        for (const event of pending) append(did, event);
+        if (!changedSubject && state.submission) {
+          updateSubmission.run(did, state.submission.key, JSON.stringify(state.submission.value));
+        }
+      });
+      persisted = next;
+      for (const [index, rows] of [[entryIndex, entryChanges], [previewIndex, previewChanges]]) {
+        for (const [id, value] of rows) {
+          if (value === undefined) index.delete(id);
+          else index.set(id, value);
+        }
+      }
+      state.history = [];
+    }
+
+    return { state, save };
+  }
+
+  return {
+    config: did => account.get(did)?.config,
+    exists: did => !!account.get(did),
+    initialized: () => ids.all().map(row => row.did),
+    importAccount, load,
+    history: (did, subject) => decode(subject ? subjectEvents.all(did, subject) : events.all(did)),
+    runHistory: (did, run) => decode(runEvents.all(did, run)),
+    submission: (did, key) => key === undefined ? undefined : JSON.parse(submission.get(did, key)?.value ?? 'null') ?? undefined,
+  };
+}

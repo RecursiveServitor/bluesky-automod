@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runCommand } from '../commands.mjs';
+import { migrateHostedAccounts } from '../migration.mjs';
+import { revisionOf } from '../policy.mjs';
 import { createHostedApp } from './app.mjs';
 import { blockScope, hasBlockGrant, loginScope } from './oauth.mjs';
 import { openStore } from './store.mjs';
@@ -157,7 +160,7 @@ async function fixture(t, options = {}) {
   const store = openStore(directory);
   const oauth = mockOAuth(store);
   options.configureOAuth?.(oauth);
-  const app = createHostedApp({ origin, directory, store, oauth, findAccount: async did => did, run: options.run });
+  const app = createHostedApp({ origin, store, oauth, findAccount: async did => did, run: options.run });
   const server = createServer(app.web);
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
@@ -166,8 +169,51 @@ async function fixture(t, options = {}) {
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  return { app, oauth, directory, newBrowser: () => client(server.address().port) };
+  return { app, oauth, store, directory, newBrowser: () => client(server.address().port) };
 }
+
+test('hosted migration imports legacy accounts beside existing grants, tokens, and invites', async t => {
+  const { app, oauth, directory, store, newBrowser } = await fixture(t);
+  const folder = did => join(directory, 'accounts', createHash('sha256').update(did).digest('hex'));
+  const base = did => JSON.stringify({ accountDid: did, pds, allow: [], rules: [] }, null, 2) + '\n';
+  const runId = '20d7f102-c9f1-41c7-ad6d-e40889d32484';
+  const activePolicy = { allow: [], rules: [{ name: 'Private migrated rule', subjects: [target] }] };
+  const receipt = { runId, received: 1, created: 1, alreadyBlocked: 0, held: 0, excluded: 0 };
+  const previewId = '80a92f2c-8a3a-4363-b83e-4e280918500c';
+  const event = { action: 'blocked', did: target, at: '2026-12-27T00:00:00.000Z',
+    cid: 'owned', provenance: { run: runId, kind: 'submit' } };
+  const ledger = {
+    version: 1, account: alice, paused: true, activePolicy, lastRun: { id: runId, status: 'complete' },
+    entries: { [target]: { kind: 'held', reason: 'Existing hold' } }, history: [event],
+    previews: { [previewId]: { id: previewId, plan: [] } },
+    submissions: { [revisionOf('original')]: { digest: revisionOf(JSON.stringify([target])), runId, receipt } },
+  };
+  await app.admin({ did: alice, args: ['invite'] });
+  await oauth.acceptGrant(alice, credential(alice, blockScope));
+  const token = store.rotateSubmissionToken(alice);
+  await mkdir(folder(alice), { recursive: true, mode: 0o700 });
+  await writeFile(join(folder(alice), 'rules.json'), base(alice));
+  await writeFile(join(folder(alice), alice + '.json'), JSON.stringify(ledger));
+  await mkdir(folder(bob), { recursive: true, mode: 0o700 });
+  await writeFile(join(folder(bob), 'rules.json'), base(bob));
+
+  await migrateHostedAccounts(store.accounts, directory);
+  await migrateHostedAccounts(store.accounts, directory);
+  assert.deepEqual(store.accounts.initialized().sort(), [alice, bob]);
+  assert.equal(store.accounts.config(alice), base(alice));
+  const [history] = await app.admin({ did: alice, args: ['history'] });
+  assert.equal(history.paused, true);
+  assert.deepEqual(history.events, [event]);
+  assert.equal(history.entries[0].reason, 'Existing hold');
+  assert.deepEqual(store.accounts.load(alice, { includePreviews: true }).state.previews, ledger.previews);
+  assert.deepEqual((await app.admin({ did: alice, args: ['rules', 'show'] }))[0].rules, activePolicy.rules);
+  assert.equal((await app.admin({ did: alice, args: ['connection'] }))[0].authorized, true);
+  await assert.rejects(app.admin({ did: bob, args: ['history'] }), /not invited/);
+  const replay = await newBrowser().send('/api/submissions', { authorization: 'Bearer ' + token,
+    body: { dids: [target], requestId: 'original' }, site: null, writeHeader: false });
+  assert.deepEqual(replay.data, receipt);
+  assert.equal(oauth.repositories.get(alice).records.size, 0);
+});
 
 test('hosted accounts have isolated rules, browser sessions, jobs, and OAuth grants', async t => {
   const { app, oauth, newBrowser } = await fixture(t);
@@ -316,7 +362,7 @@ test('a command holds only its own account lock for browser, operator, and sched
   const entered = Promise.withResolvers();
   const finish = Promise.withResolvers();
   const { app, newBrowser } = await fixture(t, { async run(args, options) {
-    if (args[2] === 'plan' && options.expectedAccount === alice) {
+    if (args[0] === 'plan' && options.expectedAccount === alice) {
       entered.resolve();
       await finish.promise;
     }

@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -109,12 +110,22 @@ function plan(result) {
   return result.stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
 }
 
+function stored(stateDir, sql) {
+  const db = new DatabaseSync(join(stateDir, 'state.sqlite3'), { readOnly: true });
+  try {
+    return db.prepare(sql).get();
+  } finally {
+    db.close();
+  }
+}
+
 test('CLI recovers a lost create response, then prunes only its own record', t => {
   const { configPath, stateDir, repositoryPath, manualUri, configure, run } = fixture(t, { disconnectOnCreate: true });
 
   configure([{ name: 'Private reason', subjects: [manual, automated] }]);
   assert.deepEqual(plan(run('plan')).map(row => row.action), ['create', 'existing']);
   assert.throws(() => readFileSync(join(stateDir, account + '.json')), { code: 'ENOENT' });
+  assert.equal(stored(stateDir, 'SELECT count(*) AS total FROM state_entries').total, 0);
   const interrupted = run('apply');
   assert.equal(interrupted.status, 1);
   assert.match(interrupted.stderr, /disconnected/);
@@ -277,29 +288,36 @@ test('one-time approval uses the reviewed accounts and undo leaves later runs al
   assert.equal(plan(run('history', automated))[0].entries[0].kind, 'held');
 });
 
-test('upgrading preserves active rules and archives a differing legacy draft on the first write', t => {
+test('upgrading imports active rules and archives a differing legacy draft in SQLite', t => {
   const { configPath, configure, run, stateDir, repositoryPath, manualUri } = fixture(t);
   configure([]);
   plan(run('rules', 'show'));
   const activePolicy = { allow: [], rules: [{ name: 'Active policy', subjects: [manual] }] };
   const legacyDraft = { allow: [], rules: [{ name: 'Unfinished edits', subjects: [automated] }] };
+  const olderDraft = { allow: [manual], rules: [] };
   const ledger = join(stateDir, account + '.json');
   const archive = join(stateDir, account + '.retired-draft.json');
-  writeFileSync(ledger, JSON.stringify({
+  const legacy = JSON.stringify({
     version: 1, account, entries: {}, activePolicy, draftPolicy: legacyDraft, draftReview: { id: 'legacy' },
-  }));
+  });
+  writeFileSync(ledger, legacy);
+  writeFileSync(archive, JSON.stringify(olderDraft));
   assert.deepEqual(plan(run('rules', 'show'))[0].rules, activePolicy.rules);
   const file = configPath + '.edit';
   writeFileSync(file, JSON.stringify(legacyDraft));
   const [preview] = plan(run('rules', 'preview', file));
   assert.ok(preview.previewId);
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(repositoryPath, 'utf8')).records), [manualUri]);
-  assert.deepEqual(JSON.parse(readFileSync(archive, 'utf8')), legacyDraft);
-  const upgraded = JSON.parse(readFileSync(ledger, 'utf8'));
+  assert.equal(readFileSync(ledger, 'utf8'), legacy);
+  assert.deepEqual(JSON.parse(readFileSync(archive, 'utf8')), olderDraft);
+  const upgraded = JSON.parse(stored(stateDir, 'SELECT metadata FROM state_accounts').metadata);
   assert.equal(upgraded.draftPolicy, undefined);
   assert.equal(upgraded.draftReview, undefined);
   assert.deepEqual(upgraded.activePolicy, activePolicy);
-  assert.deepEqual(upgraded.entries, {});
+  assert.deepEqual(upgraded.retiredDrafts, [olderDraft, legacyDraft]);
+  assert.equal(stored(stateDir, 'SELECT count(*) AS total FROM state_entries').total, 0);
+  writeFileSync(ledger, 'stale legacy data');
+  assert.deepEqual(plan(run('rules', 'show'))[0].rules, activePolicy.rules);
 });
 
 test('scheduled runs apply active rules past the former limit and clear old approval checkpoints', t => {
@@ -320,7 +338,7 @@ test('scheduled runs apply active rules past the former limit and clear old appr
   plan(run('unpause'));
   const results = plan(run('tick'));
   assert.deepEqual(new Set(results.filter(row => row.applied === 'create').map(row => row.did)), new Set(subjects));
-  assert.equal(JSON.parse(readFileSync(ledger, 'utf8')).pendingBatch, undefined);
+  assert.equal(JSON.parse(stored(stateDir, 'SELECT metadata FROM state_accounts').metadata).pendingBatch, undefined);
   assert.equal(plan(run('history'))[0].lastRun.status, 'complete');
 });
 

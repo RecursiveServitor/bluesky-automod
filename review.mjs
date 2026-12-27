@@ -52,8 +52,8 @@ export function reviewedPlan(review, pds, state, snapshot) {
     .map(row => ({ ...row, evidence: selected.get(row.did).evidence }));
 }
 
-export function undoPlan(runId, pds, state, snapshot) {
-  const candidates = new Map((state.history ?? []).filter(event => event.action === 'blocked' &&
+export function undoPlan(runId, pds, state, snapshot, events = state.history ?? []) {
+  const candidates = new Map(events.filter(event => event.action === 'blocked' &&
     event.provenance?.run === runId).map(event => [event.did, event]));
   for (const [did, entry] of Object.entries(state.entries)) {
     if (entry.kind === 'creating' && entry.provenance?.run === runId && !candidates.has(did)) {

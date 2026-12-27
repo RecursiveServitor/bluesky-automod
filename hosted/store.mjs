@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { lstat, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { accountStore, openDatabase } from '../state.mjs';
 
 export const sessionSeconds = 7 * 24 * 60 * 60;
 export const flowSeconds = 10 * 60;
@@ -22,7 +22,8 @@ export async function privateDirectory(path) {
 }
 
 export function openStore(directory) {
-  const db = new DatabaseSync(join(directory, 'host.sqlite3'));
+  const db = openDatabase(join(directory, 'host.sqlite3'));
+  const accounts = accountStore(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS invites (did TEXT PRIMARY KEY NOT NULL);
     CREATE TABLE IF NOT EXISTS submission_tokens (
@@ -88,6 +89,7 @@ export function openStore(directory) {
 
   return {
     close: () => db.close(),
+    accounts,
     admitted: did => !!statement.admitted.get(did),
     invite: did => statement.invite.run(did),
     uninvite(did) {
@@ -152,8 +154,4 @@ export function openStore(directory) {
       };
     },
   };
-}
-
-export function accountDirectory(directory, did) {
-  return join(directory, 'accounts', digest(did));
 }

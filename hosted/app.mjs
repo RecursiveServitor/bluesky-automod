@@ -1,11 +1,9 @@
-import { access } from 'node:fs/promises';
-import { join } from 'node:path';
 import { api, bodyOf, RequestError, responseHeaders, send, serveAsset } from '../dashboard/http.mjs';
-import { runCommand, writeJson } from '../commands.mjs';
+import { runCommand } from '../commands.mjs';
 import { didPattern, Pds, resolveAccount } from '../pds.mjs';
 import { fileRuleActions, idPattern, validRuleArgs } from '../review.mjs';
 import { SubmissionError } from '../submission.mjs';
-import { accountDirectory, flowSeconds, privateDirectory, sessionSeconds } from './store.mjs';
+import { flowSeconds, sessionSeconds } from './store.mjs';
 
 const browserCookie = '__Host-automod';
 const flowCookie = '__Host-automod-flow';
@@ -42,7 +40,7 @@ function validRemoteArgs(args, draft) {
   return ['tick', 'pause', 'unpause', 'connection', 'disconnect'].includes(command) && args.length === 1;
 }
 
-export function createHostedApp({ origin, directory, store, oauth, findAccount = resolveAccount, run = runCommand }) {
+export function createHostedApp({ origin, store, oauth, findAccount = resolveAccount, run = runCommand }) {
   const running = new Set();
   let startingLogins = 0;
 
@@ -57,15 +55,9 @@ export function createHostedApp({ origin, directory, store, oauth, findAccount =
   }
 
   async function initialize(did) {
-    const path = accountDirectory(directory, did);
-    await privateDirectory(path);
-    const config = join(path, 'rules.json');
-    try {
-      await access(config);
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-      await writeJson(config, { accountDid: did, pds: await oauth.resolvePds(did), allow: [], rules: [] });
-    }
+    if (store.accounts.config(did)) return;
+    const config = { accountDid: did, pds: await oauth.resolvePds(did), allow: [], rules: [] };
+    store.accounts.importAccount(did, JSON.stringify(config));
   }
 
   function requireInvite(did) {
@@ -86,12 +78,7 @@ export function createHostedApp({ origin, directory, store, oauth, findAccount =
       requireInvite(did);
       if (args[0] === 'connection') return [{ authorized: await oauth.hasGrant(did) }];
       if (args[0] === 'disconnect') return [await revokeGrant(did, store.takeGrant(did))];
-      const path = accountDirectory(directory, did);
-      const config = join(path, 'rules.json');
-      try {
-        await access(config);
-      } catch (error) {
-        if (error.code !== 'ENOENT') throw error;
+      if (!store.accounts.config(did)) {
         throw new RequestError(409, 'Sign in with this account once before running commands.');
       }
       if (args[0] === 'submission-token') {
@@ -104,8 +91,8 @@ export function createHostedApp({ origin, directory, store, oauth, findAccount =
       }
       const result = [];
       try {
-        await run(['--config', config, ...args], {
-          stateDir: path,
+        await run(args, {
+          accounts: store.accounts,
           expectedAccount: did,
           emit: row => result.push(row),
           inputText: draft === undefined ? undefined : JSON.stringify(draft),

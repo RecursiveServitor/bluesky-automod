@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { bodyOf, RequestError, send } from '../dashboard/http.mjs';
+import { migrateHostedAccounts } from '../migration.mjs';
 import { createHostedApp } from './app.mjs';
 import { createOAuth } from './oauth.mjs';
 import { openStore, privateDirectory } from './store.mjs';
@@ -47,8 +48,15 @@ async function main() {
   }
 
   const store = openStore(directory);
-  const oauth = await createOAuth(url.origin, store);
-  const app = createHostedApp({ origin: url.origin, directory, store, oauth });
+  let oauth;
+  try {
+    await migrateHostedAccounts(store.accounts, directory);
+    oauth = await createOAuth(url.origin, store);
+  } catch (error) {
+    store.close();
+    throw error;
+  }
+  const app = createHostedApp({ origin: url.origin, store, oauth });
   const control = createServer(async (request, response) => {
     try {
       if (request.method !== 'POST' || request.url !== '/') throw new RequestError(404, 'No such operator endpoint.');

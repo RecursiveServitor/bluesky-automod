@@ -4,7 +4,7 @@ A Linux command-line tool that evaluates local rules and creates ordinary, indiv
 
 ## Run it
 
-You’ll need Node.js 22 or later, Bash and `flock` from util-linux. The tool uses Node’s standard library and has no package installation step.
+You’ll need Node.js 22.13 or later, Bash and `flock` from util-linux. The standalone tool uses Node’s built-in SQLite and has no package installation step.
 
 1. Copy the sample to a local rules file and fill in your account DID, handle and actual HTTPS PDS origin. The DID document’s `#atproto_pds` service entry gives the PDS origin. The handle is used for sign-in and the returned DID is checked before any write.
 2. Add target DIDs to `subjects`, or add canonical AT post URIs to `likesOf`. A post URI has this form: `at://did:plc:AUTHOR/app.bsky.feed.post/RECORD_KEY`. Each account can match multiple rules. The top-level `allow` array takes priority over all rules.
@@ -34,7 +34,7 @@ The password and session tokens stay in memory. Preview requires no app password
 - Before creating a block, the tool saves its record key and intended value locally. On a successful write it saves the record URI’s key and content ID. After an interrupted write it checks that exact record; an ambiguous result becomes a hold. Creates compare against the repository revision seen during inventory so a concurrent manual block can’t silently become a duplicate.
 - Pruning checks the exact owned record URI and content ID. The PDS rejects the delete if the repository or record changed. If an owned block was manually removed or replaced, the account goes on hold. An existing manual block observed during an apply also goes on hold if it disappears while a rule still matches.
 - Run `./automod keep DID` to relinquish ownership and preserve a block through future pruning. Run `./automod resume DID` to clear a hold. A pending request whose result is still ambiguous can retain its hold or pending status until it is reconciled.
-- State lives under `${XDG_STATE_HOME:-$HOME/.local/state}/bluesky-automod`. Set `BSKY_AUTOMOD_STATE_DIR` to use another private directory. Keep one ledger per account. If it is lost, the tool treats blocks already present in the repo as external.
+- Standalone runtime state lives in `state.sqlite3` under `${XDG_STATE_HOME:-$HOME/.local/state}/bluesky-automod`. Set `BSKY_AUTOMOD_STATE_DIR` to use another private directory. If the ownership ledger is lost, the tool treats blocks already present in the repo as external.
 
 `likesOf` uses the likes currently visible to the public Bluesky AppView. Cached results may lag, and changes in likes can affect eligibility on the next run. Review the prune preview when using those rules.
 
@@ -77,9 +77,9 @@ Rules accept Bluesky handles, account DIDs, Bluesky post links, and AT post URIs
 
 **Block once** checks current ownership and holds, then creates blocks only for accounts marked as new in the preview. The active rules stay in effect. **Save and activate** replaces the active rules with the current edits in one step. Scheduled runs and **Run active rules now** use those rules. After the active rules change, reload an older editor or generate a new preview before using it.
 
-On upgrade an existing saved draft that differs from the active rules is archived as `<account-did>.retired-draft.json` in the private account state directory the next time that state is written.
+On upgrade the app imports legacy account JSON once. It preserves any previously archived draft and any unfinished draft that differs from active rules in the private database. Those drafts stay inactive. The original JSON files are left in place for recovery.
 
-Block history records new owned blocks, existing blocks observed by a run, holds, manual decisions, releases, and pruning. New blocks record the run, rule revision, and matching direct account or public post. Pre-dashboard ledger entries still appear in the tracked list. Earlier events and evidence that were never recorded are unavailable. History is private and is kept in the same file as ownership state.
+Block history records new owned blocks, existing blocks observed by a run, holds, manual decisions, releases, and pruning. New blocks record the run, rule revision, and matching direct account or public post. Pre-dashboard ledger entries still appear in the tracked list. Earlier events and evidence that were never recorded are unavailable. Ownership changes and their history events are committed together in the private database.
 
 **Release** deletes one exact tool-owned record and puts its account on hold. **Undo this run** applies that same ownership check to each block created by the run, releasing and holding eligible accounts. **Keep** leaves the record in Bluesky and gives up tool ownership. **Clear hold** lets rules manage that account again. A release pending after an interrupted request can be retried from the same screen. The pruning preview leaves all records in place.
 
@@ -133,7 +133,7 @@ After an invited account signs in once, its rules, preview, apply, pause, unpaus
 
 The host checks connected, unpaused accounts every 15 minutes by default. Change the interval with `--interval-seconds`. Scheduled checks only add blocks. To suspend a user's access and disconnect their automation, use `./automod remote uninvite DID`. Existing Bluesky blocks and their local history are retained.
 
-The hosted state directory holds the service signing key, OAuth grants, browser session records, and per-account rules and block history. Use a persistent directory owned by the service user with mode `0700` and treat its backups as credentials.
+Hosted mode uses `host.sqlite3` for all runtime state, including the service signing key, OAuth grants, browser sessions, tokens, active policies, ownership, history, previews, and submission receipts. Use a persistent directory owned by the service user with mode `0700` and treat its backups as credentials. Back up the database with SQLite's backup operation or after stopping the service so the backup includes committed writes in the WAL.
 
 ### Submit DIDs from an existing daemon
 

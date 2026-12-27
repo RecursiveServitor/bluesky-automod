@@ -125,39 +125,39 @@ export async function execute(pds, state, snapshot, plan, save, emit = value => 
       const intent = previous ?? { key: newKey(), createdAt: new Date().toISOString(), rules, provenance };
       const entry = { ...intent, kind: 'creating', baseCommit: commit };
       state.entries[did] = entry;
-      await save();
+      await save(did);
       let result;
       try {
         result = await pds.create(did, entry, commit);
       } catch (error) {
         if (error.xrpcCode === 'InvalidSwap' && !previous) {
           delete state.entries[did];
-          await save();
+          await save(did);
         }
         throw error;
       }
       state.entries[did] = trackBlock(pds, state, did, entry, result.cid);
       commit = result.commit;
-      await save();
+      await save(did);
       emit({ applied: 'create', did });
     } else if (action === 'delete') {
       const previous = state.entries[did];
       const entry = { ...previous, kind: 'deleting', deleteMode: mode ?? 'prune' };
       state.entries[did] = entry;
-      await save();
+      await save(did);
       try {
         commit = await pds.remove(entry, commit);
       } catch (error) {
         if (error.xrpcCode === 'InvalidSwap' && previous.kind === 'owned') {
           state.entries[did] = previous;
-          await save();
+          await save(did);
         }
         throw error;
       }
       const remaining = finishDelete(pds, state, did, entry);
       if (remaining) state.entries[did] = remaining;
       else delete state.entries[did];
-      await save();
+      await save(did);
       emit({ applied: mode === 'release' ? 'release' : 'delete', did });
     }
   }
