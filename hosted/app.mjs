@@ -4,6 +4,7 @@ import { api, bodyOf, RequestError, responseHeaders, send, serveAsset } from '..
 import { runCommand, writeJson } from '../commands.mjs';
 import { didPattern, Pds, resolveAccount } from '../pds.mjs';
 import { fileRuleActions, idPattern, validRuleArgs } from '../review.mjs';
+import { SubmissionError } from '../submission.mjs';
 import { accountDirectory, flowSeconds, privateDirectory, sessionSeconds } from './store.mjs';
 
 const browserCookie = '__Host-automod';
@@ -26,6 +27,8 @@ function redirect(response, location, newCookies = []) {
 function validRemoteArgs(args, draft) {
   if (!Array.isArray(args) || !args.every(value => typeof value === 'string')) return false;
   const [command, argument, input] = args;
+  if (command === 'submission-token') return args.length === 2 && ['status', 'rotate', 'revoke'].includes(argument);
+  if (command === 'submit') return args.length === 2 && argument === '-' && !!draft;
   if (command === 'rules') {
     return validRuleArgs(args) && (!fileRuleActions.includes(argument) ||
       (input === '-' && draft && typeof draft === 'object' && !Array.isArray(draft)));
@@ -91,6 +94,14 @@ export function createHostedApp({ origin, directory, store, oauth, findAccount =
         if (error.code !== 'ENOENT') throw error;
         throw new RequestError(409, 'Sign in with this account once before running commands.');
       }
+      if (args[0] === 'submission-token') {
+        if (args[1] === 'rotate') return [{ configured: true, token: store.rotateSubmissionToken(did) }];
+        if (args[1] === 'revoke') store.revokeSubmissionToken(did);
+        return [{ configured: store.hasSubmissionToken(did) }];
+      }
+      if (args[0] === 'submit' && !await oauth.hasGrant(did)) {
+        throw new RequestError(403, 'Connect Bluesky block automation first.');
+      }
       const result = [];
       try {
         await run(['--config', config, ...args], {
@@ -105,6 +116,7 @@ export function createHostedApp({ origin, directory, store, oauth, findAccount =
           }),
         });
       } catch (error) {
+        if (error instanceof SubmissionError) throw new RequestError(error.status, error.message);
         throw new RequestError(error.message.startsWith('Rules have changed.') ? 409 : 422, error.message);
       }
       return result;
@@ -189,6 +201,14 @@ export function createHostedApp({ origin, directory, store, oauth, findAccount =
         if (url.origin !== origin) throw new RequestError(403, 'Use the configured dashboard address.');
         const method = request.method;
         const path = url.pathname;
+        if (method === 'POST' && path === '/api/submissions') {
+          const value = request.headers.authorization?.match(/^Bearer ([A-Za-z0-9_-]{43})$/i)?.[1];
+          if (!store.submissionAccount(value)) throw new RequestError(401, 'A valid submission token is required.');
+          const body = await bodyOf(request);
+          const did = store.submissionAccount(value);
+          if (!did) throw new RequestError(401, 'A valid submission token is required.');
+          return send(response, 200, (await operate(did, ['submit', '-'], body))[0]);
+        }
         const clientCookies = cookies(request);
         const browser = store.browser(clientCookies.get(browserCookie));
         if (method === 'GET') {
@@ -202,6 +222,9 @@ export function createHostedApp({ origin, directory, store, oauth, findAccount =
           if (path === '/api/session' && browser) {
             return send(response, 200, { hosted: true, authorized: await oauth.hasGrant(browser.did) });
           }
+          if (path === '/api/submission-token' && browser) {
+            return send(response, 200, { configured: store.hasSubmissionToken(browser.did) });
+          }
         }
         let body;
         if (method === 'POST') {
@@ -214,6 +237,10 @@ export function createHostedApp({ origin, directory, store, oauth, findAccount =
           }
         }
         if (!browser) throw new RequestError(401, 'Sign in with Bluesky first.');
+        if (method === 'POST' && path === '/api/submission-token') {
+          if (!['rotate', 'revoke'].includes(body.action)) throw new RequestError(400, 'Choose rotate or revoke.');
+          return send(response, 200, (await operate(browser.did, ['submission-token', body.action]))[0]);
+        }
         if (method === 'POST' && path === '/auth/grant') {
           return send(response, 200, await startFlow(response, browser.did, 'grant', browser.id, clientCookies.get(flowCookie)));
         }

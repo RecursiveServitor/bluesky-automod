@@ -62,6 +62,7 @@ main { padding-bottom: 4rem; }
 }
 #schedule { font-weight: 650; color: var(--ink); }
 #run-error { color: var(--alert); overflow-wrap: anywhere; }
+#submission-token-value { display: block; overflow-wrap: anywhere; user-select: all; }
 .section-head { margin-bottom: 1rem; }
 .section-head p, .allow-panel p { margin-top: .25rem; color: var(--muted); font-size: .94rem; }
 .panel { background: var(--paper); border: 1px solid var(--line); border-radius: .75rem; }

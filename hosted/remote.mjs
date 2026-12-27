@@ -3,7 +3,7 @@ import { request } from 'node:http';
 import { join } from 'node:path';
 
 async function draftFrom(path) {
-  if (!path) throw new Error('Provide a rules draft file or - for standard input.');
+  if (!path) throw new Error('Provide a JSON file or - for standard input.');
   if (path !== '-') return JSON.parse(await readFile(path, 'utf8'));
   process.stdin.setEncoding('utf8');
   let contents = '';
@@ -22,10 +22,12 @@ async function main() {
   const did = isInvitation ? rest[0] : first;
   const args = isInvitation ? [first] : rest;
   let draft;
-  if (args[0] === 'rules' && ['preview', 'save'].includes(args[1])) {
-    if (args.length !== 3) throw new Error('Provide one rules draft file.');
-    draft = await draftFrom(args[2]);
-    args[2] = '-';
+  const fileIndex = args[0] === 'submit' ? 1 :
+    args[0] === 'rules' && ['preview', 'save'].includes(args[1]) ? 2 : undefined;
+  if (fileIndex !== undefined) {
+    if (args.length !== fileIndex + 1) throw new Error('Provide one JSON file.');
+    draft = await draftFrom(args[fileIndex]);
+    args[fileIndex] = '-';
   }
   if (!process.env.BSKY_AUTOMOD_HOST_DIR) throw new Error('Use the ./automod launcher.');
   const socketPath = join(process.env.BSKY_AUTOMOD_HOST_DIR, 'operator.sock');

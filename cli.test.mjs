@@ -302,3 +302,28 @@ test('scheduled runs apply active rules past the former limit and clear old appr
   assert.equal(JSON.parse(readFileSync(ledger, 'utf8')).pendingBatch, undefined);
   assert.equal(plan(run('history'))[0].lastRun.status, 'complete');
 });
+
+test('submission retries recover an interrupted create under the original run ID', t => {
+  const { configPath, configure, run, repositoryPath, manualUri } = fixture(t, { disconnectOnCreate: true });
+  const input = configPath + '.dids';
+  writeFileSync(input, JSON.stringify({ dids: [automated, manual], requestId: 'original-batch' }));
+  configure([]);
+  const lostResponse = run('submit', input);
+  assert.equal(lostResponse.status, 1);
+  assert.match(lostResponse.stderr, /disconnected after remote create/);
+  const [before] = plan(run('history'));
+  const [receipt] = plan(run('submit', input));
+  assert.equal(receipt.runId, before.lastRun.id);
+  assert.equal(receipt.created, 1);
+  assert.equal(receipt.alreadyBlocked, 1);
+  assert.equal(plan(run('history', automated))[0].events.filter(event => event.action === 'blocked').length, 1);
+
+  const repo = JSON.parse(readFileSync(repositoryPath, 'utf8'));
+  delete repo.records[manualUri];
+  repo.commit = 'after-manual-delete';
+  writeFileSync(repositoryPath, JSON.stringify(repo));
+  plan(run('tick'));
+  writeFileSync(input, JSON.stringify({ dids: [manual], requestId: 'later-batch' }));
+  assert.equal(plan(run('submit', input))[0].held, 1);
+  assert.equal(Object.keys(JSON.parse(readFileSync(repositoryPath, 'utf8')).records).length, 1);
+});

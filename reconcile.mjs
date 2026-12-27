@@ -65,7 +65,7 @@ export function reconcile(pds, state, snapshot, desired, prune, releaseDid, only
     }
 
     if (entry?.kind === 'external' && !releaseDid) {
-      if (!wanted) entry = undefined;
+      if (!wanted && !entry.submitted) entry = undefined;
       else if (!existing) entry = hold('An existing block was removed outside the tool');
     }
 
@@ -105,7 +105,7 @@ export function reconcile(pds, state, snapshot, desired, prune, releaseDid, only
         if (wanted) {
           plan.push({ action: 'owned', did, rules });
         } else {
-          plan.push({ action: prune ? 'delete' : 'retain', did, rules });
+          plan.push({ action: prune && entry.provenance?.kind !== 'submit' ? 'delete' : 'retain', did, rules });
         }
         break;
       default:

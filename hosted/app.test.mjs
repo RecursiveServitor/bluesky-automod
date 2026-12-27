@@ -95,11 +95,15 @@ function client(port) {
   const cookies = new Map();
   return {
     cookies,
-    async send(path, { body, expected = 200, site = origin, host = 'automod.example', writeHeader = true } = {}) {
+    async send(path, {
+      body, expected = 200, site = origin, host = 'automod.example', writeHeader = true, authorization,
+    } = {}) {
       const raw = body === undefined ? undefined : JSON.stringify(body);
       const headers = { Host: host, Cookie: [...cookies].map(([key, value]) => key + '=' + value).join('; ') };
+      if (authorization) headers.Authorization = authorization;
       if (raw !== undefined) Object.assign(headers, {
-        Origin: site, ...(writeHeader ? { 'X-Automod-Request': '1' } : {}), 'Content-Type': 'application/json',
+        ...(site ? { Origin: site } : {}), ...(writeHeader ? { 'X-Automod-Request': '1' } : {}),
+        'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(raw),
       });
       return new Promise((resolve, reject) => {
@@ -226,6 +230,70 @@ test('hosted accounts have isolated rules, browser sessions, jobs, and OAuth gra
   assert.equal(oauth.repositories.get(alice).records.size, 1);
   await app.admin({ did: bob, args: ['uninvite'] });
   await b.send('/api/history', { expected: 401 });
+});
+
+test('submission tokens authorize add-only batches for their one account', async t => {
+  const { app, oauth, newBrowser } = await fixture(t);
+  const a = newBrowser();
+  const b = newBrowser();
+  const daemon = newBrowser();
+  await app.admin({ did: alice, args: ['invite'] });
+  await app.admin({ did: bob, args: ['invite'] });
+  await signIn(a, alice);
+  await signIn(b, bob);
+  assert.deepEqual((await b.send('/api/submission-token')).data, { configured: false });
+  await a.send('/api/submission-token', { body: { action: 'rotate' }, site: 'https://other.example', expected: 403 });
+  const { data: { token } } = await a.send('/api/submission-token', { body: { action: 'rotate' } });
+  assert.deepEqual((await a.send('/api/submission-token')).data, { configured: true });
+
+  const body = { dids: [target, alice, target], requestId: 'batch-1' };
+  const submit = (body, expected = 200, value = token) => daemon.send('/api/submissions', {
+    authorization: 'Bearer ' + value, body, expected, site: null, writeHeader: false,
+  });
+  await a.send('/api/submissions', { body, expected: 401 });
+  await submit(body, 403);
+  const grant = await begin(a, 'grant', alice);
+  await a.send(grant, { expected: 303 });
+  await daemon.send('/api/history', { authorization: 'Bearer ' + token, expected: 401 });
+  await daemon.send('/api/submission-token', { authorization: 'Bearer ' + token, expected: 401 });
+  await daemon.send('/api/submission-token', { authorization: 'Bearer ' + token,
+    body: { action: 'rotate' }, expected: 401 });
+  await submit({ ...body, account: bob }, 400);
+  await submit({ dids: ['@target.example'] }, 400);
+  await a.send('/api/pause', { body: {} });
+  await submit(body, 409);
+  await a.send('/api/unpause', { body: {} });
+
+  const { data: receipt } = await submit(body);
+  assert.deepEqual(receipt, {
+    runId: receipt.runId, received: 2, created: 1, alreadyBlocked: 0, held: 0, excluded: 1,
+  });
+  assert.deepEqual((await submit({ ...body, dids: [alice, target] })).data, receipt);
+  await submit({ ...body, dids: [outsider] }, 409);
+  assert.equal(oauth.repositories.get(bob).records.size, 0);
+  assert.deepEqual((await a.send('/api/rules/active')).data.rules, []);
+  await app.admin({ did: alice, args: ['apply', '--prune'] });
+  assert.equal(oauth.repositories.get(alice).records.size, 1);
+  const history = (await a.send('/api/history')).data;
+  assert.equal(history.events[0].provenance.kind, 'submit');
+  assert.equal(history.events[0].provenance.run, receipt.runId);
+  assert.ok(!JSON.stringify(history).includes(token));
+  await a.send('/api/undo', { body: { id: receipt.runId } });
+  assert.equal(oauth.repositories.get(alice).records.size, 0);
+  assert.equal((await submit({ dids: [target] })).data.held, 1);
+  await a.send('/api/resume', { body: { did: target } });
+  assert.deepEqual((await submit(body)).data, receipt);
+  assert.equal(oauth.repositories.get(alice).records.size, 0);
+
+  const [rotated] = await app.admin({ did: alice, args: ['submission-token', 'rotate'] });
+  await submit(body, 401);
+  assert.equal((await submit({ dids: [target] }, 200, rotated.token)).data.created, 1);
+  await a.send('/api/submission-token', { body: { action: 'revoke' } });
+  await submit(body, 401, rotated.token);
+  const [next] = await app.admin({ did: alice, args: ['submission-token', 'rotate'] });
+  await app.admin({ did: alice, args: ['uninvite'] });
+  await app.admin({ did: alice, args: ['invite'] });
+  await submit(body, 401, next.token);
 });
 
 test('automation consent is bound to the exact browser session for the same DID', async t => {

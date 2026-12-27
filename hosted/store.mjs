@@ -25,6 +25,9 @@ export function openStore(directory) {
   const db = new DatabaseSync(join(directory, 'host.sqlite3'));
   db.exec(`
     CREATE TABLE IF NOT EXISTS invites (did TEXT PRIMARY KEY NOT NULL);
+    CREATE TABLE IF NOT EXISTS submission_tokens (
+      did TEXT PRIMARY KEY NOT NULL, id TEXT UNIQUE NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS browser_sessions (
       id TEXT PRIMARY KEY NOT NULL, did TEXT NOT NULL, expires INTEGER NOT NULL
     );
@@ -42,6 +45,12 @@ export function openStore(directory) {
     admitted: query('SELECT did FROM invites WHERE did = ?'),
     invite: query('INSERT OR IGNORE INTO invites (did) VALUES (?)'),
     uninvite: query('DELETE FROM invites WHERE did = ?'),
+    submissionToken: query('SELECT id FROM submission_tokens WHERE did = ?'),
+    submissionAccount: query(`SELECT t.did FROM submission_tokens t JOIN invites i ON i.did = t.did
+      WHERE t.id = ?`),
+    setSubmissionToken: query(`INSERT INTO submission_tokens (did, id) VALUES (?, ?)
+      ON CONFLICT (did) DO UPDATE SET id = excluded.id`),
+    revokeSubmissionToken: query('DELETE FROM submission_tokens WHERE did = ?'),
     startBrowser: query('INSERT INTO browser_sessions (id, did, expires) VALUES (?, ?, ?)'),
     browser: query(`SELECT s.id, s.did FROM browser_sessions s JOIN invites i ON i.did = s.did
       WHERE s.id = ? AND s.expires > ?`),
@@ -87,6 +96,7 @@ export function openStore(directory) {
         statement.uninvite.run(did);
         statement.removeBrowsers.run(did);
         statement.removeFlows.run(did);
+        statement.revokeSubmissionToken.run(did);
         const grant = takeGrant(did);
         db.exec('COMMIT');
         return grant;
@@ -96,6 +106,14 @@ export function openStore(directory) {
       }
     },
     takeGrant,
+    hasSubmissionToken: did => !!statement.submissionToken.get(did),
+    submissionAccount: value => statement.submissionAccount.get(tokenId(value))?.did,
+    rotateSubmissionToken(did) {
+      const value = token();
+      statement.setSubmissionToken.run(did, tokenId(value));
+      return value;
+    },
+    revokeSubmissionToken: did => statement.revokeSubmissionToken.run(did),
     enabled: () => statement.enabled.all().map(row => row.did),
     browser: value => statement.browser.get(tokenId(value), now()),
     startBrowser(did) {

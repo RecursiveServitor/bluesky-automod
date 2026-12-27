@@ -15,7 +15,7 @@
         <p id="account">Loading account…</p>
       </div>
       <div class="run-controls">
-        <button id="pause" type="button" class="button quiet" data-busy>Pause scheduled runs</button>
+        <button id="pause" type="button" class="button quiet" data-busy>Pause automation</button>
         <button id="apply" type="button" class="button light" data-busy>Run active rules now</button>
       </div>
     </div>
@@ -39,6 +39,20 @@
         <button id="sign-out" type="button" class="button subtle" data-busy>Sign out</button>
       </div>
     </div>
+    <details id="submission-settings" class="panel allow-panel" hidden>
+      <summary>Daemon integration</summary>
+      <p>Submit account DIDs to <code>POST /api/submissions</code> with a bearer token.</p>
+      <p id="submission-status"></p>
+      <div class="button-row">
+        <button id="rotate-submission-token" type="button" class="button secondary" data-busy hidden>Create token</button>
+        <button id="revoke-submission-token" type="button" class="button secondary" data-busy hidden>Revoke token</button>
+      </div>
+      <div id="submission-secret" hidden>
+        <p>Copy this token now. It is shown once.</p>
+        <code id="submission-token-value"></code>
+        <button id="copy-submission-token" type="button" class="button secondary" data-busy>Copy token</button>
+      </div>
+    </details>
     <p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
 
     <section id="rules-view" aria-labelledby="rules-heading">

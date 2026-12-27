@@ -18,6 +18,7 @@ let history;
 let busy = false;
 let review;
 let profileTimer;
+let tokenConfigured = false;
 const handles = new Map();
 
 async function request(path, body) {
@@ -181,8 +182,8 @@ function formatTime(date) {
 function showHistory(data) {
   history = data;
   $('account').textContent = data.account;
-  $('schedule').textContent = data.paused ? 'Scheduled checks paused' : 'Scheduled checks unpaused';
-  $('pause').textContent = data.paused ? 'Unpause scheduled runs' : 'Pause scheduled runs';
+  $('schedule').textContent = data.paused ? 'Automation paused' : 'Automation unpaused';
+  $('pause').textContent = data.paused ? 'Unpause automation' : 'Pause automation';
   const last = data.lastRun;
   $('last-run').textContent = last ? 'Last check ' + (last.status === 'review' ? 'was deferred' : last.status) +
     ' · ' + formatTime(last.finishedAt ?? last.startedAt) : '';
@@ -221,8 +222,9 @@ function showHistory(data) {
     if (event.reason) detail.append(element('p', event.reason));
     const provenance = event.provenance;
     if (provenance && event.action === 'blocked') {
-      const info = element('p', 'Run ' + provenance.run.slice(0, 8) + ' · Rules ' + provenance.revision.slice(0, 8));
-      info.title = 'Run ' + provenance.run + ' · Rules ' + provenance.revision;
+      const ruleRevision = provenance.kind === 'submit' ? '' : ' · Rules ' + provenance.revision.slice(0, 8);
+      const info = element('p', 'Run ' + provenance.run.slice(0, 8) + ruleRevision);
+      info.title = 'Run ' + provenance.run + (ruleRevision ? ' · Rules ' + provenance.revision : '');
       detail.append(info);
       if (!displayedRuns.has(provenance.run) && data.entries.some(entry =>
         ['owned', 'deleting', 'creating'].includes(entry.kind) && entry.provenance?.run === provenance.run)) {
@@ -274,9 +276,20 @@ async function refreshConnection() {
   const session = await api('session');
   if (!session.hosted) return;
   $('hosted-controls').hidden = false;
+  $('submission-settings').hidden = false;
   $('connection').textContent = session.authorized ? 'Block automation connected' : 'Block automation disconnected';
   $('connect').hidden = session.authorized;
   $('disconnect').hidden = !session.authorized;
+}
+
+function showSubmissionToken({ configured, token }) {
+  tokenConfigured = configured;
+  $('submission-status').textContent = configured ? 'A submission token is configured.' : 'No submission token.';
+  $('rotate-submission-token').textContent = configured ? 'Rotate token' : 'Create token';
+  $('rotate-submission-token').hidden = false;
+  $('revoke-submission-token').hidden = !configured;
+  $('submission-token-value').textContent = token ?? '';
+  $('submission-secret').hidden = !token;
 }
 
 function showPlan(title, rows, approval) {
@@ -342,6 +355,36 @@ $('history-tab').addEventListener('click', () => showTab('history'));
 $('active-rules').addEventListener('toggle', () => {
   if ($('active-rules').open) task(async () => { await loadActiveRules(); notify(''); });
 });
+$('submission-settings').addEventListener('toggle', async () => {
+  if ($('submission-settings').open) {
+    $('rotate-submission-token').hidden = true;
+    $('revoke-submission-token').hidden = true;
+    try {
+      showSubmissionToken(await api('submission-token'));
+    } catch (error) {
+      $('submission-status').textContent = error.message;
+    }
+  } else {
+    $('submission-token-value').textContent = '';
+    $('submission-secret').hidden = true;
+  }
+});
+$('rotate-submission-token').addEventListener('click', () => {
+  if (tokenConfigured && !confirm('Rotate the token? The current token will stop working immediately.')) return;
+  task(async () => {
+    const result = await api('submission-token', { action: 'rotate' });
+    showSubmissionToken($('submission-settings').open ? result : { configured: result.configured });
+    notify('');
+  });
+});
+$('revoke-submission-token').addEventListener('click', () => {
+  if (!confirm('Revoke the daemon’s submission token?')) return;
+  task(async () => { showSubmissionToken(await api('submission-token', { action: 'revoke' })); notify(''); });
+});
+$('copy-submission-token').addEventListener('click', () => task(async () => {
+  await navigator.clipboard.writeText($('submission-token-value').textContent);
+  notify('Token copied.');
+}));
 $('rules-view').addEventListener('input', markDirty);
 $('close-result').addEventListener('click', () => { $('result-view').hidden = true; });
 $('add-rule').addEventListener('click', () => {
@@ -400,7 +443,7 @@ $('pause').addEventListener('click', () => task(async () => {
   if (!history) return;
   await api(history.paused ? 'unpause' : 'pause', {});
   await refreshHistory();
-  notify(history.paused ? 'Scheduled checks paused.' : 'Scheduled checks unpaused.');
+  notify(history.paused ? 'Automation paused.' : 'Automation unpaused.');
 }));
 $('apply').addEventListener('click', () => task(async () => {
   let result;

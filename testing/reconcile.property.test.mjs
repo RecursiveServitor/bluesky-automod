@@ -5,6 +5,7 @@ import { check } from './property.mjs';
 import { Repository } from './repository.mjs';
 import { execute } from '../reconcile.mjs';
 import { capture, reviewedPlan, undoPlan } from '../review.mjs';
+import { readSubmission, submissionReceipt, submittedPlan } from '../submission.mjs';
 
 const dids = ['amy', 'bea', 'cam', 'dev', 'eli'].map(name => 'did:plc:' + name);
 const subject = fc.constantFrom(...dids);
@@ -14,6 +15,32 @@ const changesFor = (dids, action) => dids.map(did => [action, did]);
 const writes = plan => plan.filter(row => row.action === 'create' || row.action === 'delete').map(row => [row.action, row.did]);
 const mutations = repo => repo.changes.map(row => [row.action, row.did]);
 const asDesired = dids => new Map(dids.map(did => [did, new Set(['Personal rule'])]));
+
+test('daemon submissions apply only submitted DIDs, honoring exclusions and existing blocks', async () => {
+  await check(fc.asyncProperty(nonemptyDids, setOfDids, setOfDids, async (submitted, allow, manual) => {
+    const repo = new Repository();
+    for (const did of manual) repo.foreign(did);
+    const active = { accountDid: dids[0], allow };
+    const payload = { dids: [...submitted, ...submitted.toReversed()], requestId: 'batch' };
+    const request = readSubmission(payload);
+    assert.deepEqual(readSubmission({ ...payload, dids: submitted.toReversed() }), request);
+    const state = structuredClone(repo.durable);
+    const snapshot = repo.snapshot();
+    const save = async () => { repo.durable = structuredClone(state); };
+    const run = { id: 'daemon-run', kind: 'submit', revision: 'active' };
+    const plan = submittedPlan(active, request.dids, repo, state, snapshot);
+    await execute(repo, state, snapshot, plan, save, () => {}, run);
+
+    const excluded = submitted.filter(did => did === active.accountDid || allow.includes(did));
+    const eligible = submitted.filter(did => !excluded.includes(did));
+    const created = eligible.filter(did => !manual.includes(did));
+    assert.deepEqual(new Set(repo.changes.map(row => row.did)), new Set(created));
+    assert.deepEqual(submissionReceipt(run, request.dids, plan, state), {
+      runId: run.id, received: submitted.length, created: created.length,
+      alreadyBlocked: eligible.length - created.length, held: 0, excluded: excluded.length,
+    });
+  }), 160);
+});
 
 test('approval only writes reviewed candidates and undo only removes surviving records from that run', async () => {
   await check(fc.asyncProperty(nonemptyDids, setOfDids, setOfDids, async (reviewed, newlyManual, replaced) => {

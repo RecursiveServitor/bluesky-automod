@@ -8,6 +8,7 @@ import { execute, reconcile, recordEvent } from './reconcile.mjs';
 import {
   capture, editorRevision, idPattern, inspect, policyRevision, reviewedPlan, undoPlan, validRuleArgs,
 } from './review.mjs';
+import { readSubmission, SubmissionError, submissionReceipt, submittedPlan } from './submission.mjs';
 
 const usage = `Usage:
   ./automod [--config FILE] plan [--prune]
@@ -17,6 +18,7 @@ const usage = `Usage:
   ./automod [--config FILE] history [DID]
   ./automod [--config FILE] keep|release|resume DID
   ./automod [--config FILE] undo RUN_ID
+  ./automod [--config FILE] submit FILE
   ./automod [--config FILE] profiles DID [DID ...]
   ./automod [--config FILE] rules show|active|status|review
   ./automod [--config FILE] rules preview|save FILE
@@ -136,6 +138,33 @@ export async function runCommand(args, {
     return;
   }
 
+  if (command === 'submit') {
+    const body = JSON.parse(argument === '-' && inputText !== undefined ? inputText : await readDraft(argument));
+    const { dids, digest, key } = readSubmission(body);
+    const previous = state.submissions?.[key];
+    if (previous && previous.digest !== digest) {
+      throw new SubmissionError(409, 'This requestId was already used for a different set of DIDs.');
+    }
+    if (previous?.receipt) {
+      emit(previous.receipt);
+      return;
+    }
+    if (state.paused) throw new SubmissionError(409, 'Automation is paused.');
+    const run = startRun('submit', activeRevision);
+    if (previous) run.id = previous.runId;
+    if (key) (state.submissions ??= {})[key] = { digest, runId: run.id };
+    let receipt;
+    await runWithStatus(state, run, save, async () => {
+      const snapshot = await pds.snapshot();
+      const plan = submittedPlan(active, dids, pds, state, snapshot);
+      await applyPlan(pds, state, snapshot, plan, save, () => {}, run);
+      receipt = submissionReceipt(run, dids, plan, state);
+      if (key) state.submissions[key].receipt = receipt;
+    });
+    emit(receipt);
+    return;
+  }
+
   if (command === 'history') {
     const entries = Object.entries(state.entries).filter(([did]) => !argument || did === argument);
     emit({
@@ -240,6 +269,7 @@ function validInvocation(args, prune) {
   if (prune && !['plan', 'apply'].includes(command)) return false;
   if (command === 'rules') return validRuleArgs(args);
   if (command === 'undo') return count === 2 && idPattern.test(argument);
+  if (command === 'submit') return count === 2;
   if (command === 'profiles') return count >= 2 && count <= 26 && args.slice(1).every(did => didPattern.test(did));
   if (command === 'history') return count === 1 || (count === 2 && didPattern.test(argument));
   if (['keep', 'resume', 'release'].includes(command)) return count === 2 && didPattern.test(argument);

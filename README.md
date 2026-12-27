@@ -134,3 +134,23 @@ After an invited account signs in once, its rules, preview, apply, pause, unpaus
 The host checks connected, unpaused accounts every 15 minutes by default. Change the interval with `--interval-seconds`. Scheduled checks only add blocks. To suspend a user's access and disconnect their automation, use `./automod remote uninvite DID`. Existing Bluesky blocks and their local history are retained.
 
 The hosted state directory holds the service signing key, OAuth grants, browser session records, and per-account rules and block history. Use a persistent directory owned by the service user with mode `0700` and treat its backups as credentials.
+
+### Submit DIDs from an existing daemon
+
+Sign in to the hosted dashboard and connect block automation. Open **Daemon integration** and choose **Create token**. Give the token to your daemon. It can submit DIDs for your account through one HTTPS endpoint. It has no access to the rules, history, block removal, or token management.
+
+```json
+{"requestId":"daemon-job-1842","dids":["did:plc:subject1","did:plc:subject2"]}
+```
+
+```bash
+printf 'Authorization: Bearer %s\n' "$AUTOMOD_SUBMISSION_TOKEN" |
+  curl --fail-with-body --header @- --header 'Content-Type: application/json' \
+    --data-binary @candidates.json https://automod.example.net/api/submissions
+```
+
+Each submission can create individual blocks immediately. The app deduplicates DIDs, respects the current allowlist and holds, and leaves blocks it finds in place. Pausing automation also pauses submissions. Removing a DID from a later batch has no effect on existing blocks. Rule pruning leaves blocks created through submissions in place. Use **Undo this run** or **Release** to remove tool-owned blocks.
+
+The response contains the `runId` and counts for unique DIDs received, created, already blocked, held, and excluded. An optional `requestId` lets the daemon safely retry after a timeout. Reuse it for the same set of DIDs to resume an interrupted write or retrieve the completed receipt. Use a new request ID for a new set or a new run. Keep the token in the daemon's secrets and rotate or revoke it from the dashboard when needed.
+
+The server operator can manage the same token via `./automod remote DID submission-token status|rotate|revoke`. To submit directly with CLI access, run `./automod remote DID submit candidates.json` in hosted mode or `./automod submit candidates.json` in single-account mode. Both accept `-` for JSON on standard input.
