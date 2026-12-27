@@ -97,26 +97,45 @@ async function* pages(origin, method, query, field, fetcher) {
   } while (cursor);
 }
 
-export async function targets(config, listLikes = likes) {
+export async function matches(config, listLikes = likes) {
   const result = new Map();
-  const allow = new Set([config.accountDid, ...config.allow]);
   const observed = new Map();
 
-  function match(did, name) {
-    if (allow.has(did)) return;
-    if (!result.has(did)) result.set(did, new Set());
-    result.get(did).add(name);
+  function match(did, rule, post) {
+    if (!result.has(did)) result.set(did, []);
+    const evidence = result.get(did);
+    if (!evidence.some(item => item.rule === rule && item.post === post)) evidence.push({ rule, post });
   }
 
   for (const rule of config.rules) {
     for (const did of rule.subjects ?? []) match(did, rule.name);
     for (const post of rule.likesOf ?? []) {
       if (!observed.has(post)) observed.set(post, await listLikes(post));
-      for (const did of observed.get(post)) match(did, rule.name);
+      for (const did of observed.get(post)) match(did, rule.name, post);
     }
   }
 
   return result;
+}
+
+export function eligibleTargets(config, evidence) {
+  const allowed = new Set([config.accountDid, ...config.allow]);
+  return new Map([...evidence].filter(([did]) => !allowed.has(did))
+    .map(([did, references]) => [did, new Set(references.map(item => item.rule))]));
+}
+
+export async function targets(config, listLikes = likes) {
+  return eligibleTargets(config, await matches(config, listLikes));
+}
+
+export async function profiles(dids) {
+  const actors = [...new Set(dids)];
+  const result = await xrpc(publicApi, 'app.bsky.actor.getProfiles', {
+    query: actors.map(did => ['actors', did]),
+  });
+  if (!Array.isArray(result.profiles)) throw new Error('Bluesky profiles could not be loaded.');
+  return Object.fromEntries(result.profiles.filter(profile => actors.includes(profile?.did) &&
+    typeof profile.handle === 'string').map(profile => [profile.did, profile.handle]));
 }
 
 async function likes(uri) {

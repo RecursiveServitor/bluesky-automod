@@ -2,9 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { lstat, open, readFile, realpath, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { didPattern, Pds, readConfig, targets } from './pds.mjs';
+import { didPattern, Pds, profiles, readConfig } from './pds.mjs';
 import { normalizePolicy, policyOf, revisionOf } from './policy.mjs';
 import { execute, reconcile, recordEvent } from './reconcile.mjs';
+import {
+  batchLimit, capture, editorRevision, idPattern, inspect, policyRevision, reviewedPlan, undoPlan, validRuleArgs,
+} from './review.mjs';
 
 const usage = `Usage:
   ./automod [--config FILE] plan [--prune]
@@ -13,8 +16,11 @@ const usage = `Usage:
   ./automod [--config FILE] pause|unpause
   ./automod [--config FILE] history [DID]
   ./automod [--config FILE] keep|release|resume DID
-  ./automod [--config FILE] rules show
+  ./automod [--config FILE] undo RUN_ID
+  ./automod [--config FILE] profiles DID [DID ...]
+  ./automod [--config FILE] rules show|active|status|review|batch
   ./automod [--config FILE] rules preview|save FILE
+  ./automod [--config FILE] rules activate|once REVIEW_ID
   ./automod serve [--config FILE] [--port PORT]
   ./automod host --origin HTTPS_ORIGIN [--port PORT] [--interval-seconds SECONDS]
   ./automod remote invite|uninvite DID
@@ -38,7 +44,7 @@ export async function runCommand(args, {
     console.log(usage.trim());
     return;
   }
-  if (!validInvocation(command, argument, input, positionals.length, values.prune)) {
+  if (!validInvocation(positionals, values.prune)) {
     throw new Error(usage.trim());
   }
 
@@ -55,32 +61,91 @@ export async function runCommand(args, {
   if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077)) {
     throw new Error('The state directory must be owned by you and accessible only to you.');
   }
-  if (command === 'rules' && argument === 'show') {
-    emit(policyOf(config, revision));
-    return;
-  }
   const statePath = join(directory, config.accountDid + '.json');
   const state = await readState(statePath, config.accountDid);
   const save = () => writeJson(statePath, state);
   const pds = makePds(config);
+  const active = readConfig({ ...config, ...state.activePolicy });
+  const activeRevision = policyRevision(active);
+  const pending = state.pendingBatch?.revision === activeRevision ? state.pendingBatch : undefined;
+  const staged = state.draftPolicy ?? policyOf(active);
+  const draftRevision = editorRevision(revision, staged);
 
   if (command === 'rules') {
+    if (argument === 'show') {
+      emit({ ...staged, revision: draftRevision });
+      return;
+    }
+    if (argument === 'active') {
+      emit(policyOf(active, activeRevision));
+      return;
+    }
+    if (argument === 'status') {
+      emit({ activeRevision, draftActive: policyRevision(staged) === activeRevision,
+        pending: pending && { id: pending.id, count: pending.plan.filter(row => row.action === 'create').length },
+        batchLimit });
+      return;
+    }
+    if (argument === 'batch') {
+      if (!pending) throw new Error('There is no scheduled batch awaiting review.');
+      emit(pending);
+      return;
+    }
+    if (argument === 'review') {
+      const { plan } = await inspect({ ...config, ...staged }, pds, structuredClone(state), { excluded: true });
+      state.draftReview = capture(plan.filter(row => row.rules.length), draftRevision, 'draft');
+      await save();
+      emit(state.draftReview);
+      return;
+    }
+    if (argument === 'activate' || argument === 'once') {
+      const draftReview = state.draftReview?.id === input && state.draftReview.revision === draftRevision
+        ? state.draftReview : undefined;
+      const batch = pending?.id === input ? pending : undefined;
+      if (argument === 'activate') {
+        if (!draftReview) throw new Error('Rules have changed. Review the saved draft again.');
+        state.activePolicy = staged;
+        delete state.draftReview;
+        if (policyRevision(staged) !== activeRevision) delete state.pendingBatch;
+        await save();
+        emit({ activated: true, revision: policyRevision(staged) });
+        return;
+      }
+      const review = draftReview ?? batch;
+      if (!review) throw new Error('Rules have changed. Open the current review again.');
+      const snapshot = await pds.snapshot();
+      const plan = reviewedPlan(review, pds, state, snapshot);
+      const run = startRun('once', draftReview ? policyRevision(staged) : activeRevision);
+      // Check the grant first so an owner can authorize and retry the same review.
+      if (plan.some(row => row.action === 'create')) await pds.login(process.env.BSKY_AUTOMOD_APP_PASSWORD);
+      if (draftReview) delete state.draftReview;
+      else delete state.pendingBatch;
+      await runWithStatus(state, run, save, () => applyPlan(pds, state, snapshot, plan, save, emit, run, true));
+      return;
+    }
     const draft = JSON.parse(input === '-' && inputText !== undefined ? inputText : await readDraft(input));
-    if (argument === 'save' && draft?.revision !== revision) {
+    if (argument === 'save' && draft?.revision !== draftRevision) {
       throw new Error('Rules have changed. Reload them before saving.');
     }
     const updated = await normalizePolicy(config, draft);
     if (argument === 'preview') {
-      const desired = await targets(updated);
-      const snapshot = await pds.snapshot();
-      emit({ policy: policyOf(updated, revision), plan: reconcile(pds, state, snapshot, desired, false) });
+      const { plan } = await inspect(updated, pds, state, { excluded: true });
+      emit({ policy: policyOf(updated, draftRevision), plan });
     } else {
       if (revisionOf(await readFile(configPath, 'utf8')) !== revision) {
         throw new Error('Rules have changed. Reload them before saving.');
       }
-      const written = await writeJson(configPath, updated);
-      emit(policyOf(updated, revisionOf(written)));
+      const draftPolicy = policyOf(updated);
+      if (policyRevision(staged) !== policyRevision(draftPolicy)) delete state.draftReview;
+      state.draftPolicy = draftPolicy;
+      await save();
+      emit({ ...draftPolicy, revision: editorRevision(revision, draftPolicy) });
     }
+    return;
+  }
+
+  if (command === 'profiles') {
+    emit(await profiles(positionals.slice(1)));
     return;
   }
 
@@ -140,22 +205,45 @@ export async function runCommand(args, {
     return;
   }
 
-  if (command === 'plan') {
-    const desired = await targets(config);
+  if (command === 'undo') {
     const snapshot = await pds.snapshot();
-    for (const item of reconcile(pds, state, snapshot, desired, values.prune)) emit(item);
+    const plan = undoPlan(argument, pds, state, snapshot);
+    await applyPlan(pds, state, snapshot, plan, save, emit);
     return;
   }
 
-  const run = { startedAt: new Date().toISOString(), status: 'running', kind: command };
+  if (command === 'plan') {
+    const { plan } = await inspect(active, pds, state, { prune: values.prune });
+    for (const item of plan) emit(item);
+    return;
+  }
+
+  if (pending) {
+    emit({ action: 'review', id: pending.id, reason: 'A batch is waiting for review' });
+    return;
+  }
+  const run = startRun(command, activeRevision);
+  await runWithStatus(state, run, save, async () => {
+    const { snapshot, plan } = await inspect(active, pds, state, { prune: values.prune });
+    const creates = plan.filter(row => row.action === 'create');
+    if (creates.length > batchLimit) {
+      state.pendingBatch = capture(creates, activeRevision, 'batch');
+      emit({ action: 'review', id: state.pendingBatch.id, count: creates.length });
+      return 'review';
+    }
+    await applyPlan(pds, state, snapshot, plan, save, emit, run);
+  });
+}
+
+function startRun(kind, revision) {
+  return { id: randomUUID(), startedAt: new Date().toISOString(), status: 'running', kind, revision };
+}
+
+async function runWithStatus(state, run, save, work) {
   state.lastRun = run;
   await save();
   try {
-    const desired = await targets(config);
-    const snapshot = await pds.snapshot();
-    const plan = reconcile(pds, state, snapshot, desired, values.prune);
-    await applyPlan(pds, state, snapshot, plan, save, emit);
-    run.status = 'complete';
+    run.status = await work() ?? 'complete';
   } catch (error) {
     run.status = 'failed';
     run.error = error.message;
@@ -166,23 +254,24 @@ export async function runCommand(args, {
   }
 }
 
-function validInvocation(command, argument, input, count, prune) {
+function validInvocation(args, prune) {
+  const [command, argument] = args;
+  const count = args.length;
   if (prune && !['plan', 'apply'].includes(command)) return false;
-  if (command === 'rules') {
-    return (argument === 'show' && count === 2) ||
-      (['preview', 'save'].includes(argument) && count === 3 && input);
-  }
+  if (command === 'rules') return validRuleArgs(args);
+  if (command === 'undo') return count === 2 && idPattern.test(argument);
+  if (command === 'profiles') return count >= 2 && count <= 26 && args.slice(1).every(did => didPattern.test(did));
   if (command === 'history') return count === 1 || (count === 2 && didPattern.test(argument));
   if (['keep', 'resume', 'release'].includes(command)) return count === 2 && didPattern.test(argument);
   return ['plan', 'apply', 'tick', 'pause', 'unpause'].includes(command) && count === 1;
 }
 
-async function applyPlan(pds, state, snapshot, plan, save, emit) {
+async function applyPlan(pds, state, snapshot, plan, save, emit, run, authenticated = false) {
   for (const item of plan) emit(item);
   await save();
   if (plan.some(({ action }) => action === 'create' || action === 'delete')) {
-    await pds.login(process.env.BSKY_AUTOMOD_APP_PASSWORD);
-    await execute(pds, state, snapshot, plan, save, emit);
+    if (!authenticated) await pds.login(process.env.BSKY_AUTOMOD_APP_PASSWORD);
+    await execute(pds, state, snapshot, plan, save, emit, run);
   }
 }
 

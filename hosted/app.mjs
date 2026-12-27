@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { api, bodyOf, RequestError, responseHeaders, send, serveAsset } from '../dashboard/http.mjs';
 import { runCommand, writeJson } from '../commands.mjs';
 import { didPattern, Pds, resolveAccount } from '../pds.mjs';
+import { fileRuleActions, idPattern, validRuleArgs } from '../review.mjs';
 import { accountDirectory, flowSeconds, privateDirectory, sessionSeconds } from './store.mjs';
 
 const browserCookie = '__Host-automod';
@@ -26,10 +27,12 @@ function validRemoteArgs(args, draft) {
   if (!Array.isArray(args) || !args.every(value => typeof value === 'string')) return false;
   const [command, argument, input] = args;
   if (command === 'rules') {
-    return (args.length === 2 && argument === 'show') ||
-      (args.length === 3 && ['preview', 'save'].includes(argument) && input === '-' &&
-        draft && typeof draft === 'object' && !Array.isArray(draft));
+    return validRuleArgs(args) && (!fileRuleActions.includes(argument) ||
+      (input === '-' && draft && typeof draft === 'object' && !Array.isArray(draft)));
   }
+  if (command === 'undo') return args.length === 2 && idPattern.test(argument);
+  if (command === 'profiles') return args.length >= 2 && args.length <= 26 &&
+    args.slice(1).every(did => did.length <= 2048 && didPattern.test(did));
   if (command === 'history') return args.length === 1 || (args.length === 2 && didPattern.test(argument));
   if (['keep', 'release', 'resume'].includes(command)) return args.length === 2 && didPattern.test(argument);
   if (['plan', 'apply'].includes(command)) return args.length === 1 || (args.length === 2 && argument === '--prune');

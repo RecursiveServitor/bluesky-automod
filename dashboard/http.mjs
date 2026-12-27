@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
-import { didPattern } from '../pds.mjs';
+import { didPattern, profiles } from '../pds.mjs';
+import { idPattern } from '../review.mjs';
 
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -56,6 +57,9 @@ export async function api(run, method, url, body) {
   const path = url.pathname;
   if (method === 'GET') {
     if (path === '/api/rules') return (await run(['rules', 'show']))[0];
+    if (path === '/api/rules/active') return (await run(['rules', 'active']))[0];
+    if (path === '/api/rules/status') return (await run(['rules', 'status']))[0];
+    if (path === '/api/rules/batch') return (await run(['rules', 'batch']))[0];
     if (path === '/api/history') {
       const did = url.searchParams.get('did');
       if (did !== null && !didPattern.test(did)) throw new RequestError(400, 'Enter a valid account DID.');
@@ -64,6 +68,18 @@ export async function api(run, method, url, body) {
   } else if (method === 'POST') {
     if (path === '/api/rules/preview') return (await run(['rules', 'preview', '-'], body))[0];
     if (path === '/api/rules/save') return (await run(['rules', 'save', '-'], body))[0];
+    if (path === '/api/rules/review') return (await run(['rules', 'review']))[0];
+    if (['/api/rules/activate', '/api/rules/once', '/api/undo'].includes(path)) {
+      if (typeof body.id !== 'string' || !idPattern.test(body.id)) throw new RequestError(400, 'Enter a valid ID.');
+      return run([...path.slice('/api/'.length).split('/'), body.id]);
+    }
+    if (path === '/api/profiles') {
+      if (!Array.isArray(body.dids) || body.dids.length < 1 || body.dids.length > 25 ||
+          !body.dids.every(did => typeof did === 'string' && did.length <= 2048 && didPattern.test(did))) {
+        throw new RequestError(400, 'Supply 1 to 25 account DIDs.');
+      }
+      return profiles(body.dids);
+    }
     if (path === '/api/plan') return run(body.prune === true ? ['plan', '--prune'] : ['plan']);
     if (path === '/api/apply') return run(['apply']);
     if (path === '/api/pause') return (await run(['pause']))[0];

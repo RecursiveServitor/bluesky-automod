@@ -222,12 +222,18 @@ test('dashboard and CLI share private rules, scheduled pause, and block history'
   assert.equal(plan(run('tick'))[0].action, 'skipped');
   await request('/api/unpause', {});
   await request('/api/apply', {});
+  assert.deepEqual((await request('/api/history')).events, []);
+  const reviewed = await request('/api/rules/review', {});
+  assert.deepEqual(reviewed.plan.map(item => item.action), ['create', 'existing']);
+  await request('/api/rules/activate', { id: reviewed.id });
+  await request('/api/apply', {});
   const blocked = await request('/api/history');
   assert.equal(blocked.lastRun.status, 'complete');
   assert.ok(blocked.events.some(event => event.did === automated && event.action === 'blocked' &&
-    event.rules[0] === 'Private rule'));
+    event.rules[0] === 'Private rule' && event.provenance.evidence[0].post === post &&
+    event.provenance.run === blocked.lastRun.id));
   await request('/api/release', { did: manual }, 422);
-  await request('/api/release', { did: automated });
+  await request('/api/undo', { id: blocked.lastRun.id });
   const remaining = JSON.parse(readFileSync(repositoryPath, 'utf8'));
   assert.deepEqual(Object.keys(remaining.records), [manualUri]);
   const released = await request('/api/history?did=' + automated);
@@ -236,4 +242,57 @@ test('dashboard and CLI share private rules, scheduled pause, and block history'
   assert.deepEqual(released, plan(run('history', automated))[0]);
   plan(run('resume', automated));
   assert.deepEqual((await request('/api/history?did=' + automated)).entries, []);
+});
+
+test('one-time approval uses the reviewed accounts and undo leaves later runs alone', t => {
+  const later = 'did:plc:later';
+  const post = 'at://' + manual + '/app.bsky.feed.post/3jzfcijpj2z2a';
+  const { configPath, repositoryPath, configure, run } = fixture(t, { post, likers: [automated, account] });
+  const subjects = () => Object.values(JSON.parse(readFileSync(repositoryPath, 'utf8')).records)
+    .map(record => record.value.subject).sort();
+  configure([]);
+  const draftPath = configPath + '.draft';
+  const [blank] = plan(run('rules', 'show'));
+  const draft = { ...blank, rules: [{ name: 'Private post', likesOf: [post] }] };
+  writeFileSync(draftPath, JSON.stringify(draft));
+  const [saved] = plan(run('rules', 'save', draftPath));
+  const [review] = plan(run('rules', 'review'));
+  assert.ok(review.plan.some(row => row.did === account && row.action === 'allowed'));
+  const repository = JSON.parse(readFileSync(repositoryPath, 'utf8'));
+  repository.likers.push(later);
+  writeFileSync(repositoryPath, JSON.stringify(repository));
+
+  plan(run('rules', 'once', review.id));
+  const [first] = plan(run('history'));
+  assert.deepEqual(subjects(), [automated, manual]);
+  assert.equal(run('rules', 'once', review.id).status, 1);
+  assert.deepEqual(plan(run('rules', 'active'))[0].rules, []);
+
+  const [stale] = plan(run('rules', 'review'));
+  writeFileSync(draftPath, JSON.stringify({ ...saved, rules: [{ name: 'Different policy', subjects: [later] }] }));
+  plan(run('rules', 'save', draftPath));
+  assert.equal(run('rules', 'activate', stale.id).status, 1);
+  const [fresh] = plan(run('rules', 'review'));
+  plan(run('rules', 'activate', fresh.id));
+  plan(run('tick'));
+  assert.deepEqual(subjects(), [automated, later, manual]);
+  plan(run('undo', first.lastRun.id));
+  assert.deepEqual(subjects(), [later, manual]);
+  assert.equal(plan(run('history', automated))[0].entries[0].kind, 'held');
+});
+
+test('a large scheduled batch stops before writing until that batch is approved', t => {
+  const { configure, run, repositoryPath, manualUri } = fixture(t);
+  configure([{ name: 'Large rule', subjects: Array.from({ length: 26 }, (_, i) => 'did:plc:target' + i) }]);
+  const [paused] = plan(run('tick'));
+  assert.equal(paused.action, 'review');
+  assert.equal(paused.count, 26);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(repositoryPath, 'utf8')).records), [manualUri]);
+  assert.equal(plan(run('tick'))[0].id, paused.id);
+  const [pending] = plan(run('rules', 'batch'));
+  assert.equal(pending.id, paused.id);
+  assert.equal(pending.plan.length, 26);
+  assert.equal(plan(run('rules', 'once', pending.id)).filter(row => row.applied === 'create').length, 26);
+  assert.equal(run('rules', 'once', pending.id).status, 1);
+  assert.equal(plan(run('rules', 'status'))[0].pending, undefined);
 });

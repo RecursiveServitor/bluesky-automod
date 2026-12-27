@@ -197,6 +197,11 @@ test('hosted accounts have isolated rules, browser sessions, jobs, and OAuth gra
   assert.equal((await b.send('/api/history?did=' + alice)).data.account, bob);
   assert.equal((await app.admin({ did: alice, args: ['rules', 'show'] }))[0].rules[0].name, 'Private Alice rule');
   await assert.rejects(app.admin({ did: alice, args: ['--config', '/tmp/other.json', 'history'] }), /Unsupported/);
+  await a.send('/api/apply', { body: {} });
+  assert.equal(oauth.repositories.get(alice).records.size, 0);
+  const { data: reviewed } = await a.send('/api/rules/review', { body: {} });
+  await b.send('/api/rules/activate', { body: { id: reviewed.id }, expected: 409 });
+  await a.send('/api/rules/activate', { body: { id: reviewed.id } });
   await a.send('/api/apply', { body: {}, expected: 422 });
   assert.equal(oauth.repositories.get(alice).records.size, 0);
 

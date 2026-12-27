@@ -11,11 +11,14 @@ const eventNames = {
 };
 const planNames = {
   create: 'Would block', delete: 'Would remove', existing: 'Already blocked',
-  owned: 'Tool-owned', hold: 'On hold', retain: 'Keep existing block',
+  owned: 'Tool-owned', hold: 'On hold', retain: 'Keep existing block', allowed: 'Excluded',
 };
 let baseline;
 let history;
 let busy = false;
+let review;
+let profileTimer;
+const handles = new Map();
 
 async function request(path, body) {
   const options = body === undefined ? {} : {
@@ -54,6 +57,7 @@ async function task(work, message = 'Working…') {
     busy = false;
     for (const button of buttons) button.disabled = false;
     for (const field of fields) field.readOnly = false;
+    scheduleProfiles();
   }
 }
 
@@ -87,7 +91,9 @@ function draft() {
 }
 
 function markDirty() {
-  $('dirty').textContent = baseline && JSON.stringify(draft()) !== JSON.stringify(baseline) ? 'Unsaved changes' : '';
+  const dirty = baseline && JSON.stringify(draft()) !== JSON.stringify(baseline);
+  $('dirty').textContent = dirty ? 'Unsaved changes' : '';
+  if (dirty && review?.kind === 'draft') $('result-view').hidden = true;
 }
 
 function loadRules(policy) {
@@ -107,11 +113,57 @@ function element(tag, text, className) {
 }
 
 function profile(did) {
-  const link = element('a', did);
+  const handle = handles.get(did);
+  const link = element('a', handle ? '@' + handle : did);
+  link.dataset.did = did;
   link.href = 'https://bsky.app/profile/' + encodeURIComponent(did);
   link.target = '_blank';
   link.rel = 'noopener noreferrer';
   return link;
+}
+
+function scheduleProfiles() {
+  clearTimeout(profileTimer);
+  profileTimer = setTimeout(async () => {
+    if (busy) return;
+    const links = [...document.querySelectorAll('a[data-did]')].filter(link => !link.closest('[hidden]'));
+    const remaining = [...new Set(links.map(link => link.dataset.did))].filter(did => !handles.has(did));
+    if (!remaining.length) return;
+    const dids = remaining.slice(0, 25);
+    try {
+      const profiles = await api('profiles', { dids });
+      for (const did of dids) handles.set(did, profiles[did] ?? null);
+      for (const link of document.querySelectorAll('a[data-did]')) {
+        const handle = handles.get(link.dataset.did);
+        if (handle) link.textContent = '@' + handle;
+      }
+      if (remaining.length > dids.length) scheduleProfiles();
+    } catch {
+      // DIDs stay visible when the public profile service is unavailable.
+    }
+  }, 250);
+}
+
+function ruleEvidence(row) {
+  const evidence = element('div', undefined, 'detail');
+  for (const item of row.evidence ?? row.provenance?.evidence ?? []) {
+    const line = element('div', item.rule + ' · ');
+    if (item.post) {
+      const [, author, key] = item.post.match(/^at:\/\/([^/]+)\/app\.bsky\.feed\.post\/([^/]+)$/) ?? [];
+      if (author && key) {
+        const link = element('a', 'Liked this post');
+        link.href = 'https://bsky.app/profile/' + encodeURIComponent(author) + '/post/' + encodeURIComponent(key);
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        line.append(link);
+      }
+    } else {
+      line.append('Direct account match');
+    }
+    evidence.append(line);
+  }
+  if (!evidence.childElementCount) evidence.textContent = row.rules?.join(', ') || '—';
+  return evidence;
 }
 
 function button(label, work) {
@@ -132,7 +184,8 @@ function showHistory(data) {
   $('schedule').textContent = data.paused ? 'Scheduled checks paused' : 'Scheduled checks unpaused';
   $('pause').textContent = data.paused ? 'Unpause scheduled runs' : 'Pause scheduled runs';
   const last = data.lastRun;
-  $('last-run').textContent = last ? 'Last check ' + last.status + ' · ' + formatTime(last.finishedAt ?? last.startedAt) : '';
+  $('last-run').textContent = last ? 'Last check ' + (last.status === 'review' ? 'needs review' : last.status) +
+    ' · ' + formatTime(last.finishedAt ?? last.startedAt) : '';
   $('run-error').textContent = last?.error ?? '';
   $('run-error').hidden = !last?.error;
 
@@ -150,19 +203,33 @@ function showHistory(data) {
       controls.append(button('Release', () => changeBlock('release', entry)));
     }
     if (entry.kind === 'held') controls.append(button('Clear hold', () => changeBlock('resume', entry)));
-    row.append(who, status, element('td', entry.rules?.join(', ') || '—'), controls);
+    const why = element('td');
+    why.append(ruleEvidence(entry));
+    row.append(who, status, why, controls);
     return row;
   }));
 
   $('events-empty').hidden = data.events.length > 0;
+  const displayedRuns = new Set();
   $('events').replaceChildren(...data.events.map(event => {
     const row = element('li');
     const time = element('time', formatTime(event.at));
     time.dateTime = event.at;
     const detail = element('div');
     detail.append(element('strong', eventNames[event.action] ?? event.action), profile(event.did));
-    const reasons = [event.rules?.join(', '), event.reason].filter(Boolean).join(' · ');
-    if (reasons) detail.append(element('p', reasons));
+    if (event.rules?.length) detail.append(ruleEvidence(event));
+    if (event.reason) detail.append(element('p', event.reason));
+    const provenance = event.provenance;
+    if (provenance && event.action === 'blocked') {
+      const info = element('p', 'Run ' + provenance.run.slice(0, 8) + ' · Rules ' + provenance.revision.slice(0, 8));
+      info.title = 'Run ' + provenance.run + ' · Rules ' + provenance.revision;
+      detail.append(info);
+      if (!displayedRuns.has(provenance.run) && data.entries.some(entry =>
+        ['owned', 'deleting', 'creating'].includes(entry.kind) && entry.provenance?.run === provenance.run)) {
+        displayedRuns.add(provenance.run);
+        detail.append(button('Undo this run', () => undo(provenance.run)));
+      }
+    }
     row.append(time, detail);
     return row;
   }));
@@ -170,6 +237,39 @@ function showHistory(data) {
 
 async function refreshHistory() {
   showHistory(await api('history'));
+  const status = await api('rules/status');
+  $('rule-status').textContent = status.draftActive
+    ? 'The saved draft matches your active rules.'
+    : 'The saved draft has changes awaiting activation.';
+  $('batch').hidden = !status.pending;
+  if (status.pending) $('batch').textContent = 'Review pending batch (' + status.pending.count + ')';
+}
+
+async function loadActiveRules() {
+  const policy = await api('rules/active');
+  const rules = policy.rules.map(rule => {
+    const section = element('section');
+    section.append(element('h3', rule.name));
+    for (const did of rule.subjects ?? []) {
+      const item = element('p');
+      item.append(profile(did));
+      section.append(item);
+    }
+    if (rule.likesOf?.length) section.append(ruleEvidence({ evidence: rule.likesOf.map(post => ({ rule: rule.name, post })) }));
+    return section;
+  });
+  const allow = element('div');
+  if (policy.allow.length) {
+    allow.append(element('h3', 'Allowlist'));
+    for (const did of policy.allow) {
+      const item = element('p');
+      item.append(profile(did));
+      allow.append(item);
+    }
+  }
+  $('active-rules-content').replaceChildren(
+    ...(rules.length ? rules : [element('p', 'No active rules.')]), allow,
+  );
 }
 
 async function refreshConnection() {
@@ -181,10 +281,18 @@ async function refreshConnection() {
   $('disconnect').hidden = !session.authorized;
 }
 
-function showPlan(title, rows) {
+function showPlan(title, rows, approval) {
+  review = approval;
+  const creates = rows.filter(row => row.action === 'create').length;
+  $('review-actions').hidden = !approval;
+  $('once').hidden = creates === 0;
+  $('activate').hidden = approval?.kind !== 'draft';
   $('result-title').textContent = title;
-  $('result-summary').textContent = rows.length === 0 ? 'No matching changes.' :
-    rows.length + (rows.length === 1 ? ' account in this view.' : ' accounts in this view.');
+  const removals = rows.filter(row => row.action === 'delete').length;
+  const summary = removals ? removals + ' blocks eligible for removal' :
+    creates + ' new blocks · ' + (rows.length - creates) + ' other results';
+  $('result-summary').textContent = rows.length === 0 ? 'No matching accounts.' :
+    summary;
   $('result-table').hidden = rows.length === 0;
   $('result-rows').replaceChildren(...rows.map(item => {
     const row = element('tr');
@@ -192,11 +300,14 @@ function showPlan(title, rows) {
     who.append(profile(item.did));
     const description = element('td', planNames[item.action] ?? item.action);
     if (item.reason) description.append(element('span', item.reason, 'detail'));
-    row.append(who, description, element('td', item.rules?.join(', ') || '—'));
+    const why = element('td');
+    why.append(ruleEvidence(item));
+    row.append(who, description, why);
     return row;
   }));
   $('result-view').hidden = false;
   $('result-view').focus();
+  scheduleProfiles();
 }
 
 function showTab(name) {
@@ -206,6 +317,17 @@ function showTab(name) {
     else $(view + '-tab').removeAttribute('aria-current');
   }
   $('result-view').hidden = true;
+  scheduleProfiles();
+}
+
+function undo(id) {
+  if (!confirm('Release the blocks still owned by this run and put those accounts on hold?')) return;
+  task(async () => {
+    const result = await api('undo', { id });
+    await refreshHistory();
+    const count = result.filter(row => row.applied === 'release').length;
+    notify('Released ' + count + (count === 1 ? ' block and put it on hold.' : ' blocks and put them on hold.'));
+  }, 'Checking which blocks this run still owns…');
 }
 
 async function changeBlock(action, entry) {
@@ -220,6 +342,9 @@ async function changeBlock(action, entry) {
 
 $('rules-tab').addEventListener('click', () => showTab('rules'));
 $('history-tab').addEventListener('click', () => showTab('history'));
+$('active-rules').addEventListener('toggle', () => {
+  if ($('active-rules').open) task(async () => { await loadActiveRules(); notify(''); });
+});
 $('rules-view').addEventListener('input', markDirty);
 $('close-result').addEventListener('click', () => { $('result-view').hidden = true; });
 $('add-rule').addEventListener('click', () => {
@@ -229,18 +354,47 @@ $('add-rule').addEventListener('click', () => {
 $('reload').addEventListener('click', () => task(async () => {
   loadRules(await api('rules'));
   $('result-view').hidden = true;
-  notify('Saved rules loaded.');
+  notify('Saved draft loaded.');
 }));
 $('preview').addEventListener('click', () => task(async () => {
   const { plan } = await api('rules/preview', draft());
-  showPlan('Draft preview', plan.filter(row => row.rules.length > 0));
+  showPlan('Preview of unsaved edits', plan.filter(row => row.rules.length > 0));
   notify('');
 }));
 $('save').addEventListener('click', () => task(async () => {
   loadRules(await api('rules/save', draft()));
   $('result-view').hidden = true;
-  notify('Rules saved.');
+  await refreshHistory();
+  notify('Draft saved. Review it to block once or activate the rules.');
 }));
+$('review').addEventListener('click', () => task(async () => {
+  if (JSON.stringify(draft()) !== JSON.stringify(baseline)) {
+    notify('Save your edits before opening a review.', true);
+    return;
+  }
+  const result = await api('rules/review', {});
+  showPlan('Review saved draft', result.plan, result);
+  notify('');
+}));
+$('batch').addEventListener('click', () => task(async () => {
+  const result = await api('rules/batch');
+  showPlan('Review pending batch', result.plan, result);
+  notify('Scheduled writes are waiting for your decision.');
+}));
+$('activate').addEventListener('click', () => task(async () => {
+  await api('rules/activate', { id: review.id });
+  $('result-view').hidden = true;
+  await refreshHistory();
+  if ($('active-rules').open) await loadActiveRules();
+  notify('Rules activated. Scheduled runs use these rules when automation is connected and unpaused.');
+}));
+$('once').addEventListener('click', () => task(async () => {
+  const result = await api('rules/once', { id: review.id });
+  $('result-view').hidden = true;
+  await refreshHistory();
+  const count = result.filter(row => row.applied === 'create').length;
+  notify('Created ' + count + (count === 1 ? ' new block.' : ' new blocks.'));
+}, 'Applying the reviewed accounts…'));
 $('refresh-history').addEventListener('click', () => task(async () => {
   await refreshHistory();
   notify('');
@@ -262,6 +416,12 @@ $('apply').addEventListener('click', () => task(async () => {
     result = await api('apply', {});
   } finally {
     await refreshHistory();
+  }
+  if (result.some(row => row.action === 'review')) {
+    const pending = await api('rules/batch');
+    showPlan('Review pending batch', pending.plan, pending);
+    notify('This batch needs your approval before blocks are created.');
+    return;
   }
   const created = result.filter(row => row.applied === 'create').length;
   notify(created ? 'Check complete. New blocks: ' + created + '.' : 'Check complete. No new blocks.');

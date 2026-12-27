@@ -16,12 +16,13 @@ function newKey() {
   return result;
 }
 
-export function recordEvent(state, action, did, { rules = [], reason, uri, cid } = {}) {
-  (state.history ??= []).push({ at: new Date().toISOString(), action, did, rules, reason, uri, cid });
+export function recordEvent(state, action, did, { rules = [], reason, uri, cid, provenance } = {}) {
+  (state.history ??= []).push({ at: new Date().toISOString(), action, did, rules, reason, uri, cid, provenance });
 }
 
 function trackBlock(pds, state, did, entry, cid, reason) {
-  const owned = { kind: 'owned', key: entry.key, cid, rules: entry.rules ?? [] };
+  const owned = { kind: 'owned', key: entry.key, cid, rules: entry.rules ?? [],
+    ...(entry.provenance && { provenance: entry.provenance }) };
   recordEvent(state, 'blocked', did, { ...owned, uri: pds.uri(entry.key), reason });
   return owned;
 }
@@ -32,9 +33,9 @@ function finishDelete(pds, state, did, entry) {
   return release ? { kind: 'held', reason: 'Released by the user', rules: entry.rules ?? [] } : undefined;
 }
 
-export function reconcile(pds, state, snapshot, desired, prune, releaseDid) {
+export function reconcile(pds, state, snapshot, desired, prune, releaseDid, only = releaseDid ? [releaseDid] : undefined) {
   const plan = [];
-  const subjects = releaseDid ? [releaseDid] : [...new Set([...desired.keys(), ...Object.keys(state.entries)])].sort();
+  const subjects = only ?? [...new Set([...desired.keys(), ...Object.keys(state.entries)])].sort();
 
   for (const did of subjects) {
     const wanted = desired.has(did);
@@ -115,12 +116,13 @@ export function reconcile(pds, state, snapshot, desired, prune, releaseDid) {
   return plan;
 }
 
-export async function execute(pds, state, snapshot, plan, save, emit = value => console.log(JSON.stringify(value))) {
+export async function execute(pds, state, snapshot, plan, save, emit = value => console.log(JSON.stringify(value)), run) {
   let commit = snapshot.commit;
-  for (const { action, did, rules, mode } of plan) {
+  for (const { action, did, rules, mode, evidence } of plan) {
     if (action === 'create') {
       const previous = state.entries[did];
-      const intent = previous ?? { key: newKey(), createdAt: new Date().toISOString(), rules };
+      const provenance = run && { run: run.id, kind: run.kind, revision: run.revision, evidence };
+      const intent = previous ?? { key: newKey(), createdAt: new Date().toISOString(), rules, provenance };
       const entry = { ...intent, kind: 'creating', baseCommit: commit };
       state.entries[did] = entry;
       await save();

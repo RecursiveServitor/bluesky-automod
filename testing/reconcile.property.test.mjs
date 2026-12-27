@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import * as fc from 'fast-check';
 import { check } from './property.mjs';
 import { Repository } from './repository.mjs';
+import { execute } from '../reconcile.mjs';
+import { capture, reviewedPlan, undoPlan } from '../review.mjs';
 
 const dids = ['amy', 'bea', 'cam', 'dev', 'eli'].map(name => 'did:plc:' + name);
 const subject = fc.constantFrom(...dids);
@@ -12,6 +14,38 @@ const changesFor = (dids, action) => dids.map(did => [action, did]);
 const writes = plan => plan.filter(row => row.action === 'create' || row.action === 'delete').map(row => [row.action, row.did]);
 const mutations = repo => repo.changes.map(row => [row.action, row.did]);
 const asDesired = dids => new Map(dids.map(did => [did, new Set(['Personal rule'])]));
+
+test('approval only writes reviewed candidates and undo only removes surviving records from that run', async () => {
+  await check(fc.asyncProperty(nonemptyDids, setOfDids, setOfDids, async (reviewed, newlyManual, replaced) => {
+    const repo = new Repository();
+    const preview = repo.preview(asDesired(reviewed));
+    const approval = capture(preview, 'reviewed-revision', 'draft');
+    for (const did of newlyManual) repo.foreign(did);
+    const state = structuredClone(repo.durable);
+    const snapshot = repo.snapshot();
+    const save = async () => { repo.durable = structuredClone(state); };
+    const run = { id: approval.id, revision: approval.revision, kind: 'once' };
+    const plan = reviewedPlan(approval, repo, state, snapshot);
+    await execute(repo, state, snapshot, plan, save, () => {}, run);
+
+    const created = new Set(reviewed.filter(did => !newlyManual.includes(did)));
+    assert.deepEqual(new Set(repo.changes.map(row => row.did)), created);
+    if (!created.size) return;
+    for (const did of replaced.filter(did => created.has(did))) {
+      const key = repo.automatedKey(did);
+      repo.manualRemove(did);
+      repo.foreign(did, key);
+    }
+
+    const current = repo.snapshot();
+    const undo = undoPlan(run.id, repo, state, current);
+    await execute(repo, state, current, undo, save, () => {});
+    assert.deepEqual(new Set(repo.changes.filter(row => row.action === 'delete').map(row => row.did)),
+      new Set([...created].filter(did => !replaced.includes(did))));
+    assert.deepEqual(new Set([...repo.records.values()].map(row => row.value.subject)),
+      new Set([...newlyManual, ...replaced.filter(did => created.has(did))]));
+  }), 160);
+});
 
 const commands = fc.array(fc.oneof(
   fc.record({ kind: fc.constant('rules'), members: setOfDids }),

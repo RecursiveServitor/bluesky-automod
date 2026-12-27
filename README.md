@@ -73,22 +73,29 @@ ssh -N -L 8787:127.0.0.1:8787 your-server
 
 Use the username `automod` and your dashboard password. Choose another server port with `serve --port PORT`. Run the dashboard and any scheduled commands with the same account configuration and state directory.
 
-Rules accept Bluesky handles, account DIDs, Bluesky post links, and AT post URIs. The editor resolves handles and post authors through Bluesky's public API and saves canonical IDs. Preview uses the unsaved draft and makes no writes. Saving a draft changes the rules only. **Run now** applies saved rules and creates missing blocks. An old editor revision is rejected if the file changed. Reload the latest version before applying your edits again.
+Rules accept Bluesky handles, account DIDs, Bluesky post links, and AT post URIs. The editor resolves handles and post authors through Bluesky's public API and saves canonical IDs. It looks up public handles for accounts displayed in results and history. **Preview edits** runs a read-only check on unsaved edits. **Save draft** stores the draft privately. Open **Review saved draft** to see potential new blocks, accounts already blocked, holds, and allowlist exclusions.
 
-Block history records new owned blocks, existing blocks observed by a run, holds, manual decisions, releases, and pruning. It includes the rule names known when a block was created or first observed. Pre-dashboard ledger entries still appear in the tracked list. Earlier events and rule names that were never recorded are unavailable. History is private and is kept in the same file as ownership state.
+**Block these accounts once** checks current ownership and holds, then creates blocks only for the accounts that were marked as new in that review. **Keep checking these rules** makes the reviewed draft the active rules. An old editor or review revision is rejected after changes. Existing rules files start out as active rules. **Run active rules now** and scheduled runs both stop if a check would create more than 25 new blocks. Use **Review pending batch** to see and approve those exact accounts.
 
-**Release** deletes one exact tool-owned record and puts its account on hold. **Keep** leaves the record in Bluesky and gives up tool ownership. **Clear hold** lets rules manage that account again. A release pending after an interrupted request can be retried from the same screen. The pruning preview leaves all records in place.
+Block history records new owned blocks, existing blocks observed by a run, holds, manual decisions, releases, and pruning. New blocks record the run, rule revision, and matching direct account or public post. Pre-dashboard ledger entries still appear in the tracked list. Earlier events and evidence that were never recorded are unavailable. History is private and is kept in the same file as ownership state.
+
+**Release** deletes one exact tool-owned record and puts its account on hold. **Undo this run** applies that same ownership check to each block created by the run, releasing and holding eligible accounts. **Keep** leaves the record in Bluesky and gives up tool ownership. **Clear hold** lets rules manage that account again. A release pending after an interrupted request can be retried from the same screen. The pruning preview leaves all records in place.
 
 ### CLI commands
 
 | Dashboard operation | CLI |
 | --- | --- |
-| Load rules | `./automod rules show` |
+| Load draft or active rules | `./automod rules show` / `./automod rules active` |
 | Preview a draft | `./automod rules preview draft.json` |
 | Save a draft | `./automod rules save draft.json` |
+| Review saved draft | `./automod rules review` |
+| Activate reviewed rules or block once | `./automod rules activate REVIEW_ID` / `./automod rules once REVIEW_ID` |
+| Read approval status or open the pending batch | `./automod rules status` / `./automod rules batch` |
 | View tracked blocks and changes | `./automod history [DID]` |
+| Resolve display handles | `./automod profiles DID [DID ...]` |
 | Keep a block | `./automod keep DID` |
 | Release one tool-owned block | `./automod release DID` |
+| Undo a run | `./automod undo RUN_ID` |
 | Clear a hold | `./automod resume DID` |
 | Run a check now | `./automod apply` |
 | Preview pruning | `./automod plan --prune` |

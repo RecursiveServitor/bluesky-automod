@@ -16,7 +16,7 @@
       </div>
       <div class="run-controls">
         <button id="pause" type="button" class="button quiet" data-busy>Pause scheduled runs</button>
-        <button id="apply" type="button" class="button light" data-busy>Run now</button>
+        <button id="apply" type="button" class="button light" data-busy>Run active rules now</button>
       </div>
     </div>
     <nav class="tabs frame" aria-label="Dashboard">
@@ -30,6 +30,7 @@
       <span id="schedule">Loading schedule status…</span>
       <span id="last-run"></span>
       <span id="run-error" hidden></span>
+      <button id="batch" type="button" class="button secondary" data-busy hidden>Review pending batch</button>
     </div>
     <div id="hosted-controls" class="hosted-controls" hidden>
       <span id="connection"></span>
@@ -45,10 +46,14 @@
       <div class="section-head">
         <div>
           <h2 id="rules-heading">Rules</h2>
-          <p>Match accounts directly or by the public posts they liked.</p>
+          <p id="rule-status"></p>
         </div>
         <button id="add-rule" type="button" class="button secondary" data-busy>Add rule</button>
       </div>
+      <details id="active-rules" class="panel allow-panel">
+        <summary>View active rules</summary>
+        <div id="active-rules-content"></div>
+      </details>
       <div id="rules-list" class="rule-list"></div>
 
       <div class="panel allow-panel">
@@ -59,9 +64,10 @@
       <div class="editor-footer">
         <span id="dirty"></span>
         <div class="button-row">
-          <button id="reload" type="button" class="button secondary" data-busy>Reload rules</button>
-          <button id="preview" type="button" class="button secondary" data-busy>Preview draft</button>
-          <button id="save" type="button" class="button primary" data-busy>Save rules</button>
+          <button id="reload" type="button" class="button secondary" data-busy>Reload draft</button>
+          <button id="preview" type="button" class="button secondary" data-busy>Preview edits</button>
+          <button id="save" type="button" class="button secondary" data-busy>Save draft</button>
+          <button id="review" type="button" class="button primary" data-busy>Review saved draft</button>
         </div>
       </div>
     </section>
@@ -109,6 +115,10 @@
           <thead><tr><th scope="col">Account</th><th scope="col">Result</th><th scope="col">Rules</th></tr></thead>
           <tbody id="result-rows"></tbody>
         </table>
+      </div>
+      <div id="review-actions" class="button-row" hidden>
+        <button id="once" type="button" class="button primary" data-busy>Block these accounts once</button>
+        <button id="activate" type="button" class="button secondary" data-busy>Keep checking these rules</button>
       </div>
     </section>
   </main>
