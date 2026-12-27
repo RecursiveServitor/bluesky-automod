@@ -1,7 +1,7 @@
 import { destinations, validateLists } from './lists.mjs';
 
 const blockCollection = 'app.bsky.graph.block';
-const publicApi = 'https://public.api.bsky.app';
+export const publicApi = 'https://public.api.bsky.app';
 export const didPattern = /^did:[a-z]+:[A-Za-z0-9._:%-]+$/;
 const postPattern = /^at:\/\/(did:[a-z]+:[A-Za-z0-9._:%-]+)\/app\.bsky\.feed\.post\/[A-Za-z0-9._~:-]+$/;
 
@@ -91,7 +91,7 @@ export async function resolveAccount(value) {
   return profile.did;
 }
 
-async function* pages(origin, method, query, field, fetcher) {
+export async function* pages(origin, method, query, field, fetcher, validate) {
   const seen = new Set();
   let cursor;
   do {
@@ -99,6 +99,7 @@ async function* pages(origin, method, query, field, fetcher) {
     if (cursor) params.cursor = cursor;
     const result = await xrpc(origin, method, { query: params, fetcher });
     if (!Array.isArray(result[field])) throw new Error('Invalid response from ' + method);
+    validate?.(result);
     yield* result[field];
     cursor = result.cursor;
     if (cursor === undefined) break;
@@ -115,13 +116,13 @@ export async function matches(config, listLikes = likes, { submissions = [], inc
   const lists = config.lists ?? [];
   const routes = destinations(lists, includeDisabled);
 
-  function match(did, rule, post, source, kind, run) {
+  function match(did, rule, post, source, kind, run, uri) {
     if (!result.has(did)) result.set(did, []);
     const evidence = result.get(did);
     for (const list of source ? routes.get(source) : [undefined]) {
       if (!evidence.some(item => item.rule === rule && item.post === post && item.list === list &&
           item.source === source && item.kind === kind)) {
-        evidence.push({ rule, post, ...(list && { list, source }), ...(kind && { kind, run }) });
+        evidence.push({ rule, post, ...(list && { list, source }), ...(kind && { kind, run }), ...(uri && { uri }) });
       }
     }
   }
@@ -130,8 +131,10 @@ export async function matches(config, listLikes = likes, { submissions = [], inc
     if (!routes.get(list.name).size) continue;
     for (const did of list.subjects) match(did, 'Manual membership', undefined, list.name, 'manual');
   }
-  for (const { list, did, run } of submissions) {
-    if (routes.get(list)?.size) match(did, 'Daemon submission', undefined, list, 'daemon', run);
+  for (const { list, did, run, mode, uri } of submissions) {
+    if (!routes.get(list)?.size) continue;
+    if (mode) match(did, mode === 'mirror' ? 'Bluesky mirror' : 'Bluesky snapshot', undefined, list, mode, undefined, uri);
+    else match(did, 'Daemon submission', undefined, list, 'daemon', run);
   }
   for (const rule of config.rules) {
     if (rule.list && !routes.get(rule.list).size) continue;

@@ -639,3 +639,169 @@ test('pause waits for a write in flight, then stops the worker before the next w
   await app.recover();
   assert.equal(oauth.repositories.get(alice).records.size, 2);
 });
+
+test('bulk migration freezes the preview, preserves private names and queues each eligible DID once', async t => {
+  const { app, oauth, newBrowser, store } = await fixture(t);
+  const a = newBrowser();
+  const b = newBrowser();
+  for (const [did, browser] of [[alice, a], [bob, b]]) {
+    await app.admin({ did, args: ['invite'] });
+    await signIn(browser, did);
+  }
+  await a.send(await begin(a, 'grant', alice), { expected: 303 });
+  const held = 'did:plc:held';
+  const manual = 'did:plc:manual';
+  const late = 'did:plc:late';
+  const { state, save } = store.accounts.load(alice);
+  state.entries[held] = { kind: 'held', reason: 'User override' };
+  save();
+  const repo = oauth.repositories.get(alice);
+  const manualUri = 'at://' + alice + '/' + collection + '/manual';
+  repo.records.set(manualUri, { uri: manualUri, cid: 'manual', value: {
+    $type: collection, subject: manual, createdAt: '2026-01-01',
+  } });
+  const base = 'at://' + alice + '/app.bsky.graph.list';
+  const sources = ['one', 'two', 'feed'].map((key, index) => ({
+    uri: base + '/' + key, value: { $type: 'app.bsky.graph.list', name: 'Willow',
+      purpose: 'app.bsky.graph.defs#' + (index === 2 ? 'curatelist' : 'modlist') },
+  }));
+  let members = [[0, target], [1, target], [0, manual], [0, held], [1, outsider], [1, alice], [2, late]];
+  let scans = 0;
+  const original = oauth.safeFetch;
+  oauth.safeFetch = async url => {
+    const type = url.searchParams.get('collection');
+    if (!type || type === collection) return original(url);
+    assert.equal(url.searchParams.get('repo'), alice);
+    if (type === 'app.bsky.graph.list') return Response.json({ records: sources });
+    assert.equal(type, 'app.bsky.graph.listitem');
+    const page = url.searchParams.has('cursor');
+    if (!page) scans++;
+    const rows = members.map(([index, subject], i) => ({ uri: base + 'item/' + i, value: {
+      $type: type, list: sources[index].uri, subject,
+    } }));
+    return Response.json(page ? { records: rows.slice(2) } : { records: rows.slice(0, 2), cursor: 'next' });
+  };
+  await a.send('/api/rules/activate', { body: { allow: [outsider], lists: [{ name: 'Willow' }], rules: [] } });
+  assert.equal((await a.send('/api/imports/discover')).data.length, 2);
+  assert.equal(scans, 0);
+  const { data: report } = await a.send('/api/imports/preview', { body: { sources: ['all'] } });
+  assert.equal(scans, 1);
+  assert.equal(report.unique, 5);
+  assert.equal(report.excluded, 2);
+  assert.equal(report.held, 1);
+  assert.equal(report.existing, 1);
+  assert.equal(report.creates, 1);
+  assert.equal(report.overlapping, 1);
+  assert.deepEqual(report.lists.map(row => row.list), ['Willow (2)', 'Willow (3)']);
+  assert.deepEqual((await a.send('/api/imports')).data, []);
+  const body = { id: report.previewId, enabled: true };
+  await b.send('/api/imports/snapshot', { body, expected: 422 });
+  await a.send('/api/imports/snapshot', { body, site: 'https://other.example', expected: 403 });
+  members = [[1, late]];
+  const { data: imported } = await a.send('/api/imports/snapshot', { body });
+  assert.equal(imported.queued, 1);
+  assert.equal(repo.records.size, 1);
+  await a.send('/api/imports/snapshot', { body, expected: 422 });
+  await app.recover();
+  await app.tick();
+  assert.equal(scans, 1, 'saved snapshots never read the original again');
+  assert.equal(repo.records.size, 2);
+  assert.ok(repo.records.has(manualUri));
+  const history = (await a.send('/api/history')).data;
+  const created = history.events.filter(event => event.action === 'blocked');
+  assert.equal(created.length, 1);
+  assert.equal(created[0].did, target);
+  assert.equal(created[0].provenance.run, imported.runId);
+  assert.deepEqual(created[0].provenance.evidence.map(item => item.uri), sources.slice(0, 2).map(row => row.uri));
+  const [one, two] = (await a.send('/api/imports/verify', { body: {} })).data;
+  assert.equal(one.blocked, 2);
+  assert.equal(one.verified, false);
+  assert.deepEqual(one.held, [held]);
+  assert.equal(two.verified, true);
+  assert.equal(two.excluded.length, 2);
+  assert.ok(!JSON.stringify([...repo.records.values()]).includes('Willow'));
+  assert.deepEqual((await b.send('/api/imports')).data, []);
+  await a.send('/api/imports/remove', { body: { name: one.list, did: target } });
+  assert.deepEqual((await a.send('/api/lists/why?did=' + target)).data.lists, [{ name: two.list, enabled: true }]);
+  const [repeat] = await app.admin({ did: alice, args: ['imports', 'snapshot', 'all'] });
+  assert.equal(repeat.skipped.length, 2);
+  assert.equal(repeat.lists.length, 0);
+  await a.send('/api/rules/activate', { body: { lists: [], rules: [] } });
+  assert.deepEqual((await a.send('/api/imports')).data, []);
+  assert.equal(repo.records.size, 2);
+});
+
+test('mirrors isolate remote changes, last good pages, local members, holds and disconnect', async t => {
+  const { app, oauth, newBrowser } = await fixture(t);
+  const a = newBrowser();
+  await app.admin({ did: alice, args: ['invite'] });
+  await signIn(a, alice);
+  await a.send(await begin(a, 'grant', alice), { expected: 303 });
+  const uri = 'at://' + bob + '/app.bsky.graph.list/abc';
+  const url = 'https://bsky.app/profile/' + bob + '/lists/abc?ref=share';
+  const name = 'Mirror list';
+  const local = 'did:plc:local';
+  const daemon = 'did:plc:daemon';
+  const next = 'did:plc:next';
+  const original = oauth.safeFetch;
+  let members = [target, outsider];
+  let fail = false;
+  let reads = 0;
+  oauth.safeFetch = async url => {
+    if (url.origin !== 'https://public.api.bsky.app') return original(url);
+    assert.equal(url.pathname, '/xrpc/app.bsky.graph.getList');
+    assert.equal(url.searchParams.get('list'), uri);
+    reads++;
+    const second = url.searchParams.has('cursor');
+    if (second && fail) return Response.json({ error: 'Unavailable' }, { status: 503 });
+    const list = { name, uri, creator: { did: bob }, cid: 'stable', purpose: 'app.bsky.graph.defs#modlist',
+      listItemCount: members.length };
+    const items = members.map((did, i) => ({ subject: { did }, uri: 'at://' + bob + '/app.bsky.graph.listitem/' + i }));
+    return Response.json(second ? { list, items: items.slice(1) } : { list, items: items.slice(0, 1), cursor: '2' });
+  };
+  const admin = async (...args) => (await app.admin({ did: alice, args }))[0];
+  const repo = oauth.repositories.get(alice);
+  const blocked = () => [...repo.records.values()].map(item => item.value.subject).sort();
+  const result = await admin('imports', 'mirror', url, uri);
+  assert.equal(result.queued, 2);
+  assert.equal(reads, 2, 'canonical URIs deduplicate URL inputs');
+  members = [next, outsider];
+  await admin('imports', 'sync', name);
+  await app.recover();
+  assert.deepEqual(blocked(), [outsider], 'removed members are not queued and new members wait for tick');
+  const policy = await admin('rules', 'show');
+  policy.lists[0].subjects = [local];
+  await a.send('/api/rules/activate', { body: policy });
+  await app.admin({ did: alice, args: ['submit', '-', name], draft: { dids: [daemon] } });
+  await app.tick();
+  assert.deepEqual(blocked(), [outsider, next, local, daemon].sort());
+  await a.send('/api/imports/remove', { body: { name, did: outsider }, expected: 422 });
+  fail = true;
+  members = [target];
+  await app.tick();
+  const [stale] = await admin('imports', 'verify', name);
+  assert.match(stale.error, /503/);
+  assert.equal(stale.verified, false);
+  assert.equal(stale.count, 2);
+  assert.ok(!blocked().includes(target));
+  fail = false;
+  await admin('pause');
+  const pausedReads = reads;
+  await app.tick();
+  assert.equal(reads, pausedReads);
+  await admin('unpause');
+  await admin('release', outsider);
+  members = [outsider, target];
+  await app.tick();
+  assert.deepEqual(blocked(), [next, local, target, daemon].sort(), 'no automatic unblocks and held members stay released');
+  const list = await admin('lists', 'inspect', name);
+  assert.deepEqual(new Set(list.members.map(item => item.did)), new Set([outsider, target, local, daemon]));
+  await a.send('/api/imports/disconnect', { body: { name } });
+  const before = reads;
+  members = [];
+  await app.tick();
+  assert.equal(reads, before);
+  const [snapshot] = await admin('imports');
+  assert.equal(snapshot.mode, 'snapshot');
+  assert.equal(snapshot.count, 2);
+});

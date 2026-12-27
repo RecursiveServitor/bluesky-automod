@@ -5,6 +5,7 @@ import { fileRuleActions, idPattern, validRuleArgs } from '../review.mjs';
 import { SubmissionError } from '../submission.mjs';
 import { flowSeconds, sessionSeconds } from './store.mjs';
 import { validListArgs, validListName } from '../lists.mjs';
+import { validImportArgs } from '../imports.mjs';
 
 const browserCookie = '__Host-automod';
 const flowCookie = '__Host-automod-flow';
@@ -30,6 +31,7 @@ function validRemoteArgs(args, draft) {
   if (command === 'submission-token') return optionalList && ['status', 'rotate', 'revoke'].includes(argument);
   if (command === 'submit') return optionalList && argument === '-' && !!draft;
   if (command === 'lists') return validListArgs(args);
+  if (command === 'imports') return validImportArgs(args);
   if (command === 'rules') {
     return validRuleArgs(args) && (!fileRuleActions.includes(argument) ||
       (input === '-' && draft && typeof draft === 'object' && !Array.isArray(draft)));
@@ -88,6 +90,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
     if (['pause', 'disconnect', 'undo'].includes(args[0]) ||
         (args[0] === 'rules' && ['discard', 'activate'].includes(args[1]))) await stopWorker(did);
     const readingWorker = workers.has(did) && (args[0] === 'history' ||
+      args[0] === 'imports' && (args.length === 1 || args[1] === 'verify') ||
       args[0] === 'rules' && ['show', 'active', 'status'].includes(args[1]) ||
       args[0] === 'submission-token' && args[1] === 'status');
     const work = async () => {

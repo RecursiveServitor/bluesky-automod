@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { didPattern, profiles } from '../pds.mjs';
 import { idPattern } from '../review.mjs';
 import { validListArgs } from '../lists.mjs';
+import { validImportArgs } from '../imports.mjs';
 
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -57,6 +58,8 @@ export async function bodyOf(request) {
 export async function api(run, method, url, body) {
   const path = url.pathname;
   if (method === 'GET') {
+    if (path === '/api/imports') return (await run(['imports']))[0];
+    if (path === '/api/imports/discover') return (await run(['imports', 'discover']))[0];
     if (path === '/api/lists') return (await run(['lists']))[0];
     if (path === '/api/lists/why') {
       const did = url.searchParams.get('did');
@@ -72,6 +75,21 @@ export async function api(run, method, url, body) {
       return (await run(did ? ['history', did] : ['history']))[0];
     }
   } else if (method === 'POST') {
+    if (path.startsWith('/api/imports/')) {
+      const action = path.slice('/api/imports/'.length);
+      let args = ['imports', action];
+      if (action === 'preview' && Array.isArray(body.sources)) args = args.concat(body.sources);
+      else if (['snapshot', 'mirror'].includes(action)) {
+        if (typeof body.id !== 'string' || !idPattern.test(body.id) || typeof body.enabled !== 'boolean') {
+          throw new RequestError(400, 'Preview the import and choose an automation setting.');
+        }
+        if (!body.enabled) args.push('disabled');
+        args.push(body.id);
+      } else if (action === 'remove') args.push(body.name, body.did);
+      else if (body.name !== undefined) args.push(body.name);
+      if (!validImportArgs(args)) throw new RequestError(400, 'Invalid import request.');
+      return (await run(args))[0];
+    }
     if (['/api/lists/inspect', '/api/lists/release', '/api/lists/remove'].includes(path)) {
       const action = path.split('/').at(-1);
       const args = ['lists', action, body.name];

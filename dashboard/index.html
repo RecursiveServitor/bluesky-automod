@@ -21,6 +21,7 @@
     </div>
     <nav class="tabs frame" aria-label="Dashboard">
       <button id="rules-tab" type="button" class="tab" aria-current="page">Rules</button>
+      <button id="imports-tab" type="button" class="tab">Import</button>
       <button id="history-tab" type="button" class="tab">Block history<span id="batch-count"></span></button>
     </nav>
   </header>
@@ -101,6 +102,57 @@
           <button id="activate" type="button" class="button primary" data-busy>Save and activate</button>
         </div>
       </div>
+    </section>
+
+    <section id="imports-view" aria-labelledby="imports-heading" hidden>
+      <div class="section-head">
+        <div>
+          <h2 id="imports-heading">Import from Bluesky</h2>
+          <p>Copy public moderation lists into private lists. The public originals stay unchanged.</p>
+        </div>
+        <button id="discover" type="button" class="button secondary" data-busy>Find my lists</button>
+      </div>
+      <div class="panel history-panel">
+        <div id="discovered" hidden>
+          <div class="button-row">
+            <h3>Your moderation lists</h3>
+            <button type="button" id="select-lists" class="button subtle" data-busy>Select all</button>
+          </div>
+          <div id="public-lists"></div>
+        </div>
+        <label for="import-links">Public list links or AT URIs</label>
+        <textarea id="import-links" rows="2" placeholder="One link per line"></textarea>
+        <button id="preview-import" type="button" class="button secondary" data-busy>Preview import</button>
+        <section id="import-review" tabindex="-1" hidden>
+          <h3>Import preview</h3>
+          <div id="import-names"></div>
+          <p id="import-counts"></p>
+          <div id="import-options">
+            <label for="import-mode">Membership source</label>
+            <select id="import-mode" data-busy>
+              <option value="snapshot">Snapshot · Copy once</option>
+              <option value="mirror">Mirror · Keep in sync</option>
+            </select>
+            <p id="mode-help"></p>
+            <label><input id="import-enable" type="checkbox" checked data-busy> Enable automation and queue missing blocks</label>
+            <p>Individual blocks are public. The app respects saved allowlists, holds and automation pause.</p>
+            <button id="commit-import" type="button" class="button primary" data-busy>Import snapshot</button>
+          </div>
+        </section>
+      </div>
+      <section id="import-status" class="panel history-panel" hidden>
+        <div class="section-head">
+          <div>
+            <h3>Imported lists</h3>
+            <p>Verify individual blocks before retiring a public list. Check any holds and exclusions separately.</p>
+          </div>
+          <div class="button-row">
+            <button id="sync-all" type="button" class="button secondary" data-busy>Sync mirrors</button>
+            <button id="verify-all" type="button" class="button secondary" data-busy>Verify all</button>
+          </div>
+        </div>
+        <div id="imported"></div>
+      </section>
     </section>
 
     <section id="history-view" aria-labelledby="history-heading" hidden>

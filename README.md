@@ -6,6 +6,7 @@ Automate individual Bluesky blocks from your own rules or from a batch of accoun
 
 - Sign in with Bluesky or run an invite-only instance. [Hosted dashboard](#hosted-dashboard)
 - Group rules, people and submissions. [Private lists](#private-lists)
+- Migrate public moderation lists in bulk. [Import from Bluesky](#import-from-bluesky)
 - Run the CLI for one account or open a dashboard over SSH. [Standalone mode](#standalone-mode)
 - Keep your own automation and send automod the DIDs to block. [Daemon integration](#daemon-integration)
 
@@ -104,6 +105,48 @@ For the CLI, start with `./automod rules show > edited-rules.json`. Keep the exp
 
 Replace the example identifiers and run `./automod rules preview edited-rules.json`, then `./automod rules activate edited-rules.json`. Names identify lists. Use `includes` for other list names. Cycles are rejected. Omitting `lists` preserves saved definitions. Use `"lists": []` to remove them all and remove their rule assignments.
 
+## Import from Bluesky
+
+Open **Import → Find my lists**. Select individual moderation lists or **Select all**. You can also paste Bluesky list links or AT URIs, one per line, including lists owned by someone else. **Preview import** shows private names, member counts, overlaps, existing individual blocks, holds, exclusions and proposed new blocks.
+
+| Mode | Membership after import |
+| --- | --- |
+| **Snapshot** | Copies the previewed DIDs once. Later edits to the public list have no effect. Use **Inspect saved members** to remove individual imported memberships. |
+| **Mirror** | Starts with the same copy. Scheduled checks refresh enabled mirrors. The public list owner can add accounts to your future blocks. **Disconnect mirror** freezes the last complete copy as a snapshot. |
+
+Keep **Enable automation and queue missing blocks** checked to start blocking immediately through the background worker. Clear it to save disabled lists for later. The host needs a connected automation grant and respects pause. Standalone users can run `./automod recover` to process the initial queue and schedule `./automod tick` for ongoing checks.
+
+**Verify all** checks the saved imported memberships against individual block records on your account. A public list subscription alone does not count. Review missing, held and excluded accounts before retiring any public lists. Verification uses the last saved membership, so sync a mirror first if its source recently changed. Automod never edits, deletes or unsubscribes from the originals. Existing subscribers still depend on those public lists.
+
+### CLI migration
+
+Replace `./automod` with `./automod remote DID` for a hosted account.
+
+```bash
+./automod imports discover
+./automod imports preview all
+./automod imports snapshot PREVIEW_ID
+./automod recover
+./automod imports verify
+```
+
+Use the returned `previewId` to import exactly the reviewed membership. Each account keeps one import preview. A newer preview replaces it. A saved policy change requires a fresh preview. You can also supply `all` or one or more list links directly to `snapshot` or `mirror` for unattended imports.
+
+| Operation | Command |
+| --- | --- |
+| Preview selected sources | `./automod imports preview URL [URL ...]` |
+| Save disabled snapshots | `./automod imports snapshot disabled PREVIEW_ID` |
+| Mirror selected lists | `./automod imports mirror URL [URL ...]` |
+| View sources, counts, last copy times and errors | `./automod imports` |
+| Refresh memberships without writing blocks | `./automod imports sync [LIST]` |
+| Check individual block coverage | `./automod imports verify [LIST]` |
+| Freeze a mirror | `./automod imports disconnect "Gentle Willow"` |
+| Remove a snapshot membership | `./automod imports remove "Gentle Willow" DID` |
+
+Sources are identified by their creator DID and record key. Repeated imports skip known sources. Name collisions receive a numeric suffix. Imported members are stored separately from manual members, rules and daemon submissions. Removing a member from a mirror or snapshot never unblocks them automatically. Explicit pruning considers every active source.
+
+Automod reads your own moderation lists from your repository. For other creators it uses Bluesky's public AppView, which can lag behind repository changes. A failed or incomplete refresh retains the last complete copy and reports an error on the Import tab. Each mirror refreshes independently. Removing a private list and saving also removes its import and stops synchronization.
+
 ## Block ownership and recovery
 
 Scheduled checks add missing blocks. Removing a rule or adding someone to the allowlist stops future rule-based blocks. Existing blocks stay in place until you release them or request pruning.
@@ -195,7 +238,7 @@ Use `./automod submit candidates.json [LIST]` or `./automod remote DID submit ca
 | Hosted | `host.sqlite3` in `BSKY_AUTOMOD_HOST_DIR`, which defaults to the standalone state directory's `hosted` subdirectory |
 | Standalone | `state.sqlite3` in `BSKY_AUTOMOD_STATE_DIR`, which defaults to `${XDG_STATE_HOME:-$HOME/.local/state}/bluesky-automod` |
 
-SQLite stores active rules, ownership, history, holds, previews, and submission receipts. Hosted mode also stores OAuth credentials, sessions, invitations, signing keys, and hashed submission tokens. Keep the state directory and backups private. Use SQLite's backup operation for a running instance. For an offline copy, stop the app and copy the database along with its write-ahead log if one remains.
+SQLite stores active rules, ownership, history, holds, previews, imported memberships, mirror sources and submission receipts. Hosted mode also stores OAuth credentials, sessions, invitations, signing keys, and hashed submission tokens. Keep the state directory and backups private. Use SQLite's backup operation for a running instance. For an offline copy, stop the app and copy the database along with its write-ahead log if one remains.
 
 An upgrade imports legacy per-account JSON once, leaves the original files in place for recovery, and preserves differing old drafts in the database as inactive data.
 

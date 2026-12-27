@@ -72,6 +72,14 @@ export function accountStore(db) {
       FOREIGN KEY (account, list) REFERENCES state_lists(account, name) ON DELETE CASCADE,
       PRIMARY KEY (account, list, subject)
     );
+    CREATE TABLE IF NOT EXISTS state_imports (
+      account TEXT NOT NULL, list TEXT NOT NULL, uri TEXT NOT NULL, value TEXT NOT NULL,
+      FOREIGN KEY (account, list) REFERENCES state_lists(account, name) ON DELETE CASCADE,
+      PRIMARY KEY (account, list), UNIQUE (account, uri)
+    );
+    CREATE TABLE IF NOT EXISTS state_import_reviews (
+      account TEXT PRIMARY KEY NOT NULL REFERENCES state_accounts(did), value TEXT NOT NULL
+    );
   `);
   const prepare = sql => db.prepare(sql);
   const list = prepare('SELECT id FROM state_lists WHERE account = ? AND name = ?');
@@ -81,6 +89,12 @@ export function accountStore(db) {
   const members = prepare('SELECT list, subject AS did, run FROM state_members WHERE account = ? ORDER BY rowid');
   const addMember = prepare('INSERT OR IGNORE INTO state_members (account, list, subject, run) VALUES (?, ?, ?, ?)');
   const dropMember = prepare('DELETE FROM state_members WHERE account = ? AND list = ? AND subject = ?');
+  const imports = prepare('SELECT value FROM state_imports WHERE account = ? ORDER BY rowid');
+  const putImport = prepare(`INSERT INTO state_imports (account, list, uri, value) VALUES (?, ?, ?, ?)
+    ON CONFLICT(account, list) DO UPDATE SET value = excluded.value WHERE uri = excluded.uri`);
+  const review = prepare('SELECT value FROM state_import_reviews WHERE account = ?');
+  const putReview = prepare('INSERT OR REPLACE INTO state_import_reviews (account, value) VALUES (?, ?)');
+  const dropReview = prepare('DELETE FROM state_import_reviews WHERE account = ?');
 
   function syncLists(did, lists) {
     const wanted = new Set(lists.map(item => item.name));
@@ -160,6 +174,17 @@ export function accountStore(db) {
         if (persisted === undefined) insertAccount.run(did, null, next);
         else if (persisted !== next) updateAccount.run(next, did);
         if (!changedSubject && state.syncLists) syncLists(did, state.syncLists);
+        if (!changedSubject && state.importReview !== undefined) {
+          if (state.importReview === null) dropReview.run(did);
+          else putReview.run(did, JSON.stringify(state.importReview));
+        }
+        if (!changedSubject && state.importChanges) {
+          for (const item of state.importChanges) {
+            if (!putImport.run(did, item.list, item.uri, JSON.stringify(item)).changes) {
+              throw new Error('This private list already has another source.');
+            }
+          }
+        }
         if (!changedSubject && state.addMembers) {
           const { name, subjects, run } = state.addMembers;
           for (const subject of subjects) addMember.run(did, name, subject, run);
@@ -181,6 +206,8 @@ export function accountStore(db) {
       if (!changedSubject) {
         delete state.syncLists;
         delete state.addMembers;
+        delete state.importReview;
+        delete state.importChanges;
       }
       for (const [index, rows] of [[entryIndex, entryChanges], [previewIndex, previewChanges]]) {
         for (const [id, value] of rows) {
@@ -202,6 +229,8 @@ export function accountStore(db) {
     listId: (did, name) => list.get(did, name)?.id,
     listNames: did => names.all(did).map(row => row.name),
     members: did => members.all(did),
+    imports: did => decode(imports.all(did)),
+    importReview: did => JSON.parse(review.get(did)?.value ?? 'null'),
     removeMember: (did, name, subject) => dropMember.run(did, name, subject).changes > 0,
     interruptedPreviews: did => decode(interrupted.all(did)),
     dueAccounts: () => pending.all(new Date().toISOString()).map(row => row.account),

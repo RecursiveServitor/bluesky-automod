@@ -40,6 +40,16 @@ function installMock() {
       return respond({ cid: repo.commit });
     }
     if (method === 'com.atproto.repo.listRecords') {
+      const type = url.searchParams.get('collection');
+      if (repo.lists && type !== repo.collection) {
+        assert.ok(['app.bsky.graph.list', 'app.bsky.graph.listitem'].includes(type));
+        const base = 'at://' + repo.account + '/app.bsky.graph.list';
+        const rows = Object.entries(repo.lists);
+        return respond({ records: type === 'app.bsky.graph.list'
+          ? rows.map(([name]) => ({ uri: base + '/' + name, value: { $type: type, name, purpose: 'app.bsky.graph.defs#modlist' } }))
+          : rows.flatMap(([name, dids]) => dids.map((subject, i) => ({ uri: base + 'item/' + name + i,
+            value: { $type: type, list: base + '/' + name, subject } }))) });
+      }
       assert.equal(url.searchParams.get('collection'), repo.collection);
       assert.equal(url.searchParams.get('repo'), repo.account);
       if (repo.failInventory) return respond({ error: 'Unavailable' }, 503);
@@ -118,6 +128,35 @@ function stored(stateDir, sql) {
     db.close();
   }
 }
+
+test('CLI imports survive restarts, disabled imports stay inactive and mirror disconnection is permanent', t => {
+  const { configure, run, repositoryPath } = fixture(t, { handles: { 'owner.example': account },
+    lists: { One: [automated, manual], Two: ['did:plc:other'] } });
+  configure([]);
+  const command = (...args) => plan(run('imports', ...args))[0];
+  assert.equal(command('discover').length, 2);
+  const preview = command('preview', 'https://bsky.app/profile/owner.example/lists/One');
+  assert.equal(preview.existing, 1);
+  assert.equal(preview.creates, 1);
+  assert.equal(command('snapshot', 'disabled', preview.previewId).queued, 0);
+  const job = command('mirror', 'all');
+  assert.equal(job.skipped.length, 1);
+  assert.equal(job.queued, 1);
+  plan(run('recover'));
+  const [first, second] = command('verify');
+  assert.deepEqual(first.missing, [automated]);
+  assert.equal(second.verified, true);
+  const repo = JSON.parse(readFileSync(repositoryPath, 'utf8'));
+  repo.lists = { Two: [manual] };
+  writeFileSync(repositoryPath, JSON.stringify(repo));
+  assert.equal(command('sync')[0].removed, 1);
+  assert.equal(command('disconnect', 'Two').mode, 'snapshot');
+  assert.equal(command('remove', 'One', automated).count, 1);
+  plan(run('tick'));
+  assert.deepEqual(command().map(row => row.mode), ['snapshot', 'snapshot']);
+  assert.equal(plan(run('history', automated))[0].entries.length, 0);
+  assert.equal(Object.keys(JSON.parse(readFileSync(repositoryPath, 'utf8')).records).length, 2);
+});
 
 test('CLI recovers a lost create response, then prunes only its own record', t => {
   const { configPath, stateDir, repositoryPath, manualUri, configure, run } = fixture(t, { disconnectOnCreate: true });

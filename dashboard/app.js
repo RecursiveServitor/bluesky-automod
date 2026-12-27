@@ -74,7 +74,7 @@ function editedLists() {
     name: card.dataset.name,
     enabled: card.querySelector('.enabled').checked,
     subjects: lines(card.querySelector('textarea').value),
-    includes: [...card.querySelectorAll('.included:checked')].map(field => field.value),
+    includes: card.includedNames,
   }));
 }
 
@@ -111,11 +111,23 @@ function renderLists(lists, open) {
     field.value = list.subjects.join('\n');
     manual.append(field);
     card.append(title, enabled, manual);
+    card.includedNames = list.includes.filter(name => lists.some(other => other.name === name));
     if (lists.length > 1) {
-      card.append(element('p', 'Include members of other enabled lists'));
-      for (const other of lists) {
-        if (other !== list) card.append(checkbox(other.name, 'included', list.includes.includes(other.name)));
+      // Avoid building a quadratic number of checkboxes during a bulk import.
+      const options = element('div');
+      card.append(options);
+      function populate() {
+        if (!card.open || options.childElementCount) return;
+        options.append(element('p', 'Include members of other enabled lists'));
+        for (const other of lists) {
+          if (other !== list) options.append(checkbox(other.name, 'included', card.includedNames.includes(other.name)));
+        }
       }
+      card.addEventListener('toggle', populate);
+      options.addEventListener('input', () => {
+        card.includedNames = [...options.querySelectorAll('.included:checked')].map(field => field.value);
+      });
+      populate();
     }
     const controls = element('div', undefined, 'button-row');
     if (baseline?.lists?.some(saved => saved.name === list.name)) {
@@ -152,6 +164,13 @@ async function inspectMembers(name) {
         await api('lists/remove', { name, did: member.did });
         await inspectMembers(name);
         notify('Daemon membership removed. Existing blocks are unchanged.');
+      })));
+    }
+    if (member.evidence.some(item => item.source === name && item.kind === 'snapshot')) {
+      why.append(button('Remove from snapshot', () => task(async () => {
+        await api('imports/remove', { name, did: member.did });
+        await inspectMembers(name);
+        notify('Snapshot membership removed. Existing blocks are unchanged.');
       })));
     }
     row.append(who, why, element('td', member.excluded ? 'Excluded' : member.shared ? 'Shared' :
@@ -288,6 +307,8 @@ function ruleEvidence(row) {
         link.rel = 'noopener noreferrer';
         line.append(' · ', link);
       }
+    } else if (item.uri) {
+      line.append(' · ', sourceLink({ ...item, name: 'Public source' }));
     } else if (!item.kind) {
       line.append(' · Direct account match');
     } else if (item.run) {
@@ -498,7 +519,7 @@ function showPlan(title, rows, id) {
 }
 
 function showTab(name) {
-  for (const view of ['rules', 'history']) {
+  for (const view of ['rules', 'imports', 'history']) {
     $(view + '-view').hidden = view !== name;
     if (view === name) $(view + '-tab').setAttribute('aria-current', 'page');
     else $(view + '-tab').removeAttribute('aria-current');
@@ -659,3 +680,174 @@ task(async () => {
   if (status === 'failed') notify('Bluesky authorization could not be completed. Try again.', true);
   else notify(status === 'connected' ? 'Block automation connected.' : '');
 }, 'Loading dashboard…');
+
+let importReview;
+function invalidateImport() {
+  importReview = undefined;
+  $('import-review').hidden = true;
+}
+
+function sourceLink(item) {
+  const [, , author, , key] = item.uri.split('/');
+  const link = element('a', item.name);
+  link.href = 'https://bsky.app/profile/' + encodeURIComponent(author) + '/lists/' + encodeURIComponent(key);
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  return link;
+}
+
+function updateMode() {
+  const mirror = $('import-mode').value === 'mirror';
+  $('mode-help').textContent = mirror
+    ? 'The public list owner can add accounts to your future blocks. Scheduled checks refresh enabled mirrors. Removals never unblock automatically.'
+    : 'Copy exactly the previewed members. Later changes on Bluesky have no effect.';
+  $('commit-import').textContent = mirror ? 'Import mirror' : 'Import snapshot';
+}
+
+function showCoverage(row, result) {
+  const details = element('details', undefined, 'coverage');
+  const label = result.verified ? 'Eligible accounts covered' : result.error ? 'Source unavailable' : 'Coverage incomplete';
+  details.append(element('summary', label + ' · ' + result.blocked + ' blocked · ' + result.missing.length +
+    ' missing · ' + result.held.length + ' held · ' + result.excluded.length + ' excluded'));
+  for (const [field, title] of [['missing', 'Missing'], ['held', 'On hold'], ['excluded', 'Excluded']]) {
+    if (!result[field].length) continue;
+    details.append(element('strong', title));
+    for (const did of result[field]) {
+      const line = element('div');
+      line.append(profile(did));
+      details.append(line);
+    }
+  }
+  row.querySelector('.coverage')?.remove();
+  row.append(details);
+}
+
+async function verifyImports(name) {
+  const results = await api('imports/verify', { name });
+  for (const row of $('imported').children) {
+    const result = results.find(item => item.list === row.dataset.list);
+    if (result) showCoverage(row, result);
+  }
+  notify('Checked saved memberships against individual Bluesky blocks.');
+}
+
+async function syncImports(name) {
+  const results = await api('imports/sync', { name });
+  await refreshImports();
+  const failed = results.filter(result => result.error).length;
+  const sum = key => results.reduce((total, result) => total + result[key], 0);
+  notify('Sync finished. Added ' + sum('added') + ', removed ' + sum('removed') + ' memberships. ' +
+    (failed ? failed + ' mirrors kept their last complete copy.' : 'Blocks update on the next active check.'), !!failed);
+}
+
+async function refreshImports() {
+  const imports = await api('imports');
+  $('import-status').hidden = !imports.length;
+  $('sync-all').hidden = !imports.some(item => item.mode === 'mirror');
+  $('imported').replaceChildren(...imports.map(item => {
+    const row = element('article');
+    row.dataset.list = item.list;
+    const mirror = item.mode === 'mirror';
+    const title = element('strong', item.list + ' · ' + (mirror ? 'Mirror' : 'Snapshot') + ' · ' + item.count + ' members');
+    const info = element('p', 'Source ');
+    info.append(sourceLink(item), ' · Last copied ' + formatTime(item.syncedAt));
+    row.append(title, info);
+    if (item.error) row.append(element('p', 'Sync failed. Kept the previous membership. ' + item.error, 'error'));
+    const controls = element('div', undefined, 'button-row');
+    controls.append(button('Verify blocks', () => task(() => verifyImports(item.list))));
+    if (mirror) {
+      controls.append(button('Sync now', () => task(() => syncImports(item.list))));
+      controls.append(button('Disconnect mirror', () => task(async () => {
+        await api('imports/disconnect', { name: item.list });
+        await refreshImports();
+        notify('Saved the last complete membership as a snapshot. Sync stopped.');
+      })));
+    }
+    row.append(controls);
+    return row;
+  }));
+}
+
+$('imports-tab').addEventListener('click', () => {
+  showTab('imports');
+  task(async () => { await refreshImports(); notify(''); });
+});
+$('sync-all').addEventListener('click', () => task(() => syncImports()));
+$('verify-all').addEventListener('click', () => task(() => verifyImports()));
+$('import-mode').addEventListener('change', updateMode);
+updateMode();
+$('import-links').addEventListener('input', invalidateImport);
+$('public-lists').addEventListener('input', invalidateImport);
+$('discover').addEventListener('click', () => task(async () => {
+  invalidateImport();
+  const lists = await api('imports/discover');
+  $('discovered').hidden = false;
+  $('select-lists').hidden = !lists.some(item => !item.imported);
+  $('select-lists').textContent = 'Select all';
+  $('public-lists').replaceChildren(...lists.map(item => {
+    if (item.imported) return element('p', item.name + ' · Imported as ' + item.imported);
+    const label = checkbox(item.name, 'public-source', false);
+    label.firstChild.value = item.uri;
+    label.append(element('span', item.uri.split('/').at(-1), 'detail'));
+    return label;
+  }));
+  notify(lists.length ? '' : 'No public moderation lists found for this account.');
+}, 'Reading your moderation lists…'));
+$('select-lists').addEventListener('click', () => {
+  const boxes = [...$('public-lists').querySelectorAll('input')];
+  const select = boxes.some(box => !box.checked);
+  for (const box of boxes) box.checked = select;
+  $('select-lists').textContent = select ? 'Clear selection' : 'Select all';
+  invalidateImport();
+});
+$('preview-import').addEventListener('click', () => task(async () => {
+  invalidateImport();
+  const sources = [...$('public-lists').querySelectorAll('input:checked')].map(field => field.value)
+    .concat(lines($('import-links').value));
+  if (!sources.length) throw new Error('Select a list or paste a Bluesky list link.');
+  const report = await api('imports/preview', { sources });
+  if (report.previewId && report.editRevision !== baseline.revision) {
+    throw new Error('Your saved rules changed in another session. Reload the dashboard before importing.');
+  }
+  importReview = report;
+  $('import-names').replaceChildren(...report.lists.map(item => {
+    const row = element('p');
+    row.append(sourceLink(item), ' → ' + item.list + ' · ' + item.count + ' members');
+    return row;
+  }), ...report.skipped.map(item => element('p', item.list + ' · Already imported')));
+  $('import-counts').textContent = report.previewId ? report.unique + ' unique accounts · ' + report.overlapping +
+    ' on multiple selected lists · ' + report.existing + ' already blocked · ' + report.excluded +
+    ' excluded · ' + report.held + ' held · ' + report.creates + ' new blocks' : 'No new lists to import.';
+  $('import-options').hidden = !report.previewId;
+  $('import-review').hidden = false;
+  $('import-review').focus();
+  notify('');
+}, 'Reading memberships and checking existing blocks…'));
+$('commit-import').addEventListener('click', () => task(async () => {
+  if (!importReview?.previewId) throw new Error('Preview the import again.');
+  const local = editedLists();
+  if (importReview.lists.some(item => local.some(list => list.name === item.list))) {
+    throw new Error('A new list has the same name as an unsaved list. Save your changes and preview again.');
+  }
+  const result = await api('imports/' + $('import-mode').value, {
+    id: importReview.previewId, enabled: $('import-enable').checked,
+  });
+  invalidateImport();
+  $('import-links').value = '';
+  $('discovered').hidden = true;
+  $('public-lists').replaceChildren();
+  const saved = await api('rules');
+  const additions = saved.lists.filter(list => result.lists.some(row => row.list === list.name));
+  baseline.lists = saved.lists;
+  baseline.revision = saved.revision;
+  renderLists([...local, ...additions]);
+  $('submission-settings').open = false;
+  choices($('token-list'), saved.lists, 'Unlisted submissions', $('token-list').value);
+  markDirty();
+  await refreshImports();
+  await refreshHistory();
+  notify('Imported ' + result.lists.length + ' lists. ' + (result.enabled
+    ? result.queued + ' blocks queued.' + (history.paused ? ' Automation is paused.' :
+      hosted ? ' Track progress in Block history.' : ' Run tick or recover to process the queue.')
+    : 'Automation is disabled for these lists.'));
+}, 'Saving private lists…'));

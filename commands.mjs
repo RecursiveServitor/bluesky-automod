@@ -13,6 +13,7 @@ import { accountStore, openDatabase } from './state.mjs';
 import { migrateAccount } from './migration.mjs';
 import { due, scheduleRetry } from './batches.mjs';
 import { validListArgs, validListName } from './lists.mjs';
+import { currentImportPlan, importedMemberships, runImports, syncMirrors, validImportArgs } from './imports.mjs';
 
 const usage = `Usage:
   ./automod [--config FILE] plan [--prune]
@@ -28,6 +29,12 @@ const usage = `Usage:
   ./automod [--config FILE] lists why DID
   ./automod [--config FILE] lists release LIST [REVISION]
   ./automod [--config FILE] lists remove LIST DID
+  ./automod [--config FILE] imports [discover]
+  ./automod [--config FILE] imports preview all|URL...
+  ./automod [--config FILE] imports snapshot|mirror [disabled] PREVIEW_ID|all|URL...
+  ./automod [--config FILE] imports sync|verify [LIST]
+  ./automod [--config FILE] imports disconnect LIST
+  ./automod [--config FILE] imports remove LIST DID
   ./automod [--config FILE] profiles DID [DID ...]
   ./automod [--config FILE] rules show|active|status
   ./automod [--config FILE] rules preview|activate FILE
@@ -90,8 +97,15 @@ export async function runCommand(args, {
       }
     }
     if (['tick', 'recover'].includes(positionals[0])) {
-      const { state } = accounts.load(config.accountDid, { includeEntries: false });
+      const { state, save } = accounts.load(config.accountDid, { includeEntries: false });
       if (state.paused) return emit({ action: 'skipped', reason: 'Scheduled runs are paused' });
+      if (positionals[0] === 'tick') {
+        const sources = accounts.imports(config.accountDid);
+        if (sources.some(item => item.mode === 'mirror')) {
+          const results = await syncMirrors(activeConfig(config, state), makePds(config), sources, state, save, undefined, true);
+          for (const result of results) emit({ action: 'mirror', ...result });
+        }
+      }
       const revision = editorRevision(revisionOf(original), policyOf(activeConfig(config, state)));
       const jobs = recoverOnTick || positionals[0] === 'recover' ? accounts.interruptedPreviews(config.accountDid) : [];
       for (const preview of jobs.reverse()) {
@@ -122,7 +136,7 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
   const [command, argument, input] = positionals;
   const did = config.accountDid;
   const revision = revisionOf(original);
-  const includePreviews = command === 'undo' ||
+  const includePreviews = command === 'undo' || (command === 'imports' && ['snapshot', 'mirror'].includes(argument)) ||
     (command === 'rules' && ['preview', 'queue', 'once', 'discard', 'activate'].includes(argument));
   const includeEntries = command === 'rules' ? ['preview', 'once'].includes(argument) :
     !['profiles', 'pause', 'unpause'].includes(command);
@@ -130,11 +144,20 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
   const { state, save } = accounts.load(did, { includeEntries, includePreviews, subject });
   const pds = makePds(config);
   const active = activeConfig(config, state);
-  const submissions = () => accounts.members(did);
+  const submissions = () => [...accounts.members(did), ...importedMemberships(accounts.imports(did))];
   const activeRevision = policyRevision(active);
   const activePolicy = policyOf(active);
   const editRevision = editorRevision(revision, activePolicy);
   const remaining = preview => remainingCandidates(preview, accounts.runHistory(did, preview.runId));
+  async function checkConfig() {
+    if (configPath && revisionOf(await readFile(configPath, 'utf8')) !== revision) {
+      throw new Error('Rules have changed. Reload them before saving.');
+    }
+  }
+  if (command === 'imports') {
+    emit(await runImports({ args: positionals, active, accounts, state, save, pds, revision, editRevision, checkConfig }));
+    return;
+  }
   if (command === 'rules') {
     if (argument === 'show' || argument === 'active') {
       emit({ ...activePolicy, revision: editRevision });
@@ -158,6 +181,7 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
       if (preview.runId) {
         run.id = preview.runId;
         preview.plan = remaining(preview);
+        if (preview.importBatch) preview.plan = currentImportPlan(preview.plan, accounts.imports(did));
       } else {
         preview.runId = run.id;
         preview.startedAt = run.startedAt;
@@ -209,11 +233,12 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
       }
       emit({ policy: policyOf(updated, editRevision), plan, previewId });
     } else {
-      if (configPath && revisionOf(await readFile(configPath, 'utf8')) !== revision) {
-        throw new Error('Rules have changed. Reload them before saving.');
-      }
+      await checkConfig();
       const policy = policyOf(updated);
-      if (policyRevision(policy) !== activeRevision) delete state.previews;
+      if (policyRevision(policy) !== activeRevision) {
+        delete state.previews;
+        state.importReview = null;
+      }
       state.activePolicy = policy;
       state.syncLists = policy.lists ?? [];
       await save();
@@ -418,6 +443,7 @@ function validInvocation(args, prune) {
   if (command === 'undo') return count === 2 && idPattern.test(argument);
   if (command === 'submit') return count === 2 || (count === 3 && validListName(args[2]));
   if (command === 'lists') return validListArgs(args);
+  if (command === 'imports') return validImportArgs(args);
   if (command === 'profiles') return count >= 2 && count <= 26 && args.slice(1).every(did => didPattern.test(did));
   if (command === 'history') return count === 1 || (count === 2 && didPattern.test(argument));
   if (['keep', 'resume', 'release'].includes(command)) return count === 2 && didPattern.test(argument);
