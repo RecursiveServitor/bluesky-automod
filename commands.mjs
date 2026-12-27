@@ -2,29 +2,36 @@ import { randomUUID } from 'node:crypto';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { didPattern, Pds, profiles, readConfig } from './pds.mjs';
+import { didPattern, matches, Pds, profiles, readConfig } from './pds.mjs';
 import { normalizePolicy, policyOf, revisionOf } from './policy.mjs';
 import { execute, reconcile, recordEvent } from './reconcile.mjs';
 import {
-  capture, editorRevision, idPattern, inspect, policyRevision, remainingCandidates, reviewedPlan, undoPlan, validRuleArgs,
+  capture, editorRevision, idPattern, inspect, inspectList, policyRevision, remainingCandidates, reviewedPlan, undoPlan, validRuleArgs,
 } from './review.mjs';
 import { readSubmission, SubmissionError, submissionReceipt, submittedPlan } from './submission.mjs';
 import { accountStore, openDatabase } from './state.mjs';
 import { migrateAccount } from './migration.mjs';
+import { due, scheduleRetry } from './batches.mjs';
+import { validListArgs, validListName } from './lists.mjs';
 
 const usage = `Usage:
   ./automod [--config FILE] plan [--prune]
   ./automod [--config FILE] apply [--prune]
-  ./automod [--config FILE] tick
+  ./automod [--config FILE] tick|recover
   ./automod [--config FILE] pause|unpause
   ./automod [--config FILE] history [DID]
   ./automod [--config FILE] keep|release|resume DID
   ./automod [--config FILE] undo RUN_ID
-  ./automod [--config FILE] submit FILE
+  ./automod [--config FILE] submit FILE [LIST]
+  ./automod [--config FILE] lists
+  ./automod [--config FILE] lists inspect LIST
+  ./automod [--config FILE] lists why DID
+  ./automod [--config FILE] lists release LIST [REVISION]
+  ./automod [--config FILE] lists remove LIST DID
   ./automod [--config FILE] profiles DID [DID ...]
   ./automod [--config FILE] rules show|active|status
   ./automod [--config FILE] rules preview|activate FILE
-  ./automod [--config FILE] rules once|discard PREVIEW_ID
+  ./automod [--config FILE] rules once|queue|discard PREVIEW_ID
   ./automod serve [--config FILE] [--port PORT]
   ./automod host --origin HTTPS_ORIGIN [--port PORT] [--interval-seconds SECONDS]
   ./automod remote invite|uninvite DID
@@ -38,6 +45,9 @@ export async function runCommand(args, {
   inputText,
   expectedAccount,
   accounts,
+  signal,
+  workerActive = false,
+  recoverOnTick = true,
 } = {}) {
   const { values, positionals } = parseArgs({
     args,
@@ -71,24 +81,56 @@ export async function runCommand(args, {
       accounts = accountStore(db);
       await migrateAccount(accounts, stateDir, config);
     }
-    return await runAccountCommand({ values, positionals, config, configPath, original, accounts, makePds, emit, inputText });
+    const context = { values, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, workerActive };
+    if (configPath && (config.lists?.length || accounts.listNames(config.accountDid).length)) {
+      const { state, save } = accounts.load(config.accountDid, { includeEntries: false });
+      if (!state.activePolicy) {
+        state.syncLists = config.lists ?? [];
+        save();
+      }
+    }
+    if (['tick', 'recover'].includes(positionals[0])) {
+      const { state } = accounts.load(config.accountDid, { includeEntries: false });
+      if (state.paused) return emit({ action: 'skipped', reason: 'Scheduled runs are paused' });
+      const revision = editorRevision(revisionOf(original), policyOf(activeConfig(config, state)));
+      const jobs = recoverOnTick || positionals[0] === 'recover' ? accounts.interruptedPreviews(config.accountDid) : [];
+      for (const preview of jobs.reverse()) {
+        if (signal?.aborted) break;
+        if (configPath && preview.suspended === 'authorization' && process.env.BSKY_AUTOMOD_APP_PASSWORD) {
+          delete preview.suspended;
+        }
+        if (preview.editRevision !== revision || !due(preview)) continue;
+        try {
+          await runAccountCommand({ ...context, positionals: ['rules', 'once', preview.id] });
+        } catch (error) {
+          emit({ action: 'interrupted', runId: preview.runId, error: error.message });
+        }
+      }
+      if (positionals[0] === 'recover') return;
+    }
+    return await runAccountCommand(context);
   } finally {
     db?.close();
   }
 }
 
-async function runAccountCommand({ values, positionals, config, configPath, original, accounts, makePds, emit, inputText }) {
+function activeConfig(config, state) {
+  return state.activePolicy ? readConfig({ ...config, lists: [], ...state.activePolicy }) : config;
+}
+
+async function runAccountCommand({ values, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, workerActive }) {
   const [command, argument, input] = positionals;
   const did = config.accountDid;
   const revision = revisionOf(original);
   const includePreviews = command === 'undo' ||
-    (command === 'rules' && ['preview', 'once', 'discard', 'activate'].includes(argument));
+    (command === 'rules' && ['preview', 'queue', 'once', 'discard', 'activate'].includes(argument));
   const includeEntries = command === 'rules' ? ['preview', 'once'].includes(argument) :
     !['profiles', 'pause', 'unpause'].includes(command);
   const subject = ['history', 'keep', 'resume', 'release'].includes(command) ? argument : undefined;
   const { state, save } = accounts.load(did, { includeEntries, includePreviews, subject });
   const pds = makePds(config);
-  const active = readConfig({ ...config, ...state.activePolicy });
+  const active = activeConfig(config, state);
+  const submissions = () => accounts.members(did);
   const activeRevision = policyRevision(active);
   const activePolicy = policyOf(active);
   const editRevision = editorRevision(revision, activePolicy);
@@ -109,7 +151,7 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
       emit({ discarded: input });
       return;
     }
-    if (argument === 'once') {
+    if (argument === 'once' || argument === 'queue') {
       const preview = state.previews?.[input];
       if (preview?.editRevision !== editRevision) throw new Error('Rules have changed. Preview the rules again.');
       const run = startRun('once', preview.revision);
@@ -120,13 +162,26 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
         preview.runId = run.id;
         preview.startedAt = run.startedAt;
       }
+      delete preview.retryAt;
+      delete preview.suspended;
+      delete preview.error;
+      if (argument === 'queue') {
+        await save();
+        emit({ queued: true, runId: run.id, previewId: input, paused: !!state.paused });
+        return;
+      }
       await runWithStatus(state, run, save, async () => {
-        const snapshot = await pds.snapshot();
-        const plan = reviewedPlan(preview, pds, state, snapshot);
-        // Retire skips before writing. Retrying must never expand the batch.
-        preview.plan = plan.filter(row => row.action === 'create');
-        await applyPlan(pds, state, snapshot, plan, save, emit, run);
-        delete state.previews[input];
+        try {
+          const snapshot = await pds.snapshot();
+          const plan = reviewedPlan(preview, pds, state, snapshot);
+          // Retire skips before writing. Retrying must never expand the batch.
+          preview.plan = plan.filter(row => row.action === 'create');
+          await applyPlan(pds, state, snapshot, plan, save, emit, run, signal);
+          delete state.previews[input];
+        } catch (error) {
+          if (!signal?.aborted) scheduleRetry(preview, error);
+          throw error;
+        }
       });
       return;
     }
@@ -134,9 +189,10 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
     if (draft?.revision !== undefined && draft.revision !== editRevision) {
       throw new Error('Rules have changed. Reload the active rules before editing them.');
     }
-    const updated = await normalizePolicy(config, draft);
+    if (draft && draft.lists === undefined && active.lists?.length) draft.lists = active.lists;
+    const updated = await normalizePolicy({ ...config, lists: [] }, draft);
     if (argument === 'preview') {
-      const { plan } = await inspect(updated, pds, structuredClone(state), { excluded: true });
+      const { plan } = await inspect(updated, pds, structuredClone(state), { excluded: true, submissions: submissions() });
       const candidates = plan.filter(row => row.action === 'create');
       let previewId;
       if (candidates.length) {
@@ -159,9 +215,40 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
       const policy = policyOf(updated);
       if (policyRevision(policy) !== activeRevision) delete state.previews;
       state.activePolicy = policy;
+      state.syncLists = policy.lists ?? [];
       await save();
       emit({ ...policy, revision: editorRevision(revision, policy) });
     }
+    return;
+  }
+
+  if (command === 'lists') {
+    const lists = active.lists ?? [];
+    if (!argument) {
+      emit(lists.map(list => ({ ...list, rules: active.rules.filter(rule => rule.list === list.name).map(rule => rule.name) })));
+      return;
+    }
+    if (argument === 'why') {
+      const current = await matches(active, undefined, { submissions: submissions(), includeDisabled: true });
+      const evidence = current.get(input) ?? [];
+      const enabled = new Set(lists.filter(item => item.enabled).map(item => item.name));
+      emit({ did: input, excluded: active.allow.includes(input) || input === did,
+        status: state.entries[input]?.kind ?? 'untracked', original: state.entries[input]?.provenance,
+        evidence, lists: [...new Set(evidence.map(ref => ref.list).filter(Boolean))].map(name => ({
+          name, enabled: enabled.has(name),
+        })) });
+      return;
+    }
+    if (!lists.some(list => list.name === input)) throw new Error('Unknown list.');
+    const detail = positionals[3];
+    if (argument === 'remove') {
+      emit({ removed: accounts.removeMember(did, input, detail) });
+      return;
+    }
+    const { report, snapshot, plan } = await inspectList(active, input, submissions(), pds, state);
+    if (argument === 'inspect') return emit(report);
+    if (detail && report.revision !== detail) throw new Error('The blocks have changed. Inspect the list again.');
+    await applyPlan(pds, state, snapshot, plan, save, emit);
     return;
   }
 
@@ -172,7 +259,11 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
 
   if (command === 'submit') {
     const body = JSON.parse(argument === '-' && inputText !== undefined ? inputText : await readDraft(argument));
-    const { dids, digest, key } = readSubmission(body);
+    const { dids, digest, key: requestKey } = readSubmission(body);
+    const list = input && active.lists?.find(item => item.name === input);
+    const scope = input && accounts.listId(did, input);
+    if (input && (!list || !scope)) throw new SubmissionError(404, 'Unknown list.');
+    const key = requestKey && scope ? revisionOf(scope + ':' + requestKey) : requestKey;
     const previous = accounts.submission(did, key);
     if (previous && previous.digest !== digest) {
       throw new SubmissionError(409, 'This requestId was already used for a different set of DIDs.');
@@ -182,6 +273,7 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
       return;
     }
     if (state.paused) throw new SubmissionError(409, 'Automation is paused.');
+    if (list && !list.enabled) throw new SubmissionError(409, 'List automation is disabled.');
     const run = startRun('submit', activeRevision);
     if (previous) run.id = previous.runId;
     if (key) state.submission = { key, value: { digest, runId: run.id } };
@@ -189,6 +281,12 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
     await runWithStatus(state, run, save, async () => {
       const snapshot = await pds.snapshot();
       const plan = submittedPlan(active, dids, pds, state, snapshot);
+      if (list) {
+        for (const row of plan) {
+          row.evidence = [{ list: input, source: input, rule: 'Daemon submission', kind: 'daemon', run: run.id }];
+        }
+        state.addMembers = { name: input, subjects: plan.map(row => row.did), run: run.id };
+      }
       await applyPlan(pds, state, snapshot, plan, save, () => {}, run);
       receipt = submissionReceipt(run, dids, plan, { history: accounts.runHistory(did, run.id) });
       if (key) state.submission.value.receipt = receipt;
@@ -202,7 +300,7 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
     emit({
       account: state.account,
       paused: state.paused ?? false,
-      lastRun: state.lastRun?.status === 'running' ? { ...state.lastRun, status: 'interrupted' } : state.lastRun,
+      lastRun: state.lastRun?.status === 'running' && !workerActive ? { ...state.lastRun, status: 'interrupted' } : state.lastRun,
       entries: entries.map(([did, entry]) => ({
         did, ...entry, ...(entry.key ? { uri: pds.uri(entry.key) } : {}),
       })),
@@ -210,7 +308,8 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
       interruptedBatches: argument ? undefined : accounts.interruptedPreviews(did)
         .filter(preview => preview.editRevision === editRevision)
         .map(preview => ({ previewId: preview.id, runId: preview.runId, startedAt: preview.startedAt,
-          remaining: remaining(preview) })),
+          retryAt: preview.retryAt, suspended: preview.suspended, failures: preview.failures,
+          error: preview.error, remaining: remaining(preview) })),
     });
     return;
   }
@@ -237,11 +336,6 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
     return;
   }
 
-  if (command === 'tick' && state.paused) {
-    emit({ action: 'skipped', reason: 'Scheduled runs are paused' });
-    return;
-  }
-
   if (command === 'release') {
     const entry = state.entries[argument];
     if (entry?.kind === 'held' && entry.reason === 'Released by the user') {
@@ -258,24 +352,40 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
   }
 
   if (command === 'undo') {
-    const snapshot = await pds.snapshot();
-    const plan = undoPlan(argument, pds, state, snapshot, accounts.runHistory(did, argument));
-    for (const [id, preview] of Object.entries(state.previews)) {
-      if (preview.runId === argument) delete state.previews[id];
+    const pending = Object.values(state.previews).find(preview => preview.runId === argument);
+    const events = accounts.runHistory(did, argument);
+    if (pending) {
+      delete state.previews[pending.id];
+      await save();
+      emit({ discarded: pending.id });
+      if (!events.some(event => event.action === 'blocked') &&
+          !Object.values(state.entries).some(entry => entry.provenance?.run === argument)) return;
     }
+    const coverage = active.lists?.length ? await matches(active, undefined, { submissions: submissions() }) : new Map();
+    const snapshot = await pds.snapshot();
+    const plan = undoPlan(argument, pds, state, snapshot, events).map(row => {
+      if (row.action !== 'delete') return row;
+      const current = new Set(coverage.get(row.did)?.map(ref => ref.list));
+      const original = state.entries[row.did].provenance?.evidence ?? [];
+      const named = original.some(ref => ref.list);
+      if (current.size > 1 || [...current].some(list => list ? !original.some(ref => ref.list === list) : named)) {
+        return { action: 'skipped', did: row.did, reason: 'Another active source still requires this block' };
+      }
+      return row;
+    });
     await applyPlan(pds, state, snapshot, plan, save, emit);
     return;
   }
 
   if (command === 'plan') {
-    const { plan } = await inspect(active, pds, state, { prune: values.prune });
+    const { plan } = await inspect(active, pds, state, { prune: values.prune, submissions: submissions() });
     for (const item of plan) emit(item);
     return;
   }
 
   const run = startRun(command, activeRevision);
   await runWithStatus(state, run, save, async () => {
-    const { snapshot, plan } = await inspect(active, pds, state, { prune: values.prune });
+    const { snapshot, plan } = await inspect(active, pds, state, { prune: values.prune, submissions: submissions() });
     await applyPlan(pds, state, snapshot, plan, save, emit, run);
   });
 }
@@ -306,19 +416,21 @@ function validInvocation(args, prune) {
   if (prune && !['plan', 'apply'].includes(command)) return false;
   if (command === 'rules') return validRuleArgs(args);
   if (command === 'undo') return count === 2 && idPattern.test(argument);
-  if (command === 'submit') return count === 2;
+  if (command === 'submit') return count === 2 || (count === 3 && validListName(args[2]));
+  if (command === 'lists') return validListArgs(args);
   if (command === 'profiles') return count >= 2 && count <= 26 && args.slice(1).every(did => didPattern.test(did));
   if (command === 'history') return count === 1 || (count === 2 && didPattern.test(argument));
   if (['keep', 'resume', 'release'].includes(command)) return count === 2 && didPattern.test(argument);
-  return ['plan', 'apply', 'tick', 'pause', 'unpause'].includes(command) && count === 1;
+  return ['plan', 'apply', 'tick', 'recover', 'pause', 'unpause'].includes(command) && count === 1;
 }
 
-async function applyPlan(pds, state, snapshot, plan, save, emit, run) {
+async function applyPlan(pds, state, snapshot, plan, save, emit, run, signal) {
   for (const item of plan) emit(item);
   await save();
   if (plan.some(({ action }) => action === 'create' || action === 'delete')) {
+    signal?.throwIfAborted();
     await pds.login(process.env.BSKY_AUTOMOD_APP_PASSWORD);
-    await execute(pds, state, snapshot, plan, save, emit, run);
+    await execute(pds, state, snapshot, plan, save, emit, run, signal);
   }
 }
 

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { eligibleTargets, matches } from './pds.mjs';
 import { policyOf, revisionOf } from './policy.mjs';
 import { reconcile } from './reconcile.mjs';
+import { destinations } from './lists.mjs';
 
 export const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 export const fileRuleActions = ['preview', 'activate'];
@@ -11,7 +12,7 @@ export function validRuleArgs(args) {
   const [, action, argument] = args;
   return (args.length === 2 && plainRuleActions.includes(action)) ||
     (args.length === 3 && (fileRuleActions.includes(action) ||
-      (['once', 'discard'].includes(action) && idPattern.test(argument))));
+      (['once', 'queue', 'discard'].includes(action) && idPattern.test(argument))));
 }
 
 export function policyRevision(policy) {
@@ -22,8 +23,8 @@ export function editorRevision(configRevision, policy) {
   return revisionOf(JSON.stringify([configRevision, policy]));
 }
 
-export async function inspect(policy, pds, state, { prune = false, excluded = false } = {}) {
-  const evidence = await matches(policy);
+export async function inspect(policy, pds, state, { prune = false, excluded = false, submissions } = {}) {
+  const evidence = await matches(policy, undefined, { submissions });
   const desired = eligibleTargets(policy, evidence);
   const snapshot = await pds.snapshot();
   const plan = reconcile(pds, state, snapshot, desired, prune)
@@ -42,6 +43,35 @@ export async function inspect(policy, pds, state, { prune = false, excluded = fa
 
 export function capture(plan, revision) {
   return { id: randomUUID(), revision, at: new Date().toISOString(), plan };
+}
+
+export async function inspectList(policy, name, submissions, pds, state) {
+  const all = await matches(policy, undefined, { submissions, includeDisabled: true });
+  const active = destinations(policy.lists, false);
+  const snapshot = await pds.snapshot();
+  const members = [];
+  const plan = [];
+  for (const [did, evidence] of all) {
+    if (!evidence.some(ref => ref.list === name)) continue;
+    const sources = evidence.filter(ref => !ref.list || active.get(ref.source).has(ref.list));
+    const shared = sources.some(ref => ref.list !== name);
+    const lists = [...new Set(evidence.map(ref => ref.list).filter(Boolean))];
+    const entry = state.entries[did];
+    const managed = entry?.provenance?.evidence?.some(ref => ref.list);
+    const excluded = did === policy.accountDid || policy.allow.includes(did);
+    let release = false;
+    if (managed && !shared && !excluded) {
+      const [row] = reconcile(pds, state, snapshot, new Map(), false, did);
+      if (row?.action === 'delete') {
+        plan.push(row);
+        release = true;
+      }
+    }
+    members.push({ did, lists, evidence, shared, excluded, release,
+      status: state.entries[did]?.kind ?? (snapshot.subjects.has(did) ? 'external' : 'unblocked') });
+  }
+  const revision = revisionOf(JSON.stringify(plan.map(({ did }) => [did, state.entries[did].key, state.entries[did].cid])));
+  return { snapshot, plan, report: { name, members, revision, releasable: plan.length } };
 }
 
 // A confirmed create stays finished even if it has since been released or pruned.

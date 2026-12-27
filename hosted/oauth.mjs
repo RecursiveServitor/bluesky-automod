@@ -153,7 +153,7 @@ export async function createOAuth(origin, store, networkFetch = globalThis.fetch
         return session;
       } catch (error) {
         await oauth[Symbol.asyncDispose]();
-        if (error.message.includes('Reconnect Bluesky')) throw error;
+        if (error.message.includes('Reconnect Bluesky')) throw Object.assign(error, { authorization: true });
         throw new Error('Could not restore Bluesky automation. Try again or reconnect the account.');
       }
     },

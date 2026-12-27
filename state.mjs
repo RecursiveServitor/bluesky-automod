@@ -1,5 +1,6 @@
 import { chmodSync, closeSync, lstatSync, openSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
 
 export function openDatabase(path) {
   try {
@@ -62,8 +63,32 @@ export function accountStore(db) {
       account TEXT NOT NULL REFERENCES state_accounts(did), key TEXT NOT NULL, value TEXT NOT NULL,
       PRIMARY KEY (account, key)
     );
+    CREATE TABLE IF NOT EXISTS state_lists (
+      account TEXT NOT NULL REFERENCES state_accounts(did), name TEXT NOT NULL,
+      id TEXT NOT NULL UNIQUE, token TEXT UNIQUE, PRIMARY KEY (account, name)
+    );
+    CREATE TABLE IF NOT EXISTS state_members (
+      account TEXT NOT NULL, list TEXT NOT NULL, subject TEXT NOT NULL, run TEXT NOT NULL,
+      FOREIGN KEY (account, list) REFERENCES state_lists(account, name) ON DELETE CASCADE,
+      PRIMARY KEY (account, list, subject)
+    );
   `);
   const prepare = sql => db.prepare(sql);
+  const list = prepare('SELECT id FROM state_lists WHERE account = ? AND name = ?');
+  const names = prepare('SELECT name FROM state_lists WHERE account = ?');
+  const createList = prepare('INSERT INTO state_lists (account, name, id) VALUES (?, ?, ?)');
+  const deleteList = prepare('DELETE FROM state_lists WHERE account = ? AND name = ?');
+  const members = prepare('SELECT list, subject AS did, run FROM state_members WHERE account = ? ORDER BY rowid');
+  const addMember = prepare('INSERT OR IGNORE INTO state_members (account, list, subject, run) VALUES (?, ?, ?, ?)');
+  const dropMember = prepare('DELETE FROM state_members WHERE account = ? AND list = ? AND subject = ?');
+
+  function syncLists(did, lists) {
+    const wanted = new Set(lists.map(item => item.name));
+    for (const { name } of names.all(did)) {
+      if (!wanted.delete(name)) deleteList.run(did, name);
+    }
+    for (const name of wanted) createList.run(did, name, randomUUID());
+  }
   const account = prepare('SELECT config, metadata FROM state_accounts WHERE did = ?');
   const ids = prepare('SELECT did FROM state_accounts WHERE config IS NOT NULL');
   const insertAccount = prepare('INSERT INTO state_accounts (did, config, metadata) VALUES (?, ?, ?)');
@@ -80,6 +105,12 @@ export function accountStore(db) {
   const previews = prepare('SELECT id AS key, value FROM state_previews WHERE account = ?');
   const interrupted = prepare(`SELECT value FROM state_previews
     WHERE account = ? AND json_extract(value, '$.runId') IS NOT NULL ORDER BY rowid DESC`);
+  const pending = prepare(`SELECT DISTINCT p.account FROM state_previews p
+    JOIN state_accounts a ON a.did = p.account
+    WHERE json_extract(p.value, '$.runId') IS NOT NULL
+      AND json_extract(p.value, '$.suspended') IS NULL
+      AND coalesce(json_extract(p.value, '$.retryAt'), '') <= ?
+      AND NOT coalesce(json_extract(a.metadata, '$.paused'), 0)`);
   const updatePreview = prepare(`INSERT INTO state_previews (account, id, value) VALUES (?, ?, ?)
     ON CONFLICT (account, id) DO UPDATE SET value = excluded.value`);
   const removePreview = prepare('DELETE FROM state_previews WHERE account = ? AND id = ?');
@@ -94,6 +125,7 @@ export function accountStore(db) {
     transaction(db, () => {
       if (account.get(did)) return;
       insertAccount.run(did, config, metadata(state));
+      syncLists(did, state.activePolicy?.lists ?? []);
       for (const [subject, entry] of Object.entries(state.entries ?? {})) updateEntry.run(did, subject, JSON.stringify(entry));
       for (const event of state.history ?? []) append(did, event);
       for (const [id, preview] of Object.entries(state.previews ?? {})) updatePreview.run(did, id, JSON.stringify(preview));
@@ -127,6 +159,11 @@ export function accountStore(db) {
       transaction(db, () => {
         if (persisted === undefined) insertAccount.run(did, null, next);
         else if (persisted !== next) updateAccount.run(next, did);
+        if (!changedSubject && state.syncLists) syncLists(did, state.syncLists);
+        if (!changedSubject && state.addMembers) {
+          const { name, subjects, run } = state.addMembers;
+          for (const subject of subjects) addMember.run(did, name, subject, run);
+        }
         for (const [id, value] of entryChanges) {
           if (value === undefined) removeEntry.run(did, id);
           else updateEntry.run(did, id, value);
@@ -141,6 +178,10 @@ export function accountStore(db) {
         }
       });
       persisted = next;
+      if (!changedSubject) {
+        delete state.syncLists;
+        delete state.addMembers;
+      }
       for (const [index, rows] of [[entryIndex, entryChanges], [previewIndex, previewChanges]]) {
         for (const [id, value] of rows) {
           if (value === undefined) index.delete(id);
@@ -158,7 +199,12 @@ export function accountStore(db) {
     exists: did => !!account.get(did),
     initialized: () => ids.all().map(row => row.did),
     importAccount, load,
+    listId: (did, name) => list.get(did, name)?.id,
+    listNames: did => names.all(did).map(row => row.name),
+    members: did => members.all(did),
+    removeMember: (did, name, subject) => dropMember.run(did, name, subject).changes > 0,
     interruptedPreviews: did => decode(interrupted.all(did)),
+    dueAccounts: () => pending.all(new Date().toISOString()).map(row => row.account),
     history: (did, subject) => decode(subject ? subjectEvents.all(did, subject) : events.all(did)),
     runHistory: (did, run) => decode(runEvents.all(did, run)),
     submission: (did, key) => key === undefined ? undefined : JSON.parse(submission.get(did, key)?.value ?? 'null') ?? undefined,

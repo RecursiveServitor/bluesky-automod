@@ -68,12 +68,21 @@ async function main() {
   const web = createServer(app.web);
   let currentTick;
   let timer;
+  let recoveryTimer;
+  const recoveries = new Set();
   try {
     const ready = Promise.all([once(web, 'listening'), once(control, 'listening')]);
     web.listen(port, '127.0.0.1');
     control.listen(socket);
     await ready;
     await chmod(socket, 0o600);
+    function recover() {
+      const recovery = app.recover().catch(() => console.error('Batch recovery failed.'))
+        .finally(() => recoveries.delete(recovery));
+      recoveries.add(recovery);
+    }
+    recover();
+    recoveryTimer = setInterval(recover, 5000);
     timer = setInterval(() => {
       if (currentTick) return;
       currentTick = app.tick().catch(() => console.error('Scheduled run management failed.'))
@@ -86,7 +95,8 @@ async function main() {
     });
   } finally {
     clearInterval(timer);
-    await Promise.all([new Promise(resolve => web.close(resolve)), new Promise(resolve => control.close(resolve)), currentTick]);
+    clearInterval(recoveryTimer);
+    await Promise.all([new Promise(resolve => web.close(resolve)), new Promise(resolve => control.close(resolve)), currentTick, ...recoveries]);
     await oauth.close();
     store.close();
   }

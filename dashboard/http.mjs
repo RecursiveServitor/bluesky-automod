@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { didPattern, profiles } from '../pds.mjs';
 import { idPattern } from '../review.mjs';
+import { validListArgs } from '../lists.mjs';
 
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
@@ -56,6 +57,12 @@ export async function bodyOf(request) {
 export async function api(run, method, url, body) {
   const path = url.pathname;
   if (method === 'GET') {
+    if (path === '/api/lists') return (await run(['lists']))[0];
+    if (path === '/api/lists/why') {
+      const did = url.searchParams.get('did');
+      if (!did || !didPattern.test(did)) throw new RequestError(400, 'Enter a valid account DID.');
+      return (await run(['lists', 'why', did]))[0];
+    }
     if (path === '/api/rules') return (await run(['rules', 'show']))[0];
     if (path === '/api/rules/active') return (await run(['rules', 'active']))[0];
     if (path === '/api/rules/status') return (await run(['rules', 'status']))[0];
@@ -65,9 +72,17 @@ export async function api(run, method, url, body) {
       return (await run(did ? ['history', did] : ['history']))[0];
     }
   } else if (method === 'POST') {
+    if (['/api/lists/inspect', '/api/lists/release', '/api/lists/remove'].includes(path)) {
+      const action = path.split('/').at(-1);
+      const args = ['lists', action, body.name];
+      if (action !== 'inspect') args.push(action === 'remove' ? body.did : body.revision);
+      if (!args.every(item => typeof item === 'string') || !validListArgs(args)) throw new RequestError(400, 'Invalid list request.');
+      const result = await run(args);
+      return action === 'release' ? result : result[0];
+    }
     if (path === '/api/rules/preview') return (await run(['rules', 'preview', '-'], body))[0];
     if (path === '/api/rules/activate') return (await run(['rules', 'activate', '-'], body))[0];
-    if (['/api/rules/once', '/api/rules/discard', '/api/undo'].includes(path)) {
+    if (['/api/rules/once', '/api/rules/queue', '/api/rules/discard', '/api/undo'].includes(path)) {
       if (typeof body.id !== 'string' || !idPattern.test(body.id)) throw new RequestError(400, 'Enter a valid ID.');
       return run([...path.slice('/api/'.length).split('/'), body.id]);
     }

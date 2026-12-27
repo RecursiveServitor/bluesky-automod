@@ -4,14 +4,14 @@ import { readConfig, resolveAccount } from './pds.mjs';
 export const revisionOf = text => createHash('sha256').update(text).digest('hex');
 
 export function policyOf(config, revision) {
-  return { revision, allow: config.allow, rules: config.rules };
+  return { revision, allow: config.allow, rules: config.rules, ...(config.lists?.length && { lists: config.lists }) };
 }
 
 export async function normalizePolicy(config, draft, resolve = resolveAccount) {
-  const validKeys = ['revision', 'allow', 'rules'];
+  const validKeys = ['revision', 'allow', 'rules', 'lists'];
   if (!draft || Array.isArray(draft) || typeof draft !== 'object' ||
       !Object.keys(draft).every(key => validKeys.includes(key)) || !Array.isArray(draft.rules)) {
-    throw new Error('A rules policy must contain rules and may contain allow and revision.');
+    throw new Error('A rules policy must contain rules and may contain lists, allow and revision.');
   }
 
   const accountIds = new Map();
@@ -42,17 +42,29 @@ export async function normalizePolicy(config, draft, resolve = resolveAccount) {
     return [...result];
   }
 
+  const lists = [];
+  if (draft.lists !== undefined && !Array.isArray(draft.lists)) throw new Error('Expected an array of lists.');
+  for (const list of draft.lists ?? []) {
+    if (typeof list?.name !== 'string' ||
+        !Object.keys(list).every(key => ['name', 'enabled', 'subjects', 'includes'].includes(key))) {
+      throw new Error('Each list needs a name and can contain enabled, subjects and includes.');
+    }
+    lists.push({ name: list.name.trim(), enabled: list.enabled === undefined ? true : list.enabled,
+      subjects: await normalize(list.subjects ?? [], account),
+      includes: [...new Set(inputs(list.includes ?? []))] });
+  }
   const rules = [];
   for (const rule of draft.rules) {
     if (!rule || typeof rule.name !== 'string' ||
-        !Object.keys(rule).every(key => ['name', 'subjects', 'likesOf'].includes(key))) {
-      throw new Error('Each rule needs a name and can contain subjects and likesOf.');
+        !Object.keys(rule).every(key => ['name', 'subjects', 'likesOf', 'list'].includes(key))) {
+      throw new Error('Each rule needs a name and can contain subjects, likesOf and list.');
     }
     rules.push({
       name: rule.name.trim(),
+      ...(rule.list !== undefined && { list: rule.list }),
       subjects: await normalize(rule.subjects ?? [], account),
       likesOf: await normalize(rule.likesOf ?? [], post),
     });
   }
-  return readConfig({ ...config, rules, allow: await normalize(draft.allow ?? [], account) });
+  return readConfig({ ...config, rules, ...(lists.length && { lists }), allow: await normalize(draft.allow ?? [], account) });
 }

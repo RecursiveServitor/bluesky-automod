@@ -52,6 +52,11 @@ export function openStore(directory) {
     setSubmissionToken: query(`INSERT INTO submission_tokens (did, id) VALUES (?, ?)
       ON CONFLICT (did) DO UPDATE SET id = excluded.id`),
     revokeSubmissionToken: query('DELETE FROM submission_tokens WHERE did = ?'),
+    listToken: query('SELECT token FROM state_lists WHERE account = ? AND name = ?'),
+    setListToken: query('UPDATE state_lists SET token = ? WHERE account = ? AND name = ?'),
+    clearListTokens: query('UPDATE state_lists SET token = NULL WHERE account = ?'),
+    lookupList: query(`SELECT l.account AS did, l.name AS list FROM state_lists l JOIN invites i ON i.did = l.account
+      WHERE l.token = ?`),
     startBrowser: query('INSERT INTO browser_sessions (id, did, expires) VALUES (?, ?, ?)'),
     browser: query(`SELECT s.id, s.did FROM browser_sessions s JOIN invites i ON i.did = s.did
       WHERE s.id = ? AND s.expires > ?`),
@@ -99,6 +104,7 @@ export function openStore(directory) {
         statement.removeBrowsers.run(did);
         statement.removeFlows.run(did);
         statement.revokeSubmissionToken.run(did);
+        statement.clearListTokens.run(did);
         const grant = takeGrant(did);
         db.exec('COMMIT');
         return grant;
@@ -108,14 +114,20 @@ export function openStore(directory) {
       }
     },
     takeGrant,
-    hasSubmissionToken: did => !!statement.submissionToken.get(did),
+    hasSubmissionToken: (did, list) => list ? !!statement.listToken.get(did, list)?.token : !!statement.submissionToken.get(did),
     submissionAccount: value => statement.submissionAccount.get(tokenId(value))?.did,
-    rotateSubmissionToken(did) {
+    submissionScope(value) {
+      const id = tokenId(value);
+      return statement.lookupList.get(id) ?? statement.submissionAccount.get(id);
+    },
+    rotateSubmissionToken(did, list) {
       const value = token();
-      statement.setSubmissionToken.run(did, tokenId(value));
+      if (list) {
+        if (!statement.setListToken.run(tokenId(value), did, list).changes) throw new Error('Unknown list.');
+      } else statement.setSubmissionToken.run(did, tokenId(value));
       return value;
     },
-    revokeSubmissionToken: did => statement.revokeSubmissionToken.run(did),
+    revokeSubmissionToken: (did, list) => list ? statement.setListToken.run(null, did, list) : statement.revokeSubmissionToken.run(did),
     enabled: () => statement.enabled.all().map(row => row.did),
     browser: value => statement.browser.get(tokenId(value), now()),
     startBrowser(did) {

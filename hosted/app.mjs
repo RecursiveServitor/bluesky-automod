@@ -4,6 +4,7 @@ import { didPattern, Pds, resolveAccount } from '../pds.mjs';
 import { fileRuleActions, idPattern, validRuleArgs } from '../review.mjs';
 import { SubmissionError } from '../submission.mjs';
 import { flowSeconds, sessionSeconds } from './store.mjs';
+import { validListArgs, validListName } from '../lists.mjs';
 
 const browserCookie = '__Host-automod';
 const flowCookie = '__Host-automod-flow';
@@ -25,8 +26,10 @@ function redirect(response, location, newCookies = []) {
 function validRemoteArgs(args, draft) {
   if (!Array.isArray(args) || !args.every(value => typeof value === 'string')) return false;
   const [command, argument, input] = args;
-  if (command === 'submission-token') return args.length === 2 && ['status', 'rotate', 'revoke'].includes(argument);
-  if (command === 'submit') return args.length === 2 && argument === '-' && !!draft;
+  const optionalList = args.length === 2 || (args.length === 3 && validListName(input));
+  if (command === 'submission-token') return optionalList && ['status', 'rotate', 'revoke'].includes(argument);
+  if (command === 'submit') return optionalList && argument === '-' && !!draft;
+  if (command === 'lists') return validListArgs(args);
   if (command === 'rules') {
     return validRuleArgs(args) && (!fileRuleActions.includes(argument) ||
       (input === '-' && draft && typeof draft === 'object' && !Array.isArray(draft)));
@@ -37,11 +40,12 @@ function validRemoteArgs(args, draft) {
   if (command === 'history') return args.length === 1 || (args.length === 2 && didPattern.test(argument));
   if (['keep', 'release', 'resume'].includes(command)) return args.length === 2 && didPattern.test(argument);
   if (['plan', 'apply'].includes(command)) return args.length === 1 || (args.length === 2 && argument === '--prune');
-  return ['tick', 'pause', 'unpause', 'connection', 'disconnect'].includes(command) && args.length === 1;
+  return ['tick', 'recover', 'pause', 'unpause', 'connection', 'disconnect'].includes(command) && args.length === 1;
 }
 
 export function createHostedApp({ origin, store, oauth, findAccount = resolveAccount, run = runCommand }) {
   const running = new Set();
+  const workers = new Map();
   let startingLogins = 0;
 
   async function withAccount(did, work) {
@@ -73,8 +77,20 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
     }
   }
 
-  async function operate(did, args, draft) {
-    return withAccount(did, async () => {
+  async function stopWorker(did) {
+    const worker = workers.get(did);
+    if (!worker) return;
+    worker.controller.abort(new Error('Batch stopped by operator.'));
+    await worker.done;
+  }
+
+  async function operate(did, args, draft, signal) {
+    if (['pause', 'disconnect', 'undo'].includes(args[0]) ||
+        (args[0] === 'rules' && ['discard', 'activate'].includes(args[1]))) await stopWorker(did);
+    const readingWorker = workers.has(did) && (args[0] === 'history' ||
+      args[0] === 'rules' && ['show', 'active', 'status'].includes(args[1]) ||
+      args[0] === 'submission-token' && args[1] === 'status');
+    const work = async () => {
       requireInvite(did);
       if (args[0] === 'connection') return [{ authorized: await oauth.hasGrant(did) }];
       if (args[0] === 'disconnect') return [await revokeGrant(did, store.takeGrant(did))];
@@ -82,9 +98,13 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
         throw new RequestError(409, 'Sign in with this account once before running commands.');
       }
       if (args[0] === 'submission-token') {
-        if (args[1] === 'rotate') return [{ configured: true, token: store.rotateSubmissionToken(did) }];
-        if (args[1] === 'revoke') store.revokeSubmissionToken(did);
-        return [{ configured: store.hasSubmissionToken(did) }];
+        const list = args[2];
+        if (list !== undefined && (!validListName(list) || !store.accounts.listId(did, list))) {
+          throw new RequestError(404, 'Unknown list.');
+        }
+        if (args[1] === 'rotate') return [{ configured: true, token: store.rotateSubmissionToken(did, list) }];
+        if (args[1] === 'revoke') store.revokeSubmissionToken(did, list);
+        return [{ configured: store.hasSubmissionToken(did, list) }];
       }
       if (args[0] === 'submit' && !await oauth.hasGrant(did)) {
         throw new RequestError(403, 'Connect Bluesky block automation first.');
@@ -92,6 +112,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
       const result = [];
       try {
         await run(args, {
+          signal, workerActive: readingWorker, recoverOnTick: false,
           accounts: store.accounts,
           expectedAccount: did,
           emit: row => result.push(row),
@@ -99,7 +120,12 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           makePds: config => new Pds(config, {
             readFetch: oauth.safeFetch,
             resolveOrigin: () => oauth.resolvePds(did),
-            openOAuthSession: pdsOrigin => oauth.connect(did, pdsOrigin),
+            openOAuthSession: async pdsOrigin => {
+              if (!await oauth.hasGrant(did)) {
+                throw Object.assign(new Error('Connect Bluesky block automation first.'), { authorization: true });
+              }
+              return oauth.connect(did, pdsOrigin);
+            },
           }),
         });
       } catch (error) {
@@ -107,7 +133,8 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
         throw new RequestError(error.message.startsWith('Rules have changed.') ? 409 : 422, error.message);
       }
       return result;
-    });
+    };
+    return readingWorker ? work() : withAccount(did, work);
   }
 
   async function startFlow(response, did, mode, browserId, oldFlow) {
@@ -160,6 +187,14 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
         if (did !== flow.did) throw new Error('The OAuth account did not match the invited account.');
         if (flow.mode === 'grant') {
           await oauth.acceptGrant(did, credential);
+          const { state, save } = store.accounts.load(did, { includePreviews: true, includeEntries: false });
+          for (const preview of Object.values(state.previews)) {
+            if (preview.suspended === 'authorization') {
+              delete preview.suspended;
+              delete preview.error;
+            }
+          }
+          save();
           redirect(response, '/?auth=connected', [expiredFlow]);
         } else {
           if (credential?.tokenSet?.scope !== 'atproto') throw new Error('Expected identity-only authorization.');
@@ -190,11 +225,12 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
         const path = url.pathname;
         if (method === 'POST' && path === '/api/submissions') {
           const value = request.headers.authorization?.match(/^Bearer ([A-Za-z0-9_-]{43})$/i)?.[1];
-          if (!store.submissionAccount(value)) throw new RequestError(401, 'A valid submission token is required.');
+          if (!store.submissionScope(value)) throw new RequestError(401, 'A valid submission token is required.');
           const body = await bodyOf(request);
-          const did = store.submissionAccount(value);
-          if (!did) throw new RequestError(401, 'A valid submission token is required.');
-          return send(response, 200, (await operate(did, ['submit', '-'], body))[0]);
+          const scope = store.submissionScope(value);
+          if (!scope) throw new RequestError(401, 'A valid submission token is required.');
+          const args = scope.list ? ['submit', '-', scope.list] : ['submit', '-'];
+          return send(response, 200, (await operate(scope.did, args, body))[0]);
         }
         const clientCookies = cookies(request);
         const browser = store.browser(clientCookies.get(browserCookie));
@@ -210,7 +246,9 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
             return send(response, 200, { hosted: true, authorized: await oauth.hasGrant(browser.did) });
           }
           if (path === '/api/submission-token' && browser) {
-            return send(response, 200, { configured: store.hasSubmissionToken(browser.did) });
+            const list = url.searchParams.get('list');
+            const args = list === null ? ['submission-token', 'status'] : ['submission-token', 'status', list];
+            return send(response, 200, (await operate(browser.did, args))[0]);
           }
         }
         let body;
@@ -226,7 +264,9 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
         if (!browser) throw new RequestError(401, 'Sign in with Bluesky first.');
         if (method === 'POST' && path === '/api/submission-token') {
           if (!['rotate', 'revoke'].includes(body.action)) throw new RequestError(400, 'Choose rotate or revoke.');
-          return send(response, 200, (await operate(browser.did, ['submission-token', body.action]))[0]);
+          const args = ['submission-token', body.action];
+          if (body.list !== undefined) args.push(body.list);
+          return send(response, 200, (await operate(browser.did, args))[0]);
         }
         if (method === 'POST' && path === '/auth/grant') {
           return send(response, 200, await startFlow(response, browser.did, 'grant', browser.id, clientCookies.get(flowCookie)));
@@ -257,6 +297,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
         return [{ invited: did }];
       }
       if (args?.length === 1 && args[0] === 'uninvite') {
+        await stopWorker(did);
         return withAccount(did, async () => {
           const credential = store.uninvite(did);
           return [{ uninvited: did, ...await revokeGrant(did, credential) }];
@@ -264,6 +305,18 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
       }
       if (!validRemoteArgs(args, draft)) throw new RequestError(400, 'Unsupported hosted command.');
       return operate(did, args, draft);
+    },
+    async recover() {
+      await Promise.all(store.accounts.dueAccounts().map(async did => {
+        if (running.has(did) || !store.admitted(did)) return;
+        if (!await oauth.hasGrant(did) || running.has(did)) return;
+        const controller = new AbortController();
+        const done = operate(did, ['recover'], undefined, controller.signal)
+          .catch(() => console.error('A batch worker failed.'))
+          .finally(() => workers.delete(did));
+        workers.set(did, { controller, done });
+        await done;
+      }));
     },
     async tick() {
       store.prune();

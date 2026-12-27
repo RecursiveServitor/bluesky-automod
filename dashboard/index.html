@@ -42,6 +42,7 @@
     <details id="submission-settings" class="panel allow-panel" hidden>
       <summary>Daemon integration</summary>
       <p>Submit account DIDs to <code>POST /api/submissions</code> with a bearer token.</p>
+      <label>Token destination <select id="token-list" data-busy><option value="">Unlisted submissions</option></select></label>
       <p id="submission-status"></p>
       <div class="button-row">
         <button id="rotate-submission-token" type="button" class="button secondary" data-busy hidden>Create token</button>
@@ -56,6 +57,30 @@
     <p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
 
     <section id="rules-view" aria-labelledby="rules-heading">
+      <div class="section-head">
+        <div>
+          <h2>Private lists</h2>
+          <p>Group rules, accounts and daemon submissions. Only individual blocks appear on Bluesky.</p>
+        </div>
+      </div>
+      <form class="button-row" id="new-list">
+        <input id="list-name" aria-label="New list name" placeholder="List name" required>
+        <button type="submit" class="button secondary" data-busy>Add list</button>
+      </form>
+      <div id="list-cards" class="rule-list"></div>
+      <section id="members" class="panel history-panel" tabindex="-1" hidden>
+        <div class="section-head">
+          <div><h3 id="member-title"></h3><p id="member-summary"></p></div>
+          <button id="close-members" type="button" class="button secondary">Close</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Account</th><th>Membership</th><th>Release preview</th></tr></thead>
+            <tbody id="member-rows"></tbody>
+          </table>
+        </div>
+        <button id="release-list" type="button" class="button secondary" data-busy>Release exclusive blocks</button>
+      </section>
       <div class="section-head">
         <div>
           <h2 id="rules-heading">Rules</h2>
@@ -91,8 +116,8 @@
       </div>
 
       <div id="batches" class="panel history-panel" hidden>
-        <h3>Interrupted batches</h3>
-        <p>Resume rechecks only these accounts against your current blocks and holds. Discarding leaves existing blocks alone. Changing active rules clears unfinished batches.</p>
+        <h3>Pending batches</h3>
+        <p>Automatic retries check only the original accounts. Discarding leaves existing blocks alone. Changing active rules or lists clears unfinished batches.</p>
         <div id="batch-list"></div>
       </div>
 
@@ -138,6 +163,7 @@
     <div class="panel rule-card">
       <div class="rule-head">
         <label>Rule name <input class="rule-name" type="text" placeholder="Personal exclusions"></label>
+        <label>Private list <select class="rule-list-name" data-busy></select></label>
         <button type="button" class="button subtle remove-rule" data-busy>Remove rule</button>
       </div>
       <div class="rule-fields">

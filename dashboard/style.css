@@ -17,7 +17,7 @@
 [hidden] { display: none !important; }
 body { margin: 0; background: var(--bg); color: var(--ink); }
 a { color: var(--accent-dark); text-underline-offset: .15em; }
-button, input, textarea { font: inherit; }
+button, input, textarea, select { font: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: wait; opacity: .58; }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
@@ -73,12 +73,24 @@ main { padding-bottom: 4rem; }
 .rule-head label { flex: 1; }
 .rule-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem; margin-top: .7rem; }
 label { display: block; min-width: 0; font-size: .9rem; font-weight: 650; }
-textarea, input {
+textarea, input, select {
   display: block; width: 100%; margin-top: .25rem; padding: .55rem .65rem;
   border: 1px solid #aebbd0; border-radius: .45rem; color: var(--ink);
   background: #fbfcff; font-weight: 450;
 }
 textarea { min-height: 4.9rem; resize: vertical; }
+#new-list input { flex: 1; min-width: 8rem; max-width: 24rem; margin: 0; }
+#list-cards { margin: .8rem 0 1.6rem; }
+#members { margin-bottom: 1.4rem; }
+#members h3, #list-cards summary, #list-cards label { overflow-wrap: anywhere; }
+#list-cards summary { font-weight: 650; cursor: pointer; }
+#list-cards .button-row, #list-cards label, #list-cards p, #submission-settings label { margin-top: .75rem; }
+#list-cards input[type=checkbox] { width: auto; margin: 0 .45rem 0 0; display: inline; }
+#list-cards p { color: var(--muted); font-size: .9rem; }
+#submission-settings select { max-width: 24rem; }
+#member-rows button { white-space: normal; }
+.rule-head { flex-wrap: wrap; }
+.rule-head label { min-width: min(12rem, 100%); }
 textarea::placeholder, input::placeholder { color: #626f84; }
 .allow-panel textarea { margin-top: .55rem; }
 .editor-footer { margin-top: 1rem; color: var(--muted); font-size: .88rem; }
@@ -116,6 +128,7 @@ td .button + .button { margin-left: .3rem; }
 .events strong { margin-right: .4rem; }
 .events p { margin-top: .2rem; color: var(--muted); font-size: .87rem; }
 @media (max-width: 40rem) {
+  .rule-head { flex-direction: column; align-items: stretch; }
   .topbar, .section-head, .editor-footer { align-items: start; flex-direction: column; }
   .topbar { gap: .7rem; }
   .rule-fields { grid-template-columns: minmax(0, 1fr); }

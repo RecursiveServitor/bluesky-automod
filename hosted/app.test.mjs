@@ -464,3 +464,178 @@ test('removing an invitation withdraws local authority before a failing remote r
   await signIn(browser, alice);
   assert.equal((await browser.send('/api/session')).data.authorized, false);
 });
+
+test('list tokens, membership, overlapping releases and request IDs are isolated by list and owner', async t => {
+  const { app, oauth, newBrowser } = await fixture(t);
+  const a = newBrowser();
+  const b = newBrowser();
+  const daemon = newBrowser();
+  const first = 'Gentle Willow';
+  const second = 'Quiet Lake';
+  const manual = 'did:plc:manual';
+  const single = 'did:plc:single';
+  const another = 'did:plc:another';
+  const policy = { lists: [{ name: first, subjects: [manual] }, { name: second }],
+    rules: [{ name: 'Private match', subjects: [target], list: first }], allow: [outsider] };
+  for (const [browser, did] of [[a, alice], [b, bob]]) {
+    await app.admin({ did, args: ['invite'] });
+    await signIn(browser, did);
+    await browser.send(await begin(browser, 'grant', did), { expected: 303 });
+    await browser.send('/api/rules/activate', { body: policy });
+  }
+  const repo = oauth.repositories.get(alice);
+  const uri = 'at://' + alice + '/' + collection + '/3jzfcijpj2z2a';
+  repo.records.set(uri, { uri, cid: 'manual', value: { $type: collection, subject: manual, createdAt: '2026-01-01' } });
+  await a.send('/api/apply', { body: {} });
+  const targets = () => [...repo.records.values()].map(item => item.value.subject).sort();
+  assert.deepEqual(targets(), [manual, target]);
+  const rotate = async list => (await a.send('/api/submission-token', { body: { list, action: 'rotate' } })).data.token;
+  const one = await rotate(first);
+  const two = (await app.admin({ did: alice, args: ['submission-token', 'rotate', second] }))[0].token;
+  assert.equal((await b.send('/api/submission-token?list=Gentle%20Willow')).data.configured, false);
+  assert.equal((await a.send('/api/submission-token')).data.configured, false);
+  const send = async (token, dids, expected = 200, extra) => (await daemon.send('/api/submissions', {
+    authorization: 'Bearer ' + token, expected, body: { requestId: 'batch', dids, ...extra },
+  })).data;
+  await send(one, [target], 400, { list: second });
+  const receipt = await send(one, [single, outsider, alice]);
+  assert.equal(receipt.excluded, 2);
+  assert.equal(receipt.created, 1);
+  assert.equal((await send(two, [target])).alreadyBlocked, 1);
+  await send(one, [target], 409);
+  assert.deepEqual(targets(), [manual, single, target]);
+  const inspect = async name => (await a.send('/api/lists/inspect', { body: { name } })).data;
+  const report = await inspect(first);
+  assert.equal(report.releasable, 1);
+  const shared = report.members.find(row => row.did === target);
+  assert.equal(shared.shared, true);
+  assert.deepEqual(new Set(shared.lists), new Set([first, second]));
+  const why = (await a.send('/api/lists/why?did=' + target)).data;
+  assert.deepEqual(new Set(why.lists.map(list => list.name)), new Set([first, second]));
+  assert.equal(why.original.evidence[0].list, first);
+  const { data: undo } = await a.send('/api/undo', { body: { id: why.original.run } });
+  assert.equal(undo[0].action, 'skipped');
+  assert.ok(targets().includes(target));
+  assert.equal(report.members.find(row => row.did === manual).release, false);
+  assert.equal(report.members.find(row => row.did === single).evidence[0].run, receipt.runId);
+  assert.equal((await b.send('/api/lists/inspect', { body: { name: second } })).data.members.length, 0);
+  assert.ok([...repo.records.values()].every(item => !JSON.stringify(item).includes(first)));
+  await app.admin({ did: alice, args: ['submit', '-', first], draft: { dids: [another] } });
+  await a.send('/api/lists/release', { body: { name: first, revision: report.revision }, expected: 422 });
+  assert.equal(targets().length, 4);
+  await a.send('/api/lists/release', { body: { name: first, revision: (await inspect(first)).revision } });
+  assert.deepEqual(targets(), [manual, target]);
+  await a.send('/api/rules/activate', { body: { ...policy, rules: [] } });
+  await app.admin({ did: alice, args: ['apply', '--prune'] });
+  assert.deepEqual(targets(), [manual, target], 'the other list still requires the rule-created record');
+  await a.send('/api/lists/remove', { body: { name: second, did: target } });
+  assert.equal((await inspect(second)).members.length, 0);
+  await app.admin({ did: alice, args: ['apply', '--prune'] });
+  assert.deepEqual(targets(), [manual]);
+  await a.send('/api/rules/activate', { body: { lists: [{ name: second, enabled: false }], rules: [] } });
+  await send(one, [single, outsider, alice], 401);
+  await send(two, [single], 409, { requestId: 'next' });
+  await a.send('/api/rules/activate', { body: policy });
+  await send(one, [single], 401);
+  const replacement = await rotate(first);
+  assert.equal((await send(replacement, [single])).held, 1);
+  assert.equal((await inspect(first)).members.some(row => row.did === another), false);
+  await app.admin({ did: alice, args: ['uninvite'] });
+  await app.admin({ did: alice, args: ['invite'] });
+  await send(replacement, [single], 401);
+  await send(two, [target], 401);
+});
+
+test('hosted worker retries only approved due jobs after browser logout, pause and lost responses', async t => {
+  const { app, oauth, store, newBrowser } = await fixture(t);
+  const a = newBrowser();
+  await app.admin({ did: alice, args: ['invite'] });
+  await signIn(a, alice);
+  const preview = async subjects => (await a.send('/api/rules/preview', {
+    body: { rules: [{ name: 'Review', subjects }] },
+  })).data.previewId;
+  await preview([bob]);
+  const id = await preview([target, outsider]);
+  const [job] = (await a.send('/api/rules/queue', { body: { id } })).data;
+  const repo = oauth.repositories.get(alice);
+  await app.recover();
+  assert.equal(repo.records.size, 0);
+  await a.send(await begin(a, 'grant', alice), { expected: 303 });
+  await a.send('/api/pause', { body: {} });
+  await app.recover();
+  assert.equal(repo.records.size, 0);
+  await a.send('/api/unpause', { body: {} });
+  await a.send('/auth/logout', { body: {} });
+  const connect = oauth.connect.bind(oauth);
+  oauth.connect = async (...args) => {
+    const client = await connect(...args);
+    return { async fetchHandler(...args) {
+      await client.fetchHandler(...args);
+      throw new Error('Dropped after applying');
+    } };
+  };
+  await app.recover();
+  assert.equal(repo.records.size, 1);
+  const history = async () => (await app.admin({ did: alice, args: ['history'] }))[0];
+  const [retry] = (await history()).interruptedBatches;
+  assert.equal(retry.failures, 1);
+  assert.ok(Date.parse(retry.retryAt) > Date.now());
+  oauth.connect = connect;
+  await app.recover();
+  assert.equal(repo.records.size, 1);
+  const { state, save } = store.accounts.load(alice, { includePreviews: true });
+  state.previews[id].retryAt = new Date(0).toISOString();
+  save();
+  await app.recover();
+  const after = await history();
+  assert.deepEqual(after.interruptedBatches, []);
+  assert.equal(after.events.length, 2);
+  assert.ok(after.events.every(event => event.provenance.run === job.runId));
+  assert.deepEqual(new Set([...repo.records.values()].map(row => row.value.subject)), new Set([target, outsider]));
+  await signIn(a, alice);
+  const next = await preview([bob]);
+  const [queued] = (await a.send('/api/rules/queue', { body: { id: next } })).data;
+  await a.send('/api/undo', { body: { id: queued.runId } });
+  await app.recover();
+  assert.equal(repo.records.size, 2);
+  assert.deepEqual((await history()).interruptedBatches, []);
+});
+
+test('pause waits for a write in flight, then stops the worker before the next write', async t => {
+  const { app, oauth, newBrowser } = await fixture(t);
+  const a = newBrowser();
+  await app.admin({ did: alice, args: ['invite'] });
+  await signIn(a, alice);
+  await a.send(await begin(a, 'grant', alice), { expected: 303 });
+  const { data: { previewId } } = await a.send('/api/rules/preview', {
+    body: { rules: [{ name: 'Batch', subjects: [target, outsider] }] },
+  });
+  await a.send('/api/rules/queue', { body: { id: previewId } });
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const connect = oauth.connect.bind(oauth);
+  oauth.connect = async (...args) => {
+    const client = await connect(...args);
+    return { async fetchHandler(...args) {
+      started.resolve();
+      await finish.promise;
+      return client.fetchHandler(...args);
+    } };
+  };
+  const working = app.recover();
+  let pausing;
+  try {
+    await started.promise;
+    assert.equal((await a.send('/api/history')).data.lastRun.status, 'running');
+    pausing = app.admin({ did: alice, args: ['pause'] });
+  } finally {
+    finish.resolve();
+    await Promise.all([working, pausing]);
+  }
+  await app.recover();
+  assert.equal(oauth.repositories.get(alice).records.size, 1);
+  assert.equal((await a.send('/api/history')).data.interruptedBatches[0].remaining.length, 1);
+  await a.send('/api/unpause', { body: {} });
+  await app.recover();
+  assert.equal(oauth.repositories.get(alice).records.size, 2);
+});

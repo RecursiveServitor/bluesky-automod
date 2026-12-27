@@ -105,7 +105,8 @@ export function reconcile(pds, state, snapshot, desired, prune, releaseDid, only
         if (wanted) {
           plan.push({ action: 'owned', did, rules });
         } else {
-          plan.push({ action: prune && entry.provenance?.kind !== 'submit' ? 'delete' : 'retain', did, rules });
+          const independent = entry.provenance?.kind === 'submit' && !entry.provenance.evidence?.some(ref => ref.list);
+          plan.push({ action: prune && !independent ? 'delete' : 'retain', did, rules });
         }
         break;
       default:
@@ -116,9 +117,10 @@ export function reconcile(pds, state, snapshot, desired, prune, releaseDid, only
   return plan;
 }
 
-export async function execute(pds, state, snapshot, plan, save, emit = value => console.log(JSON.stringify(value)), run) {
+export async function execute(pds, state, snapshot, plan, save, emit = value => console.log(JSON.stringify(value)), run, signal) {
   let commit = snapshot.commit;
   for (const { action, did, rules, mode, evidence } of plan) {
+    signal?.throwIfAborted();
     if (action === 'create') {
       const previous = state.entries[did];
       const provenance = run && { run: run.id, kind: run.kind, revision: run.revision, evidence };

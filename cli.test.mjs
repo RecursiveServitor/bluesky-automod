@@ -425,3 +425,34 @@ test('submission retries recover an interrupted create under the original run ID
   assert.equal(plan(run('submit', input))[0].held, 1);
   assert.equal(Object.keys(JSON.parse(readFileSync(repositoryPath, 'utf8')).records).length, 1);
 });
+
+test('standalone jobs survive process exits and policy changes cancel queued work', t => {
+  const { configPath, configure, run, repositoryPath } = fixture(t);
+  configure([]);
+  const draft = configPath + '.edit';
+  const save = policy => writeFileSync(draft, JSON.stringify(policy));
+  const later = 'did:plc:later';
+  const list = 'Gentle Willow';
+  save({ lists: [{ name: list, subjects: [automated] }], rules: [] });
+  const [{ previewId }] = plan(run('rules', 'preview', draft));
+  const [job] = plan(run('rules', 'queue', previewId));
+  plan(run('pause'));
+  assert.equal(plan(run('tick'))[0].action, 'skipped');
+  plan(run('unpause'));
+  plan(run('tick'));
+  const [history] = plan(run('history'));
+  assert.deepEqual(history.interruptedBatches, []);
+  assert.equal(history.events[0].provenance.run, job.runId);
+  assert.equal(history.events[0].provenance.evidence[0].list, list);
+  assert.deepEqual(plan(run('lists')), [[]], 'Block once must not activate a private list');
+  save({ lists: [{ name: list }], rules: [{ name: 'Private', list, subjects: [later] }] });
+  const [next] = plan(run('rules', 'preview', draft));
+  plan(run('rules', 'queue', next.previewId));
+  save({ lists: [{ name: list, enabled: false }], rules: [{ name: 'Private', list, subjects: [later] }] });
+  plan(run('rules', 'activate', draft));
+  plan(run('recover'));
+  plan(run('tick'));
+  assert.deepEqual(plan(run('history'))[0].interruptedBatches, []);
+  assert.deepEqual(plan(run('lists', 'why', later))[0].lists, [{ name: list, enabled: false }]);
+  assert.ok(!JSON.stringify(JSON.parse(readFileSync(repositoryPath, 'utf8')).records).includes(later));
+});

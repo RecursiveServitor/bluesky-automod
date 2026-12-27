@@ -1,3 +1,5 @@
+import { destinations, validateLists } from './lists.mjs';
+
 const blockCollection = 'app.bsky.graph.block';
 const publicApi = 'https://public.api.bsky.app';
 export const didPattern = /^did:[a-z]+:[A-Za-z0-9._:%-]+$/;
@@ -9,8 +11,8 @@ export function readConfig(config) {
   }
 
   requireCondition(config && typeof config === 'object', 'Expected a JSON configuration object.');
-  requireCondition(Object.keys(config).every(key => ['accountDid', 'handle', 'pds', 'allow', 'rules'].includes(key)),
-    'Configuration supports accountDid, handle, pds, allow and rules.');
+  requireCondition(Object.keys(config).every(key => ['accountDid', 'handle', 'pds', 'allow', 'rules', 'lists'].includes(key)),
+    'Configuration supports accountDid, handle, pds, allow, lists and rules.');
   requireCondition(typeof config.accountDid === 'string' && didPattern.test(config.accountDid), 'Set accountDid to your Bluesky DID.');
   requireCondition(config.handle === undefined || (typeof config.handle === 'string' && /^[A-Za-z0-9.-]+$/.test(config.handle)),
     'Optional handle must be a Bluesky handle without @.');
@@ -24,6 +26,7 @@ export function readConfig(config) {
     values.every(value => typeof value === 'string' && didPattern.test(value));
   requireCondition(validDids(allow), 'allow must contain account DIDs.');
   const names = new Set();
+  const lists = validateLists(config.lists ?? [], validDids);
 
   for (const rule of config.rules) {
     requireCondition(rule && typeof rule.name === 'string' && rule.name.trim() && !names.has(rule.name),
@@ -33,8 +36,9 @@ export function readConfig(config) {
     const likes = rule.likesOf ?? [];
     requireCondition(Array.isArray(likes) && likes.every(uri => typeof uri === 'string' && postPattern.test(uri)),
       'likesOf must contain canonical AT post URIs using author DIDs.');
-    requireCondition(Object.keys(rule).every(key => ['name', 'subjects', 'likesOf'].includes(key)),
-      'Rules support name, subjects and likesOf.');
+    requireCondition(rule.list === undefined || lists.has(rule.list), 'Choose an existing list for each assigned rule.');
+    requireCondition(Object.keys(rule).every(key => ['name', 'subjects', 'likesOf', 'list'].includes(key)),
+      'Rules support name, subjects, likesOf and list.');
   }
 
   return { ...config, pds: pds.origin, allow };
@@ -55,12 +59,20 @@ async function xrpc(origin, method, {
     redirect: 'error',
     signal: AbortSignal.timeout(30_000),
   });
-  const result = await response.json();
+  const result = await response.json().catch(error => {
+    if (response.ok) throw error;
+    return {};
+  });
   if (!response.ok) {
     const code = typeof result?.error === 'string' && /^[A-Za-z0-9_]{1,60}$/.test(result.error)
       ? ' ' + result.error
       : '';
-    throw Object.assign(new Error(method + ' returned HTTP ' + response.status + code), { xrpcCode: result?.error });
+    const header = response.headers?.get('retry-after');
+    const seconds = /^\d+$/.test(header) ? Number(header) : (Date.parse(header) - Date.now()) / 1000;
+    throw Object.assign(new Error(method + ' returned HTTP ' + response.status + code), {
+      xrpcCode: result?.error, httpStatus: response.status,
+      retryAfter: Number.isFinite(seconds) && seconds > 0 && seconds < 8e12 ? seconds : undefined,
+    });
   }
   return result;
 }
@@ -97,21 +109,36 @@ async function* pages(origin, method, query, field, fetcher) {
   } while (cursor);
 }
 
-export async function matches(config, listLikes = likes) {
+export async function matches(config, listLikes = likes, { submissions = [], includeDisabled = false } = {}) {
   const result = new Map();
   const observed = new Map();
+  const lists = config.lists ?? [];
+  const routes = destinations(lists, includeDisabled);
 
-  function match(did, rule, post) {
+  function match(did, rule, post, source, kind, run) {
     if (!result.has(did)) result.set(did, []);
     const evidence = result.get(did);
-    if (!evidence.some(item => item.rule === rule && item.post === post)) evidence.push({ rule, post });
+    for (const list of source ? routes.get(source) : [undefined]) {
+      if (!evidence.some(item => item.rule === rule && item.post === post && item.list === list &&
+          item.source === source && item.kind === kind)) {
+        evidence.push({ rule, post, ...(list && { list, source }), ...(kind && { kind, run }) });
+      }
+    }
   }
 
+  for (const list of lists) {
+    if (!routes.get(list.name).size) continue;
+    for (const did of list.subjects) match(did, 'Manual membership', undefined, list.name, 'manual');
+  }
+  for (const { list, did, run } of submissions) {
+    if (routes.get(list)?.size) match(did, 'Daemon submission', undefined, list, 'daemon', run);
+  }
   for (const rule of config.rules) {
-    for (const did of rule.subjects ?? []) match(did, rule.name);
+    if (rule.list && !routes.get(rule.list).size) continue;
+    for (const did of rule.subjects ?? []) match(did, rule.name, undefined, rule.list);
     for (const post of rule.likesOf ?? []) {
       if (!observed.has(post)) observed.set(post, await listLikes(post));
-      for (const did of observed.get(post)) match(did, rule.name, post);
+      for (const did of observed.get(post)) match(did, rule.name, post, rule.list);
     }
   }
 
@@ -199,7 +226,8 @@ export class Pds {
       this.oauthSession = await this.openOAuthSession(this.snapshotOrigin);
       return;
     }
-    if (!password) throw new Error('Set BSKY_AUTOMOD_APP_PASSWORD to an app password to apply changes.');
+    if (!password) throw Object.assign(new Error('Set BSKY_AUTOMOD_APP_PASSWORD to an app password to apply changes.'),
+      { authorization: true });
     const response = await xrpc(this.origin, 'com.atproto.server.createSession', {
       body: { identifier: this.identifier, password },
     });

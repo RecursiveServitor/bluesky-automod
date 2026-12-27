@@ -2,9 +2,10 @@
 
 Automate individual Bluesky blocks from your own rules or from a batch of account DIDs supplied by another tool. Use the dashboard to preview matches, apply a batch once, or activate rules for recurring checks. The CLI exposes the same rule and block operations.
 
-**Bluesky publishes the individual block records.** Your rules, matched posts, ownership history, and daemon receipts stay in automod's private state.
+**Bluesky publishes the individual block records.** Your list names, memberships, rules, matched posts, ownership history, and daemon receipts stay in automod's private state.
 
 - Sign in with Bluesky or run an invite-only instance. [Hosted dashboard](#hosted-dashboard)
+- Group rules, people and submissions. [Private lists](#private-lists)
 - Run the CLI for one account or open a dashboard over SSH. [Standalone mode](#standalone-mode)
 - Keep your own automation and send automod the DIDs to block. [Daemon integration](#daemon-integration)
 
@@ -12,7 +13,7 @@ Automate individual Bluesky blocks from your own rules or from a batch of accoun
 
 1. Ask the operator to invite your Bluesky account, then open the dashboard and sign in with Bluesky.
 2. Add rules under **Rules**. Use **Preview** to see proposed blocks, existing blocks, holds, and allowlist exclusions.
-3. Choose **Block once** to apply the new blocks from that preview, or **Save and activate** to make the editor contents the active rules. Saving takes effect for future checks. **Run active rules now** starts an immediate check.
+3. Choose **Block once** to queue the new blocks from that preview, or **Save and activate** to make the editor contents the active rules. Saving takes effect for future checks. **Run active rules now** starts an immediate check.
 
 You can edit and preview after signing in. **Enable automation** grants permission to create and delete only your individual block records. Signing out ends the browser session. **Disconnect automation** stops scheduled writes and asks Bluesky to revoke the grant.
 
@@ -79,6 +80,30 @@ The dashboard password must be at least 16 characters. The Bluesky app password 
 ssh -N -L 8787:127.0.0.1:8787 your-server
 ```
 
+## Private lists
+
+1. In **Rules**, enter a name under **Private lists** and select **Add list**. Add individual accounts or include other lists. Each rule has a **Private list** selector. Unlisted rules continue to work independently.
+2. Select **Preview** to check matches. **Save and activate** saves lists, rule assignments and the allowlist together. To stop a list contributing to automation, clear **Enable automation** and save. This also stops it feeding parent lists and accepting new submissions.
+3. Open a list and choose **Inspect saved members** for the current matches, including disabled sources. In **Block history**, **Check membership** shows current sources alongside the original reason for a tracked block.
+
+Several lists can share one block. **Release exclusive blocks** rechecks the preview and releases only list-managed blocks with no other active source. Released accounts go on hold. Individual **Release** explicitly overrides all lists. Removing a list and saving removes its assigned rules, daemon memberships and token. Existing blocks remain until you release or prune them.
+
+For the CLI, start with `./automod rules show > edited-rules.json`. Keep the exported revision and edit the policy. For example, this list combines a manual member and a rule.
+
+```json
+{
+  "allow": [],
+  "lists": [
+    { "name": "Gentle Willow", "enabled": true, "subjects": ["did:plc:example"], "includes": [] }
+  ],
+  "rules": [
+    { "name": "Post likes", "list": "Gentle Willow", "likesOf": ["at://did:plc:author/app.bsky.feed.post/3jzfcijpj2z2a"] }
+  ]
+}
+```
+
+Replace the example identifiers and run `./automod rules preview edited-rules.json`, then `./automod rules activate edited-rules.json`. Names identify lists. Use `includes` for other list names. Cycles are rejected. Omitting `lists` preserves saved definitions. Use `"lists": []` to remove them all and remove their rule assignments.
+
 ## Block ownership and recovery
 
 Scheduled checks add missing blocks. Removing a rule or adding someone to the allowlist stops future rule-based blocks. Existing blocks stay in place until you release them or request pruning.
@@ -86,7 +111,7 @@ Scheduled checks add missing blocks. Removing a rule or adding someone to the al
 | Action | Effect |
 | --- | --- |
 | **Release** | Removes one exact block owned by automod and puts the account on hold. |
-| **Undo this run** | Releases the blocks from a run that automod still owns and puts those accounts on hold. |
+| **Undo this run** | Cancels pending work and releases surviving owned blocks, preserving those shared with other active lists. |
 | **Keep** | Leaves the block in Bluesky and gives up automod ownership. |
 | **Clear hold** | Lets automod manage the account again. |
 | **Preview pruning** | Shows which rule-created blocks no longer match. Use `apply --prune` to carry out that removal. |
@@ -95,11 +120,13 @@ Automod leaves existing manual blocks under your control. If you remove a block 
 
 Before writing to Bluesky, automod records its intent. If a response is lost, it checks the exact record before claiming ownership or retrying. It checks both the repository revision and the owned record's content ID before removing a block.
 
-### Resume an interrupted Block once
+### Automatic recovery for Block once
 
-Open **Block history → Interrupted batches** and expand the run to review the accounts left to check. **Resume batch** rechecks those accounts against current blocks and holds. It never adds later likes or repeats a confirmed block, even if you have since released it. A block whose response was lost may still appear here until automod verifies it with Bluesky.
+The host saves the approved batch in SQLite before responding. You can close the browser or sign out. The worker checks for due jobs at startup and every five seconds, independently of scheduled rule checks. Standalone installations run due jobs on each `tick` or `recover` invocation.
 
-**Discard remaining** ends the batch and leaves existing blocks alone. **Undo this run** also releases the blocks still owned by that run across all attempts. Changing the active rules invalidates unfinished previews. A scheduled check never resumes a batch for you.
+Open **Block history → Pending batches** to see remaining accounts and retry status. Retries reuse the run ID and frozen candidates, recheck holds and existing blocks, and skip confirmed creates even after release. Transient errors back off from 30 seconds to one hour, honoring longer server delays. Reconnect automation after an authorization failure. Other rejected requests can require a manual retry.
+
+Pausing stops automatic retries after any write in progress. **Discard remaining** leaves existing blocks alone. **Undo this run** covers all attempts. Changing the active rules or list definitions invalidates unfinished previews. Preview alone never queues work.
 
 From the CLI, find the `previewId` in `./automod history` under `interruptedBatches`. Run `./automod rules once PREVIEW_ID` again to resume, or `./automod rules discard PREVIEW_ID` to stop.
 
@@ -112,7 +139,14 @@ In standalone mode the examples use the default `rules.json`. To select another 
 | Export active rules | `./automod rules show` |
 | Preview a rules file | `./automod rules preview edited-rules.json` |
 | Block once or resume an interrupted batch | `./automod rules once PREVIEW_ID` |
+| Queue the approved batch for background execution | `./automod rules queue PREVIEW_ID` |
+| Run due jobs without evaluating active rules | `./automod recover` |
 | Discard an unfinished preview | `./automod rules discard PREVIEW_ID` |
+| Show list definitions and rule assignments | `./automod lists` |
+| Inspect membership and preview release | `./automod lists inspect "Gentle Willow"` |
+| Explain an account's current and original sources | `./automod lists why DID` |
+| Release exclusive blocks, optionally checking the inspection revision | `./automod lists release "Gentle Willow" [REVISION]` |
+| Remove a daemon membership without releasing a block | `./automod lists remove "Gentle Willow" DID` |
 | Save and activate | `./automod rules activate edited-rules.json` |
 | Preview active rules | `./automod plan` |
 | Run active rules now | `./automod apply` |
@@ -148,9 +182,11 @@ printf 'Authorization: Bearer %s\n' "$AUTOMOD_SUBMISSION_TOKEN" |
 
 The response includes the `runId` and counts of unique DIDs received, blocks created, existing blocks, holds, and exclusions. Reuse an optional `requestId` with the same set of DIDs to retry after an interruption or retrieve the completed receipt. A new batch needs a new request ID if you use one.
 
-Submissions respect the allowlist and holds. Each batch adds eligible blocks. Later batches and rule pruning leave submission-owned blocks in place. Use **Release** or **Undo this run** to remove them.
+Submissions respect the allowlist and holds. **Daemon integration → Token destination** selects a saved list or unlisted submissions. Each destination has its own token and request IDs. The server derives the destination from the token. The daemon sends the same payload in either case. Rotating or revoking a token affects only that destination.
 
-For CLI submissions, use `./automod submit candidates.json` or `./automod remote DID submit candidates.json`. Both accept JSON on standard input with `-`. Manage the hosted token from the dashboard or with `./automod remote DID submission-token status|rotate|revoke`.
+Named submissions add persistent membership, including accounts already blocked. Removing that membership or disabling the list can make its blocks eligible for explicit pruning. Unlisted submission-owned blocks remain protected from rule pruning.
+
+Use `./automod submit candidates.json [LIST]` or `./automod remote DID submit candidates.json [LIST]`. Both accept JSON on standard input with `-`. Manage tokens with `./automod remote DID submission-token status|rotate|revoke [LIST]`. Omit the list for existing unlisted integrations.
 
 ## State and backups
 

@@ -26,7 +26,7 @@ async function main() {
   const fileIndex = args[0] === 'submit' ? 1 :
     args[0] === 'rules' && fileRuleActions.includes(args[1]) ? 2 : undefined;
   if (fileIndex !== undefined) {
-    if (args.length !== fileIndex + 1) throw new Error('Provide one JSON file.');
+    if (args.length !== fileIndex + 1 && !(args[0] === 'submit' && args.length === 3)) throw new Error('Provide one JSON file.');
     draft = await draftFrom(args[fileIndex]);
     args[fileIndex] = '-';
   }

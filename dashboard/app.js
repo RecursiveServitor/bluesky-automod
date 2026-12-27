@@ -19,6 +19,9 @@ let busy = false;
 let previewId;
 let profileTimer;
 let tokenConfigured = false;
+let hosted = false;
+let inspected;
+let recoveryTimer;
 const handles = new Map();
 
 async function request(path, body) {
@@ -46,7 +49,7 @@ async function task(work, message = 'Working…') {
   if (busy) return;
   busy = true;
   notify(message);
-  const buttons = [...document.querySelectorAll('button[data-busy]')];
+  const buttons = [...document.querySelectorAll('[data-busy]')];
   const fields = [...document.querySelectorAll('textarea, input')];
   for (const button of buttons) button.disabled = true;
   for (const field of fields) field.readOnly = true;
@@ -66,9 +69,128 @@ function lines(value) {
   return value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
 }
 
+function editedLists() {
+  return [...$('list-cards').children].map(card => ({
+    name: card.dataset.name,
+    enabled: card.querySelector('.enabled').checked,
+    subjects: lines(card.querySelector('textarea').value),
+    includes: [...card.querySelectorAll('.included:checked')].map(field => field.value),
+  }));
+}
+
+function choices(field, lists, empty, selected) {
+  field.replaceChildren(new Option(empty, ''), ...lists.map(list => new Option(list.name, list.name)));
+  field.value = lists.some(list => list.name === selected) ? selected : '';
+}
+
+function checkbox(text, className, checked) {
+  const label = element('label');
+  const field = element('input', undefined, className);
+  field.type = 'checkbox';
+  field.checked = checked;
+  field.value = text;
+  field.dataset.busy = '';
+  label.append(field, text);
+  return label;
+}
+
+function renderLists(lists, open) {
+  $('list-cards').replaceChildren(...lists.map(list => {
+    const card = element('details', undefined, 'panel rule-card');
+    card.dataset.name = list.name;
+    card.open = list.name === open;
+    const title = element('summary');
+    const enabled = checkbox('Enable automation', 'enabled', list.enabled);
+    const update = () => { title.textContent = list.name + (enabled.firstChild.checked ? ' · Enabled' : ' · Disabled'); };
+    enabled.addEventListener('change', update);
+    update();
+    const manual = element('label', 'Manual members');
+    const field = element('textarea');
+    field.rows = 2;
+    field.placeholder = 'One handle or DID per line';
+    field.value = list.subjects.join('\n');
+    manual.append(field);
+    card.append(title, enabled, manual);
+    if (lists.length > 1) {
+      card.append(element('p', 'Include members of other enabled lists'));
+      for (const other of lists) {
+        if (other !== list) card.append(checkbox(other.name, 'included', list.includes.includes(other.name)));
+      }
+    }
+    const controls = element('div', undefined, 'button-row');
+    if (baseline?.lists?.some(saved => saved.name === list.name)) {
+      controls.append(button('Inspect saved members', () => task(() => inspectMembers(list.name))));
+    }
+    controls.append(button('Remove list', () => {
+      const assigned = [...ruleList.querySelectorAll('.rule-list-name')].filter(select => select.value === list.name);
+      if (!confirm('Remove “' + list.name + '” and its ' + assigned.length +
+          ' assigned rules? Saving will also remove its daemon members and token. Existing blocks stay in place.')) return;
+      for (const select of assigned) select.closest('.rule-card').remove();
+      renderLists(editedLists().filter(row => row.name !== list.name));
+      markDirty();
+    }));
+    card.append(controls);
+    return card;
+  }));
+  for (const select of ruleList.querySelectorAll('.rule-list-name')) choices(select, lists, 'No list', select.value);
+}
+
+async function inspectMembers(name) {
+  const report = await api('lists/inspect', { name });
+  inspected = report;
+  $('member-title').textContent = name + ' · Saved membership';
+  $('member-summary').textContent = report.members.length + ' members · ' + report.releasable +
+    ' eligible for release. Shared blocks stay in place. Released accounts go on hold.';
+  $('member-rows').replaceChildren(...report.members.map(member => {
+    const row = element('tr');
+    const who = element('td');
+    who.append(profile(member.did), element('span', stateNames[member.status] ?? 'No block', 'detail'));
+    const why = element('td');
+    why.append(ruleEvidence(member));
+    if (member.evidence.some(item => item.source === name && item.kind === 'daemon')) {
+      why.append(button('Remove daemon membership', () => task(async () => {
+        await api('lists/remove', { name, did: member.did });
+        await inspectMembers(name);
+        notify('Daemon membership removed. Existing blocks are unchanged.');
+      })));
+    }
+    row.append(who, why, element('td', member.excluded ? 'Excluded' : member.shared ? 'Shared' :
+      member.release ? 'Would release' : 'No change'));
+    return row;
+  }));
+  $('members').hidden = false;
+  $('release-list').hidden = !report.releasable;
+  $('members').focus();
+  notify('');
+}
+
+$('new-list').addEventListener('submit', event => {
+  event.preventDefault();
+  if (busy) return;
+  const name = $('list-name').value.trim();
+  const lists = editedLists();
+  if (!name || name.startsWith('-') || lists.some(item => item.name === name)) return notify('Choose a unique list name.', true);
+  renderLists([...lists, { name, enabled: true, subjects: [], includes: [] }], name);
+  $('list-name').value = '';
+  markDirty();
+  notify('Use Save and activate to save the new list.');
+});
+$('close-members').addEventListener('click', () => { $('members').hidden = true; });
+$('release-list').addEventListener('click', () => {
+  const { name, revision, releasable } = inspected;
+  if (!confirm('Release ' + releasable + ' exclusive blocks from “' + name + '” and put those accounts on hold?')) return;
+  task(async () => {
+    const result = await api('lists/release', { name, revision });
+    await refreshHistory();
+    await inspectMembers(name);
+    notify('Released ' + result.filter(row => row.applied === 'release').length + ' blocks.');
+  });
+});
+
 function addRule(rule = {}) {
   const card = $('rule-template').content.firstElementChild.cloneNode(true);
   card.querySelector('.rule-name').value = rule.name ?? '';
+  choices(card.querySelector('.rule-list-name'), editedLists(), 'No list', rule.list);
   card.querySelector('.subjects').value = (rule.subjects ?? []).join('\n');
   card.querySelector('.posts').value = (rule.likesOf ?? []).join('\n');
   card.querySelector('.remove-rule').addEventListener('click', () => {
@@ -82,9 +204,11 @@ function addRule(rule = {}) {
 function editedRules() {
   return {
     revision: baseline?.revision,
+    lists: editedLists(),
     allow: lines($('allow').value),
     rules: [...ruleList.querySelectorAll('.rule-card')].map(card => ({
       name: card.querySelector('.rule-name').value.trim(),
+      ...(card.querySelector('.rule-list-name').value && { list: card.querySelector('.rule-list-name').value }),
       subjects: lines(card.querySelector('.subjects').value),
       likesOf: lines(card.querySelector('.posts').value),
     })),
@@ -95,10 +219,15 @@ function markDirty() {
   const dirty = baseline && JSON.stringify(editedRules()) !== JSON.stringify(baseline);
   $('dirty').textContent = dirty ? 'Unsaved changes' : '';
   closeResult();
+  $('members').hidden = true;
 }
 
 function loadRules(policy) {
   ruleList.replaceChildren();
+  baseline = policy;
+  renderLists(policy.lists ?? []);
+  $('submission-settings').open = false;
+  choices($('token-list'), policy.lists ?? [], 'Unlisted submissions', $('token-list').value);
   for (const rule of policy.rules) addRule(rule);
   $('allow').value = policy.allow.join('\n');
   baseline = editedRules();
@@ -148,7 +277,8 @@ function scheduleProfiles() {
 function ruleEvidence(row) {
   const evidence = element('div', undefined, 'detail');
   for (const item of row.evidence ?? row.provenance?.evidence ?? []) {
-    const line = element('div', item.rule + ' · ');
+    const route = item.list ? item.list + (item.source && item.source !== item.list ? ' via ' + item.source : '') + ' · ' : '';
+    const line = element('div', route + item.rule);
     if (item.post) {
       const [, author, key] = item.post.match(/^at:\/\/([^/]+)\/app\.bsky\.feed\.post\/([^/]+)$/) ?? [];
       if (author && key) {
@@ -156,10 +286,12 @@ function ruleEvidence(row) {
         link.href = 'https://bsky.app/profile/' + encodeURIComponent(author) + '/post/' + encodeURIComponent(key);
         link.target = '_blank';
         link.rel = 'noopener noreferrer';
-        line.append(link);
+        line.append(' · ', link);
       }
-    } else {
-      line.append('Direct account match');
+    } else if (!item.kind) {
+      line.append(' · Direct account match');
+    } else if (item.run) {
+      line.append(' · Run ' + item.run.slice(0, 8));
     }
     evidence.append(line);
   }
@@ -180,10 +312,13 @@ function formatTime(date) {
 }
 
 function showBatches(batches) {
-  $('batch-count').textContent = batches.length ? ' · ' + batches.length + ' interrupted' : '';
+  $('batch-count').textContent = batches.length ? ' · ' + batches.length + ' pending' : '';
   $('batches').hidden = !batches.length;
-  $('batch-list').replaceChildren(...batches.map(({ previewId, runId, startedAt, remaining }) => {
+  const expanded = new Set([...$('batch-list').querySelectorAll('details[open]')].map(card => card.dataset.id));
+  $('batch-list').replaceChildren(...batches.map(({ previewId, runId, startedAt, remaining, retryAt, suspended, error }) => {
     const details = element('details');
+    details.dataset.id = previewId;
+    details.open = expanded.has(previewId);
     const count = remaining.length;
     const summary = element('summary', formatTime(startedAt) + ' · ' + count +
       (count === 1 ? ' account' : ' accounts') + ' to recheck · Run ' + runId.slice(0, 8));
@@ -194,15 +329,44 @@ function showBatches(batches) {
       list.append(item);
     }
     const controls = element('div', undefined, 'button-row');
-    controls.append(button(count ? 'Resume batch' : 'Finish batch', () => blockOnce(previewId, runId)));
+    const running = history.lastRun?.id === runId && history.lastRun.status === 'running';
+    if (!running) controls.append(button(count ? 'Resume batch' : 'Finish batch', () => blockOnce(previewId, runId)));
     controls.append(button('Discard remaining', () => task(async () => {
       await api('rules/discard', { id: previewId });
       await refreshHistory();
       notify('Remaining batch discarded. Existing blocks are unchanged.');
     })));
-    details.append(summary, list, controls);
+    const status = running ? 'Running' : history.paused ? 'Automation paused' : suspended === 'authorization' ? 'Reconnect automation to retry' :
+      suspended ? 'Manual retry needed' : retryAt ? 'Next retry after ' + formatTime(retryAt) :
+      hosted && $('connection').textContent.endsWith('disconnected') ? 'Enable automation to start' :
+      hosted ? 'Queued' : 'Waiting for the next scheduled check';
+    summary.append(element('span', status, 'detail'));
+    details.append(summary, element('p', error), list, controls);
     return details;
   }));
+  clearTimeout(recoveryTimer);
+  if (hosted && !history.paused && !$('disconnect').hidden && batches.some(batch => !batch.suspended)) {
+    recoveryTimer = setTimeout(pollBatches, 5000);
+  }
+}
+
+async function pollBatches() {
+  const previous = history;
+  if (!busy && !document.hidden) {
+    try {
+      const next = await api('history');
+      if (history !== previous) return;
+      if (!busy && JSON.stringify(next) !== JSON.stringify(previous)) {
+        showHistory(next);
+        scheduleProfiles();
+        if (!next.interruptedBatches.length && next.lastRun?.kind === 'once' && next.lastRun.status === 'complete') {
+          notify('Batch complete. See Block history for details.');
+        }
+        return;
+      }
+    } catch { /* Leave the last successful view in place during a temporary outage. */ }
+  }
+  if (history === previous) recoveryTimer = setTimeout(pollBatches, 5000);
 }
 
 function showHistory(data) {
@@ -233,6 +397,18 @@ function showHistory(data) {
     if (entry.kind === 'held') controls.append(button('Clear hold', () => changeBlock('resume', entry)));
     const why = element('td');
     why.append(ruleEvidence(entry));
+    if (baseline?.lists?.length) {
+      const current = element('div');
+      why.append(button('Check membership', () => task(async () => {
+        const info = await api('lists/why?did=' + encodeURIComponent(entry.did));
+        current.replaceChildren(element('strong', info.excluded ? 'Excluded' : 'Current matches'),
+          info.evidence.length ? ruleEvidence(info) : element('span', 'No current matches', 'detail'));
+        for (const list of info.lists.filter(item => !item.enabled)) {
+          current.append(element('span', list.name + ' · Disabled', 'detail'));
+        }
+        notify('');
+      })), current);
+    }
     row.append(who, status, why, controls);
     return row;
   }));
@@ -276,6 +452,7 @@ function closeResult() {
 async function refreshConnection() {
   const session = await api('session');
   if (!session.hosted) return;
+  hosted = true;
   $('hosted-controls').hidden = false;
   $('submission-settings').hidden = false;
   $('connection').textContent = session.authorized ? 'Block automation connected' : 'Block automation disconnected';
@@ -331,12 +508,13 @@ function showTab(name) {
 }
 
 function undo(id) {
-  if (!confirm('Release the blocks still owned by this run and put those accounts on hold?')) return;
+  if (!confirm('Release blocks still owned by this run and put those accounts on hold? Blocks shared with other active lists stay in place.')) return;
   task(async () => {
     const result = await api('undo', { id });
     await refreshHistory();
     const count = result.filter(row => row.applied === 'release').length;
-    notify('Released ' + count + (count === 1 ? ' block and put it on hold.' : ' blocks and put them on hold.'));
+    const skipped = result.filter(row => row.action === 'skipped').length;
+    notify('Released ' + count + (count === 1 ? ' block.' : ' blocks.') + (skipped ? ' Skipped ' + skipped + '.' : ''));
   }, 'Checking which blocks this run still owns…');
 }
 
@@ -352,37 +530,43 @@ async function changeBlock(action, entry) {
 
 $('rules-tab').addEventListener('click', () => showTab('rules'));
 $('history-tab').addEventListener('click', () => showTab('history'));
-$('submission-settings').addEventListener('toggle', async () => {
+async function refreshToken() {
+  const name = $('token-list').value;
+  $('submission-token-value').textContent = '';
+  $('submission-secret').hidden = true;
   if ($('submission-settings').open) {
     $('rotate-submission-token').hidden = true;
     $('revoke-submission-token').hidden = true;
     try {
-      showSubmissionToken(await api('submission-token'));
+      const status = await api('submission-token' + (name ? '?list=' + encodeURIComponent(name) : ''));
+      if ($('token-list').value === name && $('submission-settings').open) showSubmissionToken(status);
     } catch (error) {
       $('submission-status').textContent = error.message;
     }
-  } else {
-    $('submission-token-value').textContent = '';
-    $('submission-secret').hidden = true;
   }
-});
+}
+$('submission-settings').addEventListener('toggle', refreshToken);
+$('token-list').addEventListener('change', refreshToken);
+function tokenAction(action) {
+  return api('submission-token', { action, list: $('token-list').value || undefined });
+}
 $('rotate-submission-token').addEventListener('click', () => {
   if (tokenConfigured && !confirm('Rotate the token? The current token will stop working immediately.')) return;
   task(async () => {
-    const result = await api('submission-token', { action: 'rotate' });
+    const result = await tokenAction('rotate');
     showSubmissionToken($('submission-settings').open ? result : { configured: result.configured });
     notify('');
   });
 });
 $('revoke-submission-token').addEventListener('click', () => {
   if (!confirm('Revoke the daemon’s submission token?')) return;
-  task(async () => { showSubmissionToken(await api('submission-token', { action: 'revoke' })); notify(''); });
+  task(async () => { showSubmissionToken(await tokenAction('revoke')); notify(''); });
 });
 $('copy-submission-token').addEventListener('click', () => task(async () => {
   await navigator.clipboard.writeText($('submission-token-value').textContent);
   notify('Token copied.');
 }));
-$('rules-view').addEventListener('input', markDirty);
+$('rules-view').addEventListener('input', event => { if (event.target.id !== 'list-name') markDirty(); });
 $('close-result').addEventListener('click', closeResult);
 $('add-rule').addEventListener('click', () => {
   addRule().querySelector('.rule-name').focus();
@@ -402,7 +586,7 @@ function blockOnce(id, runId) {
   task(async () => {
     let result;
     try {
-      result = await api('rules/once', { id });
+      result = await api(hosted && !history.paused ? 'rules/queue' : 'rules/once', { id });
     } catch (error) {
       await refreshHistory();
       if (history.interruptedBatches.some(batch => batch.previewId === id)) {
@@ -412,6 +596,11 @@ function blockOnce(id, runId) {
       throw error;
     }
     closeResult();
+    if (result[0]?.queued) {
+      notify('Batch queued. Track progress in Block history.');
+      await refreshHistory();
+      return;
+    }
     await refreshHistory();
     const count = runId
       ? history.events.filter(event => event.action === 'blocked' && event.provenance?.run === runId).length
