@@ -288,6 +288,65 @@ test('one-time approval uses the reviewed accounts and undo leaves later runs al
   assert.equal(plan(run('history', automated))[0].entries[0].kind, 'held');
 });
 
+test('Block once resumes the frozen batch after a lost response and keeps one undo across attempts', t => {
+  const second = 'did:plc:second';
+  const third = 'did:plc:third';
+  const post = 'at://' + manual + '/app.bsky.feed.post/3jzfcijpj2z2a';
+  const { configPath, repositoryPath, configure, run, manualUri } = fixture(t, {
+    post, likers: [automated, second, third], disconnectOnCreate: true,
+  });
+  configure([]);
+  const edit = configPath + '.edit';
+  writeFileSync(edit, JSON.stringify({ rules: [{ name: 'Frozen', likesOf: [post] }], allow: [] }));
+  const [{ previewId }] = plan(run('rules', 'preview', edit));
+  const attempt = () => run('rules', 'once', previewId);
+  assert.match(attempt().stderr, /disconnected after remote create/);
+  const [interrupted] = plan(run('history'));
+  const runId = interrupted.lastRun.id;
+  assert.equal(interrupted.interruptedBatches[0].runId, runId);
+  assert.equal(interrupted.interruptedBatches[0].previewId, previewId);
+  assert.equal(interrupted.interruptedBatches[0].remaining.length, 3);
+
+  // The next attempt recovers the first write and loses the second response.
+  assert.match(attempt().stderr, /disconnected after remote create/);
+  plan(run('release', automated));
+  plan(run('resume', automated));
+  plan(run('tick'));
+  const [check] = plan(run('history'));
+  assert.notEqual(check.lastRun.id, runId);
+  // The scheduled check already confirmed the second create, without applying the preview.
+  assert.deepEqual(check.interruptedBatches[0].remaining.map(row => row.did), [third]);
+  const repo = JSON.parse(readFileSync(repositoryPath, 'utf8'));
+  repo.disconnectOnCreate = false;
+  repo.likers = ['did:plc:late'];
+  writeFileSync(repositoryPath, JSON.stringify(repo));
+  assert.deepEqual(plan(attempt()).filter(row => row.applied).map(row => row.did), [third]);
+  const [after] = plan(run('history'));
+  assert.equal(after.lastRun.id, runId);
+  assert.equal(after.lastRun.status, 'complete');
+  assert.deepEqual(after.interruptedBatches, []);
+  const events = after.events.filter(event => event.action === 'blocked');
+  assert.deepEqual(events.map(event => event.did), [third, second, automated]);
+  assert.ok(events.every(event => event.provenance.run === runId && event.provenance.evidence[0].post === post));
+  assert.equal(attempt().status, 1);
+  plan(run('undo', runId));
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(repositoryPath, 'utf8')).records), [manualUri]);
+});
+
+test('undo of an interrupted Block once run also retires the remaining preview', t => {
+  const { configPath, configure, run, repositoryPath, manualUri } = fixture(t, { disconnectOnCreate: true });
+  configure([{ name: 'Subjects', subjects: [automated, 'did:plc:second'] }]);
+  const edit = configPath + '.edit';
+  writeFileSync(edit, JSON.stringify(plan(run('rules', 'show'))[0]));
+  const [{ previewId }] = plan(run('rules', 'preview', edit));
+  assert.equal(run('rules', 'once', previewId).status, 1);
+  const [{ lastRun }] = plan(run('history'));
+  plan(run('undo', lastRun.id));
+  assert.deepEqual(plan(run('history'))[0].interruptedBatches, []);
+  assert.equal(run('rules', 'once', previewId).status, 1);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(repositoryPath, 'utf8')).records), [manualUri]);
+});
+
 test('upgrading imports active rules and archives a differing legacy draft in SQLite', t => {
   const { configPath, configure, run, stateDir, repositoryPath, manualUri } = fixture(t);
   configure([]);

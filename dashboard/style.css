@@ -94,6 +94,11 @@ textarea::placeholder, input::placeholder { color: #626f84; }
 .login-panel .notice { margin-top: .9rem; margin-bottom: 0; }
 .login-panel .button { justify-self: start; }
 .empty { padding-block: .85rem; color: var(--muted); font-size: .93rem; }
+#batches p, #batches summary { margin-top: .5rem; }
+#batches p { color: var(--muted); font-size: .94rem; }
+#batches summary { cursor: pointer; font-weight: 650; }
+#batches ul { max-height: 18rem; overflow: auto; overflow-wrap: anywhere; padding-left: 1.4rem; }
+#batches li + li { margin-top: .5rem; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; text-align: left; font-size: .9rem; }
 th, td { padding: .68rem .55rem; vertical-align: top; }

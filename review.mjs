@@ -11,7 +11,7 @@ export function validRuleArgs(args) {
   const [, action, argument] = args;
   return (args.length === 2 && plainRuleActions.includes(action)) ||
     (args.length === 3 && (fileRuleActions.includes(action) ||
-      (action === 'once' && idPattern.test(argument))));
+      (['once', 'discard'].includes(action) && idPattern.test(argument))));
 }
 
 export function policyRevision(policy) {
@@ -42,6 +42,13 @@ export async function inspect(policy, pds, state, { prune = false, excluded = fa
 
 export function capture(plan, revision) {
   return { id: randomUUID(), revision, at: new Date().toISOString(), plan };
+}
+
+// A confirmed create stays finished even if it has since been released or pruned.
+// The event was committed atomically with ownership, including after a lost response.
+export function remainingCandidates(preview, events) {
+  const completed = new Set(events.filter(event => event.action === 'blocked').map(event => event.did));
+  return preview.plan.filter(row => !completed.has(row.did));
 }
 
 export function reviewedPlan(review, pds, state, snapshot) {

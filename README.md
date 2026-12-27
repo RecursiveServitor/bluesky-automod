@@ -95,6 +95,14 @@ Automod leaves existing manual blocks under your control. If you remove a block 
 
 Before writing to Bluesky, automod records its intent. If a response is lost, it checks the exact record before claiming ownership or retrying. It checks both the repository revision and the owned record's content ID before removing a block.
 
+### Resume an interrupted Block once
+
+Open **Block history → Interrupted batches** and expand the run to review the accounts left to check. **Resume batch** rechecks those accounts against current blocks and holds. It never adds later likes or repeats a confirmed block, even if you have since released it. A block whose response was lost may still appear here until automod verifies it with Bluesky.
+
+**Discard remaining** ends the batch and leaves existing blocks alone. **Undo this run** also releases the blocks still owned by that run across all attempts. Changing the active rules invalidates unfinished previews. A scheduled check never resumes a batch for you.
+
+From the CLI, find the `previewId` in `./automod history` under `interruptedBatches`. Run `./automod rules once PREVIEW_ID` again to resume, or `./automod rules discard PREVIEW_ID` to stop.
+
 ## CLI reference
 
 In standalone mode the examples use the default `rules.json`. To select another configuration, put `--config FILE` before the command. In hosted mode, replace `./automod` with `./automod remote DID`.
@@ -103,7 +111,8 @@ In standalone mode the examples use the default `rules.json`. To select another 
 | --- | --- |
 | Export active rules | `./automod rules show` |
 | Preview a rules file | `./automod rules preview edited-rules.json` |
-| Block once | `./automod rules once PREVIEW_ID` |
+| Block once or resume an interrupted batch | `./automod rules once PREVIEW_ID` |
+| Discard an unfinished preview | `./automod rules discard PREVIEW_ID` |
 | Save and activate | `./automod rules activate edited-rules.json` |
 | Preview active rules | `./automod plan` |
 | Run active rules now | `./automod apply` |

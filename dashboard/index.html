@@ -21,7 +21,7 @@
     </div>
     <nav class="tabs frame" aria-label="Dashboard">
       <button id="rules-tab" type="button" class="tab" aria-current="page">Rules</button>
-      <button id="history-tab" type="button" class="tab">Block history</button>
+      <button id="history-tab" type="button" class="tab">Block history<span id="batch-count"></span></button>
     </nav>
   </header>
 
@@ -88,6 +88,12 @@
           <button id="refresh-history" type="button" class="button secondary" data-busy>Refresh</button>
           <button id="preview-prune" type="button" class="button secondary" data-busy>Preview pruning</button>
         </div>
+      </div>
+
+      <div id="batches" class="panel history-panel" hidden>
+        <h3>Interrupted batches</h3>
+        <p>Resume rechecks only these accounts against your current blocks and holds. Discarding leaves existing blocks alone. Changing active rules clears unfinished batches.</p>
+        <div id="batch-list"></div>
       </div>
 
       <div class="panel history-panel">

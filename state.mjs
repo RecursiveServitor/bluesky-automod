@@ -56,6 +56,8 @@ export function accountStore(db) {
       account TEXT NOT NULL REFERENCES state_accounts(did), id TEXT NOT NULL, value TEXT NOT NULL,
       PRIMARY KEY (account, id)
     );
+    CREATE INDEX IF NOT EXISTS state_previews_interrupted ON state_previews(account)
+      WHERE json_extract(value, '$.runId') IS NOT NULL;
     CREATE TABLE IF NOT EXISTS state_submissions (
       account TEXT NOT NULL REFERENCES state_accounts(did), key TEXT NOT NULL, value TEXT NOT NULL,
       PRIMARY KEY (account, key)
@@ -76,6 +78,8 @@ export function accountStore(db) {
   const subjectEvents = prepare('SELECT value FROM state_events WHERE account = ? AND subject = ? ORDER BY id DESC');
   const runEvents = prepare('SELECT value FROM state_events WHERE account = ? AND run = ? ORDER BY id');
   const previews = prepare('SELECT id AS key, value FROM state_previews WHERE account = ?');
+  const interrupted = prepare(`SELECT value FROM state_previews
+    WHERE account = ? AND json_extract(value, '$.runId') IS NOT NULL ORDER BY rowid DESC`);
   const updatePreview = prepare(`INSERT INTO state_previews (account, id, value) VALUES (?, ?, ?)
     ON CONFLICT (account, id) DO UPDATE SET value = excluded.value`);
   const removePreview = prepare('DELETE FROM state_previews WHERE account = ? AND id = ?');
@@ -154,6 +158,7 @@ export function accountStore(db) {
     exists: did => !!account.get(did),
     initialized: () => ids.all().map(row => row.did),
     importAccount, load,
+    interruptedPreviews: did => decode(interrupted.all(did)),
     history: (did, subject) => decode(subject ? subjectEvents.all(did, subject) : events.all(did)),
     runHistory: (did, run) => decode(runEvents.all(did, run)),
     submission: (did, key) => key === undefined ? undefined : JSON.parse(submission.get(did, key)?.value ?? 'null') ?? undefined,

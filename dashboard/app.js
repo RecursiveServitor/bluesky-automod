@@ -179,6 +179,32 @@ function formatTime(date) {
   return singleDate.format(new Date(date));
 }
 
+function showBatches(batches) {
+  $('batch-count').textContent = batches.length ? ' · ' + batches.length + ' interrupted' : '';
+  $('batches').hidden = !batches.length;
+  $('batch-list').replaceChildren(...batches.map(({ previewId, runId, startedAt, remaining }) => {
+    const details = element('details');
+    const count = remaining.length;
+    const summary = element('summary', formatTime(startedAt) + ' · ' + count +
+      (count === 1 ? ' account' : ' accounts') + ' to recheck · Run ' + runId.slice(0, 8));
+    const list = element('ul');
+    for (const candidate of remaining) {
+      const item = element('li');
+      item.append(profile(candidate.did), ruleEvidence(candidate));
+      list.append(item);
+    }
+    const controls = element('div', undefined, 'button-row');
+    controls.append(button(count ? 'Resume batch' : 'Finish batch', () => blockOnce(previewId, runId)));
+    controls.append(button('Discard remaining', () => task(async () => {
+      await api('rules/discard', { id: previewId });
+      await refreshHistory();
+      notify('Remaining batch discarded. Existing blocks are unchanged.');
+    })));
+    details.append(summary, list, controls);
+    return details;
+  }));
+}
+
 function showHistory(data) {
   history = data;
   $('account').textContent = data.account;
@@ -189,6 +215,7 @@ function showHistory(data) {
     ' · ' + formatTime(last.finishedAt ?? last.startedAt) : '';
   $('run-error').textContent = last?.error ?? '';
   $('run-error').hidden = !last?.error;
+  showBatches(data.interruptedBatches);
 
   $('tracked-empty').hidden = data.entries.length > 0;
   $('tracked-table').hidden = data.entries.length === 0;
@@ -200,7 +227,7 @@ function showHistory(data) {
     if (entry.reason) status.append(element('span', entry.reason, 'detail'));
     const controls = element('td');
     if (['external', 'owned'].includes(entry.kind)) controls.append(button('Keep', () => changeBlock('keep', entry)));
-    if (entry.kind === 'owned' || entry.deleteMode === 'release') {
+    if (['owned', 'creating'].includes(entry.kind) || entry.deleteMode === 'release') {
       controls.append(button('Release', () => changeBlock('release', entry)));
     }
     if (entry.kind === 'held') controls.append(button('Clear hold', () => changeBlock('resume', entry)));
@@ -368,15 +395,31 @@ $('preview').addEventListener('click', () => task(async () => {
 }));
 $('activate').addEventListener('click', () => task(async () => {
   loadRules(await api('rules/activate', editedRules()));
+  await refreshHistory();
   notify('Rules saved and activated.');
 }));
-$('once').addEventListener('click', () => task(async () => {
-  const result = await api('rules/once', { id: previewId });
-  closeResult();
-  await refreshHistory();
-  const count = result.filter(row => row.applied === 'create').length;
-  notify('Created ' + count + (count === 1 ? ' new block.' : ' new blocks.'));
-}, 'Blocking accounts from this preview…'));
+function blockOnce(id, runId) {
+  task(async () => {
+    let result;
+    try {
+      result = await api('rules/once', { id });
+    } catch (error) {
+      await refreshHistory();
+      if (history.interruptedBatches.some(batch => batch.previewId === id)) {
+        showTab('history');
+        $('batches').scrollIntoView({ block: 'nearest' });
+      }
+      throw error;
+    }
+    closeResult();
+    await refreshHistory();
+    const count = runId
+      ? history.events.filter(event => event.action === 'blocked' && event.provenance?.run === runId).length
+      : result.filter(row => row.applied === 'create').length;
+    notify('Batch complete. Created ' + count + (count === 1 ? ' block.' : ' blocks.'));
+  }, 'Checking accounts from the original preview…');
+}
+$('once').addEventListener('click', () => blockOnce(previewId));
 $('refresh-history').addEventListener('click', () => task(async () => {
   await refreshHistory();
   notify('');

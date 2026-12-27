@@ -277,6 +277,38 @@ test('hosted accounts have isolated rules, browser sessions, jobs, and OAuth gra
   await b.send('/api/history', { expected: 401 });
 });
 
+test('interrupted previews stay private across sign-in, discard and operator retries', async t => {
+  const { app, oauth, newBrowser } = await fixture(t);
+  const a = newBrowser();
+  const b = newBrowser();
+  await app.admin({ did: alice, args: ['invite'] });
+  await app.admin({ did: bob, args: ['invite'] });
+  await signIn(a, alice);
+  await signIn(b, bob);
+  const body = { allow: [], rules: [{ name: 'Private match', subjects: [target] }] };
+  const preview = async () => (await a.send('/api/rules/preview', { body })).data.previewId;
+  const id = await preview();
+  await a.send('/api/rules/once', { body: { id }, expected: 422 });
+  const [batch] = (await a.send('/api/history')).data.interruptedBatches;
+  assert.equal(batch.previewId, id);
+  assert.equal(batch.remaining[0].did, target);
+  assert.deepEqual((await b.send('/api/history')).data.interruptedBatches, []);
+  await b.send('/api/rules/discard', { body: { id }, expected: 422 });
+  const separate = await preview();
+  assert.notEqual(id, separate);
+  await a.send('/api/rules/once', { body: { id: separate }, expected: 422 });
+  await a.send('/api/rules/discard', { body: { id: separate } });
+  await a.send('/api/rules/once', { body: { id: separate }, expected: 409 });
+  assert.deepEqual((await a.send('/api/history')).data.interruptedBatches, [batch]);
+  const grant = await begin(a, 'grant', alice);
+  await a.send(grant, { expected: 303 });
+  await app.admin({ did: alice, args: ['rules', 'once', id] });
+  assert.equal(oauth.repositories.get(alice).records.size, 1);
+  const { data } = await a.send('/api/history');
+  assert.equal(data.events[0].provenance.run, batch.runId);
+  assert.deepEqual(data.interruptedBatches, []);
+});
+
 test('submission tokens authorize add-only batches for their one account', async t => {
   const { app, oauth, newBrowser } = await fixture(t);
   const a = newBrowser();
