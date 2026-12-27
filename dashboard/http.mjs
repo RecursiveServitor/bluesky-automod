@@ -90,13 +90,21 @@ export async function api(run, method, url, body) {
       const action = path.slice('/api/imports/'.length);
       let args = ['imports', action];
       if (action === 'preview' && Array.isArray(body.sources)) args = args.concat(body.sources);
-      else if (['snapshot', 'mirror'].includes(action)) {
+      else if (action === 'inspect' || action === 'exceptions') {
+        if (action === 'inspect') args.push(body.id, body.filter ?? 'all');
+        else args.push(body.name);
+        if (body.page !== undefined) args.push(Number.isSafeInteger(body.page) ? String(body.page) : undefined);
+      } else if (['snapshot', 'mirror'].includes(action)) {
         if (typeof body.id !== 'string' || !idPattern.test(body.id) || typeof body.enabled !== 'boolean') {
           throw new RequestError(400, 'Preview the import and choose an automation setting.');
         }
         if (!body.enabled) args.push('disabled');
         args.push(body.id);
-      } else if (action === 'remove') args.push(body.name, body.did);
+        if (body.except !== undefined) {
+          if (!Array.isArray(body.except)) throw new RequestError(400, 'Expected a list of skipped DIDs.');
+          if (body.except.length) args = args.concat('except', body.except);
+        }
+      } else if (['remove', 'skip', 'restore'].includes(action)) args.push(body.name, body.did);
       else if (body.name !== undefined) args.push(body.name);
       if (!validImportArgs(args)) throw new RequestError(400, 'Invalid import request.');
       return (await run(args))[0];

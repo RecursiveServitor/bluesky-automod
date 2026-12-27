@@ -1,4 +1,4 @@
-import { didPattern } from './pds.mjs';
+import { didPattern, validAccount } from './pds.mjs';
 import { idPattern } from './review.mjs';
 
 const size = 25;
@@ -12,7 +12,7 @@ export function validHistoryArgs(args) {
     if (!value || extra !== undefined || seen.has(key)) return false;
     seen.add(key);
     if (key === 'account') {
-      if (value.length > 2048 || !(didPattern.test(value) || /^@?[a-z0-9][a-z0-9.-]*\.[a-z][a-z0-9-]*$/i.test(value))) return false;
+      if (!validAccount(value)) return false;
     } else if (key === 'batch') {
       if (!idPattern.test(value)) return false;
     } else if (!['tracked', 'changes', 'through', 'candidates'].includes(key) ||

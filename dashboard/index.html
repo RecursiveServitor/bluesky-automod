@@ -128,6 +128,29 @@
           <div id="import-names"></div>
           <p id="import-counts"></p>
           <div id="import-options">
+            <section id="import-members" aria-labelledby="import-members-heading">
+              <h4 id="import-members-heading">Review accounts</h4>
+              <p>Skip an account across these imports, including future mirror updates. Other rules and existing blocks are unaffected.</p>
+              <form id="import-search" class="button-row">
+                <select id="import-filter" aria-label="Filter preview" data-busy>
+                  <option value="all">All accounts</option>
+                  <option value="create">Would block</option>
+                  <option value="blocked">Already blocked</option>
+                  <option value="held">On hold</option>
+                  <option value="excluded">Excluded</option>
+                  <option value="overlap">On multiple lists</option>
+                </select>
+                <input id="import-account" type="search" aria-label="Find account in preview" placeholder="@handle or DID" maxlength="2048" autocapitalize="none" spellcheck="false">
+                <button class="button secondary" type="submit" data-busy>Find account</button>
+                <button class="button subtle" type="button" id="import-reset" data-busy>Show all</button>
+              </form>
+              <div id="import-pages" class="button-row" tabindex="-1" aria-live="polite"></div>
+              <div id="import-rows"></div>
+              <details id="import-skips" hidden>
+                <summary id="import-skip-count"></summary>
+                <div id="import-skipped"></div>
+              </details>
+            </section>
             <label for="import-mode">Membership source</label>
             <select id="import-mode" data-busy>
               <option value="snapshot">Snapshot · Copy once</option>
@@ -135,6 +158,7 @@
             </select>
             <p id="mode-help"></p>
             <label><input id="import-enable" type="checkbox" checked data-busy> Enable automation and queue missing blocks</label>
+            <strong id="import-estimate" role="status"></strong>
             <p>Individual blocks are public. The app respects saved allowlists, holds and automation pause.</p>
             <button id="commit-import" type="button" class="button primary" data-busy>Import snapshot</button>
           </div>

@@ -33,7 +33,11 @@ const usage = `Usage:
   ./automod [--config FILE] lists remove LIST DID
   ./automod [--config FILE] imports [discover]
   ./automod [--config FILE] imports preview all|URL...
-  ./automod [--config FILE] imports snapshot|mirror [disabled] PREVIEW_ID|all|URL...
+  ./automod [--config FILE] imports inspect PREVIEW_ID [all|create|blocked|held|excluded|overlap|HANDLE_OR_DID] [PAGE]
+  ./automod [--config FILE] imports snapshot|mirror [disabled] PREVIEW_ID [except DID ...]
+  ./automod [--config FILE] imports snapshot|mirror [disabled] all|URL...
+  ./automod [--config FILE] imports exceptions LIST [PAGE]
+  ./automod [--config FILE] imports skip|restore LIST DID
   ./automod [--config FILE] imports sync|verify [LIST]
   ./automod [--config FILE] imports disconnect LIST
   ./automod [--config FILE] imports remove LIST DID
@@ -141,9 +145,10 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
     ? Object.fromEntries(positionals.slice(2).map(arg => arg.split('='))) : undefined;
   if (page?.account) page.account = await resolveAccount(page.account);
   const revision = revisionOf(original);
-  const includePreviews = command === 'undo' || (command === 'imports' && ['snapshot', 'mirror'].includes(argument)) ||
+  const includePreviews = command === 'undo' || (command === 'imports' && ['snapshot', 'mirror', 'skip', 'remove'].includes(argument)) ||
     (command === 'rules' && ['preview', 'queue', 'once', 'discard', 'activate'].includes(argument));
   const includeEntries = command === 'rules' ? ['preview', 'once'].includes(argument) :
+    command === 'imports' ? ['verify', 'preview', 'snapshot', 'mirror'].includes(argument) :
     !page && !['profiles', 'pause', 'unpause'].includes(command);
   const subject = ['history', 'keep', 'resume', 'release'].includes(command) ? argument : undefined;
   const { state, save } = accounts.load(did, { includeEntries, includePreviews, subject });

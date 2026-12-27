@@ -91,7 +91,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
     if (['pause', 'disconnect', 'undo'].includes(args[0]) ||
         (args[0] === 'rules' && ['discard', 'activate'].includes(args[1]))) await stopWorker(did);
     const readingWorker = workers.has(did) && (args[0] === 'history' ||
-      args[0] === 'imports' && (args.length === 1 || args[1] === 'verify') ||
+      args[0] === 'imports' && (args.length === 1 || ['verify', 'inspect', 'exceptions'].includes(args[1])) ||
       args[0] === 'rules' && ['show', 'active', 'status'].includes(args[1]) ||
       args[0] === 'submission-token' && args[1] === 'status');
     const work = async () => {

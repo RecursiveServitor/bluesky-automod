@@ -107,7 +107,13 @@ Replace the example identifiers and run `./automod rules preview edited-rules.js
 
 ## Import from Bluesky
 
-Open **Import → Find my lists**. Select individual moderation lists or **Select all**. You can also paste Bluesky list links or AT URIs, one per line, including lists owned by someone else. **Preview import** shows private names, member counts, overlaps, existing individual blocks, holds, exclusions and proposed new blocks.
+Open **Import → Find my lists**. Select individual moderation lists or **Select all**. You can also paste Bluesky list links or AT URIs, one per line, including lists owned by someone else.
+
+**Preview import** shows each account once, with its source lists and expected outcome. Search by handle or DID, or filter by proposed blocks, existing blocks, holds, exclusions or overlap. Pages use the same frozen preview. Automod checks current blocks and holds again when you commit.
+
+**Skip** leaves an account out of the selected imports. The selection follows you between pages and filters. Check **Skipped accounts** or choose **Include** to change your mind before importing. A skip applies to every new mirror in that import, even if the person joins another one later. Snapshots keep skips for people in the copied list. Existing imports, unrelated rules, manual members and daemon submissions still work independently. Use the account-wide allowlist if you want to exclude someone from all automation.
+
+After import, use **Rules → Inspect saved members → Skip for this import** to skip one source. Use **Import → Skipped accounts → Restore** to remove a saved exception from one list. Skipping leaves existing blocks in place. Restored members become eligible on the next active check.
 
 | Mode | Membership after import |
 | --- | --- |
@@ -125,16 +131,22 @@ Replace `./automod` with `./automod remote DID` for a hosted account.
 ```bash
 ./automod imports discover
 ./automod imports preview all
-./automod imports snapshot PREVIEW_ID
+./automod imports inspect PREVIEW_ID create
+./automod imports snapshot PREVIEW_ID except did:plc:example
 ./automod recover
 ./automod imports verify
 ```
 
-Use the returned `previewId` to import exactly the reviewed membership. Each account keeps one import preview. A newer preview replaces it. A saved policy change requires a fresh preview. You can also supply `all` or one or more list links directly to `snapshot` or `mirror` for unattended imports.
+Use the returned `previewId` to import the reviewed membership. Replace the example DID with one or more DIDs from the preview or omit `except` and its arguments to keep everyone. Each account keeps one import preview. A newer preview replaces it. A saved policy change requires a fresh preview. You can also supply `all` or one or more list links directly to `snapshot` or `mirror` for unattended imports.
 
 | Operation | Command |
 | --- | --- |
 | Preview selected sources | `./automod imports preview URL [URL ...]` |
+| Inspect 25 accounts at a time | `./automod imports inspect PREVIEW_ID [FILTER] [PAGE]` |
+| Skip accounts when importing | `./automod imports mirror PREVIEW_ID except DID [DID ...]` |
+| Skip a member of one saved import | `./automod imports skip LIST DID` |
+| List saved exceptions | `./automod imports exceptions LIST [PAGE]` |
+| Restore an account to one source | `./automod imports restore LIST DID` |
 | Save disabled snapshots | `./automod imports snapshot disabled PREVIEW_ID` |
 | Mirror selected lists | `./automod imports mirror URL [URL ...]` |
 | View sources, counts, last copy times and errors | `./automod imports` |
@@ -142,6 +154,8 @@ Use the returned `previewId` to import exactly the reviewed membership. Each acc
 | Check individual block coverage | `./automod imports verify [LIST]` |
 | Freeze a mirror | `./automod imports disconnect "Gentle Willow"` |
 | Remove a snapshot membership | `./automod imports remove "Gentle Willow" DID` |
+
+Use `all`, `create`, `blocked`, `held`, `excluded`, `overlap`, a handle or a DID as the inspection filter. Page numbers start at 1. Both `snapshot` and `mirror` accept `except` after a preview ID, including with `disabled`.
 
 Sources are identified by their creator DID and record key. Repeated imports skip known sources. Name collisions receive a numeric suffix. Imported members are stored separately from manual members, rules and daemon submissions. Removing a member from a mirror or snapshot never unblocks them automatically. Explicit pruning considers every active source.
 

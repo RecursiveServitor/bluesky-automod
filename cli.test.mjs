@@ -129,6 +129,38 @@ function stored(stateDir, sql) {
   }
 }
 
+test('import inspection is frozen, paged, searchable and skips accounts across selected mirrors', t => {
+  const people = Array.from({ length: 52 }, (_, i) => 'did:plc:user' + String(i).padStart(2, '0'));
+  const { configure, run, repositoryPath } = fixture(t, { handles: { 'first.example': people[0] },
+    lists: { One: people, Two: [people[1], manual] } });
+  configure([]);
+  const command = (...args) => plan(run('imports', ...args))[0];
+  const preview = command('preview', 'all');
+  const id = preview.previewId;
+  assert.equal(preview.accounts.members.length, 25);
+  const repo = JSON.parse(readFileSync(repositoryPath, 'utf8'));
+  repo.lists = { One: [], Two: [people[0]] };
+  writeFileSync(repositoryPath, JSON.stringify(repo));
+  const inspect = (...args) => command('inspect', id, ...args);
+  assert.equal(inspect('@first.example').members[0].did, people[0]);
+  assert.deepEqual(inspect('overlap').members[0].lists, ['One', 'Two']);
+  assert.deepEqual([1, 2, 3].flatMap(n => inspect('create', String(n)).members.map(row => row.did)), people);
+  assert.notEqual(run('imports', 'mirror', id, 'except', '--help-me').status, 0);
+  const saved = command('mirror', 'disabled', id, 'except', ...people, people[0]);
+  assert.equal(saved.exceptions, 52);
+  assert.deepEqual(saved.lists.map(row => row.count), [0, 1]);
+  assert.deepEqual(command('exceptions', 'Two', '3').subjects, people.slice(50));
+  assert.deepEqual(command('sync').map(row => row.count), [0, 0]);
+  repo.lists.One = people;
+  writeFileSync(repositoryPath, JSON.stringify(repo));
+  assert.deepEqual(command('sync').map(row => row.count), [0, 0]);
+  assert.equal(command('restore', 'Two', people[0]).count, 1);
+  assert.equal(command('disconnect', 'One').exceptions, 52);
+  assert.equal(command('restore', 'One', people[0]).count, 1);
+  assert.deepEqual(command('verify').map(row => row.missing), [[people[0]], [people[0]]]);
+  assert.deepEqual(plan(run('history'))[0].events, []);
+});
+
 test('CLI imports survive restarts, disabled imports stay inactive and mirror disconnection is permanent', t => {
   const { configure, run, repositoryPath } = fixture(t, { handles: { 'owner.example': account },
     lists: { One: [automated, manual], Two: ['did:plc:other'] } });

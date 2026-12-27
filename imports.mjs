@@ -1,31 +1,51 @@
 import { randomUUID } from 'node:crypto';
 import { validListName } from './lists.mjs';
-import { eligibleTargets, matches } from './pds.mjs';
+import { didPattern, eligibleTargets, matches, resolveAccount, validAccount } from './pds.mjs';
+import { pageRange } from './history.mjs';
 import { policyOf } from './policy.mjs';
 import { canonicalList, ownLists, sourceReader } from './public-lists.mjs';
 import { reconcile } from './reconcile.mjs';
 import { capture, editorRevision, idPattern, policyRevision } from './review.mjs';
+
+const filters = ['all', 'create', 'blocked', 'held', 'excluded', 'overlap'];
+const validPage = value => /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
 
 export function validImportArgs(args) {
   const [, action, ...inputs] = args;
   if (!args.every(value => typeof value === 'string')) return false;
   if (!action) return args.length === 1;
   if (action === 'discover') return !inputs.length;
+  if (action === 'inspect') return inputs.length >= 1 && inputs.length <= 3 && idPattern.test(inputs[0]) &&
+    (inputs.length < 2 || filters.includes(inputs[1]) || validAccount(inputs[1])) &&
+    (inputs.length < 3 || validPage(inputs[2]));
+  if (action === 'exceptions') return validListName(inputs[0]) &&
+    (inputs.length === 1 || inputs.length === 2 && validPage(inputs[1]));
   if (['sync', 'verify'].includes(action)) return !inputs.length || (inputs.length === 1 && validListName(inputs[0]));
   if (action === 'disconnect') return inputs.length === 1 && validListName(inputs[0]);
-  if (action === 'remove') return inputs.length === 2 && validListName(inputs[0]) && /^did:[a-z]+:[A-Za-z0-9._:%-]+$/.test(inputs[1]);
+  if (['remove', 'skip', 'restore'].includes(action)) return inputs.length === 2 && validListName(inputs[0]) && didPattern.test(inputs[1]);
   if (!['preview', 'snapshot', 'mirror'].includes(action)) return false;
   if (action !== 'preview' && inputs[0] === 'disabled') inputs.shift();
-  return inputs.length === 1 && (inputs[0] === 'all' || action !== 'preview' && idPattern.test(inputs[0])) ||
+  if (action !== 'preview' && idPattern.test(inputs[0])) return inputs.length === 1 ||
+    inputs.length >= 3 && inputs[1] === 'except' && inputs.slice(2).every(did => didPattern.test(did));
+  return inputs.length === 1 && inputs[0] === 'all' ||
     inputs.length > 0 && inputs.every(value => /^(https:\/\/bsky\.app\/profile\/|at:\/\/)/.test(value));
 }
 
-export function importedMemberships(sources) {
-  return sources.flatMap(({ list, uri, subjects, mode }) => subjects.map(did => ({ list, uri, did, mode })));
+function included({ subjects, exceptions }) {
+  if (!exceptions?.length) return subjects;
+  const skip = new Set(exceptions);
+  return subjects.filter(did => !skip.has(did));
 }
 
-function summary({ subjects, ...source }) {
-  return { ...source, count: subjects.length };
+export function importedMemberships(sources) {
+  return sources.flatMap(source => {
+    const { list, uri, mode } = source;
+    return included(source).map(did => ({ list, uri, did, mode }));
+  });
+}
+
+function summary({ subjects, exceptions, ...source }) {
+  return { ...source, count: included({ subjects, exceptions }).length, exceptions: exceptions?.length ?? 0 };
 }
 
 function privateName(raw, taken) {
@@ -62,7 +82,7 @@ function coverage(sources, active, state, snapshot) {
     const held = [];
     const excluded = [];
     let blocked = 0;
-    for (const did of source.subjects) {
+    for (const did of included(source)) {
       if (allowed.has(did)) excluded.push(did);
       else if (snapshot.subjects.has(did)) blocked++;
       else if (state.entries[did]?.kind === 'held') held.push(did);
@@ -86,11 +106,11 @@ export async function syncMirrors(active, pds, sources, state, save, name, sched
     let removed = 0;
     try {
       const [next] = await read(source.uri);
-      const old = new Set(source.subjects);
-      const fresh = new Set(next.subjects);
-      added = next.subjects.filter(did => !old.has(did)).length;
-      removed = source.subjects.filter(did => !fresh.has(did)).length;
+      const old = new Set(included(source));
       Object.assign(updated, next, { syncedAt: updated.checkedAt });
+      const fresh = new Set(included(updated));
+      added = [...fresh].filter(did => !old.has(did)).length;
+      removed = [...old].filter(did => !fresh.has(did)).length;
       delete updated.error;
     } catch (error) {
       updated.error = error.message;
@@ -103,11 +123,44 @@ export async function syncMirrors(active, pds, sources, state, save, name, sched
   return results;
 }
 
+// Store the decision and source indexes alongside the frozen membership. Paging
+// a preview never re-reads public lists or re-evaluates block ownership.
+function previewRows(active, sources, evidence, plan) {
+  const indexes = new Map(sources.map((source, i) => [source.uri, i]));
+  const decisions = new Map(plan.map(row => [row.did, row]));
+  return Array.from(evidence, ([did, refs]) => {
+    const row = decisions.get(did);
+    const action = !row ? 'excluded' : row.action === 'hold' ? 'held' : row.action === 'create' ? 'create' : 'blocked';
+    const reason = !row ? (did === active.accountDid ? 'Your account' : 'On the allowlist') :
+      row.action === 'owned' ? 'Managed by automod' : row.action === 'existing' ? 'Existing individual block' : row.reason;
+    return { did, action, reason, sources: refs.map(ref => indexes.get(ref.uri)) };
+  });
+}
+
+async function inspectPreview(review, filter = 'all', page) {
+  if (!review.rows) throw new Error('Preview the import again to inspect the accounts.');
+  const subject = filters.includes(filter) ? undefined : await resolveAccount(filter);
+  const rows = filter === 'all' ? review.rows : review.rows.filter(row =>
+    subject ? row.did === subject : filter === 'overlap' ? row.sources.length > 1 : row.action === filter);
+  const range = pageRange(rows.length, page);
+  return { previewId: review.id, filter, subject, range,
+    members: rows.slice(range.start, range.end).map(({ sources, ...row }) =>
+      ({ ...row, lists: sources.map(i => review.sources[i].list) })) };
+}
+
+function savedReview(accounts, did, id, revision) {
+  const review = accounts.importReview(did);
+  if (!review || review.id !== id) throw new Error('Preview the import again.');
+  if (review.editRevision !== revision) throw new Error('Rules have changed. Preview the import again.');
+  return review;
+}
+
 export async function runImports({ args, active, accounts, state, save, pds, revision, editRevision, checkConfig }) {
   const [, action, ...inputs] = args;
   const did = active.accountDid;
-  const sources = accounts.imports(did);
   const name = inputs[0];
+  if (action === 'inspect') return inspectPreview(savedReview(accounts, did, name, editRevision), inputs[1], inputs[2]);
+  const sources = accounts.imports(did);
   if (!action) return sources.map(summary);
   if (action === 'discover') {
     const own = await ownLists(pds, false);
@@ -119,16 +172,39 @@ export async function runImports({ args, active, accounts, state, save, pds, rev
     if (name && !selected.length) throw new Error('Unknown import.');
     return coverage(selected, active, state, await pds.snapshot());
   }
-  if (action === 'disconnect' || action === 'remove') {
+  if (['disconnect', 'remove', 'skip', 'restore', 'exceptions'].includes(action)) {
     const item = sources.find(item => item.list === name);
     if (!item) throw new Error('Unknown import.');
+    const target = inputs[1];
+    const exceptions = new Set(item.exceptions);
+    if (action === 'exceptions') {
+      const range = pageRange(exceptions.size, target);
+      return { list: name, range, subjects: [...exceptions].slice(range.start, range.end) };
+    }
     if (action === 'disconnect') {
       if (item.mode !== 'mirror') throw new Error('This list is already a snapshot.');
       item.mode = 'snapshot';
+      item.exceptions = item.subjects.filter(subject => exceptions.has(subject));
       delete item.error;
+    } else if (action === 'skip') {
+      if (!item.subjects.includes(target)) throw new Error('This account is not on the imported list.');
+      exceptions.add(target);
+      item.exceptions = [...exceptions];
+    } else if (action === 'restore') {
+      if (!exceptions.delete(target)) throw new Error('This account is not skipped for this import.');
+      item.exceptions = [...exceptions];
     } else {
       if (item.mode !== 'snapshot') throw new Error('Disconnect the mirror before editing its imported members.');
-      item.subjects = item.subjects.filter(subject => subject !== inputs[1]);
+      item.subjects = item.subjects.filter(subject => subject !== target);
+      exceptions.delete(target);
+      item.exceptions = [...exceptions];
+    }
+    if (action === 'skip' || action === 'remove') {
+      // Narrow queued approvals in the same transaction. Restoring later must
+      // not revive a candidate that was withdrawn from an earlier batch.
+      for (const job of Object.values(state.previews)) {
+        if (job.importBatch && job.plan.some(row => row.did === target)) job.plan = currentImportPlan(job.plan, sources);
+      }
     }
     state.importChanges = [item];
     await save();
@@ -137,14 +213,27 @@ export async function runImports({ args, active, accounts, state, save, pds, rev
 
   const enabled = name !== 'disabled';
   if (!enabled) inputs.shift();
-  const review = idPattern.test(inputs[0]) ? accounts.importReview(did) :
+  const review = idPattern.test(inputs[0]) ? savedReview(accounts, did, inputs[0], editRevision) :
     await prepare(inputs, active, pds, sources, editRevision);
-  if (!review || idPattern.test(inputs[0]) && review.id !== inputs[0]) throw new Error('Preview the import again.');
-  if (review.editRevision !== editRevision) throw new Error('Rules have changed. Preview the import again.');
-  const report = { lists: review.sources.map(summary), skipped: review.skipped };
-  if (!review.sources.length) return report;
-
-  const additions = review.sources.map(source => ({ ...source, mode: action === 'mirror' ? 'mirror' : 'snapshot' }));
+  const exceptions = new Set(inputs[1] === 'except' ? inputs.slice(2) : []);
+  const unknown = new Set(exceptions);
+  const additions = review.sources.map(source => {
+    const skipped = source.subjects.filter(subject => exceptions.has(subject));
+    for (const subject of skipped) unknown.delete(subject);
+    // A skipped person may appear on another selected mirror in a future sync.
+    return { ...source, mode: action === 'mirror' ? 'mirror' : 'snapshot',
+      exceptions: action === 'mirror' ? [...exceptions] : skipped };
+  });
+  if (unknown.size) throw new Error('Only accounts in this preview can be skipped.');
+  const report = { lists: (action === 'preview' ? review.sources : additions).map(summary),
+    skipped: review.skipped, exceptions: exceptions.size };
+  if (!review.sources.length) {
+    if (action === 'preview') {
+      state.importReview = null;
+      await save();
+    }
+    return report;
+  }
   const lists = additions.map(({ list }) => ({ name: list, enabled, subjects: [], includes: [] }));
   const policy = policyOf({ ...active, lists: [...(active.lists ?? []), ...lists] });
   const evidence = await matches({ lists, rules: [] }, undefined,
@@ -159,9 +248,10 @@ export async function runImports({ args, active, accounts, state, save, pds, rev
   Object.assign(report, { unique: evidence.size, overlapping: [...evidence.values()].filter(refs => refs.length > 1).length,
     excluded: evidence.size - desired.size, existing, held: plan.length - creates.length - existing, creates: creates.length });
   if (action === 'preview') {
+    review.rows = previewRows(active, review.sources, evidence, plan);
     state.importReview = review;
     await save();
-    return { ...report, previewId: review.id, editRevision };
+    return { ...report, previewId: review.id, editRevision, accounts: await inspectPreview(review) };
   }
 
   await checkConfig();
@@ -189,7 +279,7 @@ export async function runImports({ args, active, accounts, state, save, pds, rev
 // A source may change before a queued import runs. Only narrow the frozen
 // batch, leaving new members to the next normal rule check.
 export function currentImportPlan(plan, sources) {
-  const index = new Map(sources.map(source => [source.uri, new Set(source.subjects)]));
+  const index = new Map(sources.map(source => [source.uri, new Set(included(source))]));
   return plan.flatMap(row => {
     const evidence = row.evidence.filter(ref => index.get(ref.uri)?.has(row.did));
     return evidence.length ? [{ ...row, evidence, rules: [...new Set(evidence.map(ref => ref.rule))] }] : [];

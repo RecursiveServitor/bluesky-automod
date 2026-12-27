@@ -77,11 +77,17 @@ async function xrpc(origin, method, {
   return result;
 }
 
+const handlePattern = /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/i;
+
+export function validAccount(value) {
+  return value.length <= 2048 && (didPattern.test(value) || handlePattern.test(value.replace(/^@/, '')));
+}
+
 export async function resolveAccount(value) {
   const identifier = value.trim().replace(/^@/, '');
   if (didPattern.test(identifier)) return identifier;
   const handle = identifier.toLowerCase();
-  if (!/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/.test(handle)) {
+  if (!handlePattern.test(handle)) {
     throw new Error('Enter a Bluesky handle or account DID.');
   }
   const profile = await xrpc(publicApi, 'app.bsky.actor.getProfile', { query: { actor: handle } });

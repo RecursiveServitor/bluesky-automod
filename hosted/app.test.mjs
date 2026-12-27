@@ -708,12 +708,31 @@ test('bulk migration freezes the preview, preserves private names and queues eac
   assert.equal(report.creates, 1);
   assert.equal(report.overlapping, 1);
   assert.deepEqual(report.lists.map(row => row.list), ['Willow (2)', 'Willow (3)']);
+  const inspect = async filter => (await a.send('/api/imports/inspect', { body: { id: report.previewId, filter } })).data;
+  assert.deepEqual(await inspect('all'), report.accounts);
+  assert.deepEqual((await inspect('overlap')).members, [
+    { did: target, action: 'create', lists: ['Willow (2)', 'Willow (3)'] },
+  ]);
+  assert.deepEqual((await inspect('create')).members, (await inspect(target)).members);
+  assert.equal((await inspect('blocked')).members[0].did, manual);
+  assert.equal((await inspect('held')).members[0].reason, 'User override');
+  assert.deepEqual((await inspect('excluded')).members.map(row => row.reason).sort(), ['On the allowlist', 'Your account']);
+  assert.equal((await inspect(late)).range.total, 0);
+  await b.send('/api/imports/inspect', { body: { id: report.previewId }, expected: 422 });
+  await a.send('/api/imports/inspect', { body: { id: report.previewId, page: -1 }, expected: 400 });
+  await a.send('/api/imports/inspect', { body: { id: report.previewId, filter: '--help' }, expected: 400 });
   assert.deepEqual((await a.send('/api/imports')).data, []);
   const body = { id: report.previewId, enabled: true };
   await b.send('/api/imports/snapshot', { body, expected: 422 });
   await a.send('/api/imports/snapshot', { body, site: 'https://other.example', expected: 403 });
   members = [[1, late]];
+  assert.equal((await inspect(target)).members[0].action, 'create');
+  await a.send('/api/imports/snapshot', { body: { ...body, except: [late] }, expected: 422 });
+  await a.send('/api/imports/snapshot', { body: { ...body, except: [42] }, expected: 400 });
+  await a.send('/api/imports/snapshot', { body: { ...body, except: 'oops' }, expected: 400 });
+  assert.deepEqual((await a.send('/api/imports')).data, []);
   const { data: imported } = await a.send('/api/imports/snapshot', { body });
+  await a.send('/api/imports/inspect', { body: { id: report.previewId }, expected: 422 });
   assert.equal(imported.queued, 1);
   assert.equal(repo.records.size, 1);
   await a.send('/api/imports/snapshot', { body, expected: 422 });
@@ -819,4 +838,59 @@ test('mirrors isolate remote changes, last good pages, local members, holds and 
   const [snapshot] = await admin('imports');
   assert.equal(snapshot.mode, 'snapshot');
   assert.equal(snapshot.count, 2);
+});
+
+test('private import exceptions narrow pending work and preserve other sources and existing blocks', async t => {
+  const { app, oauth, newBrowser } = await fixture(t);
+  const a = newBrowser();
+  const b = newBrowser();
+  for (const [did, browser] of [[alice, a], [bob, b]]) {
+    await app.admin({ did, args: ['invite'] });
+    await signIn(browser, did);
+  }
+  await a.send(await begin(a, 'grant', alice), { expected: 303 });
+  const shared = 'did:plc:shared';
+  const independent = 'did:plc:independent';
+  const base = 'at://' + bob + '/app.bsky.graph.list/';
+  const sources = ['A', 'B'].map(name => base + name);
+  const original = oauth.safeFetch;
+  oauth.safeFetch = async url => {
+    if (url.origin !== 'https://public.api.bsky.app') return original(url);
+    const uri = url.searchParams.get('list');
+    const name = uri.slice(-1);
+    const members = name === 'A' ? [target, shared, outsider, independent] : [shared, independent];
+    return Response.json({
+      list: { name, uri, creator: { did: bob }, purpose: 'app.bsky.graph.defs#modlist', listItemCount: members.length },
+      items: members.map((did, i) => ({ subject: { did }, uri: 'at://' + bob + '/app.bsky.graph.listitem/' + i })),
+    });
+  };
+  const post = async (action, body) => (await a.send('/api/imports/' + action, { body })).data;
+  const admin = async (...args) => (await app.admin({ did: alice, args }))[0];
+  const blocked = () => [...oauth.repositories.get(alice).records.values()].map(item => item.value.subject).sort();
+  await a.send('/api/rules/activate', { body: { rules: [{ name: 'Separate', subjects: [independent] }] } });
+  const { previewId: stale } = await post('preview', { sources });
+  const { previewId: id } = await post('preview', { sources });
+  await a.send('/api/imports/inspect', { body: { id: stale }, expected: 422 });
+  const result = await post('snapshot', { id, enabled: true, except: [target, independent] });
+  assert.equal(result.queued, 2);
+  assert.deepEqual(result.lists.map(row => row.exceptions), [2, 1]);
+  await b.send('/api/imports/exceptions', { body: { name: 'A' }, expected: 422 });
+  await b.send('/api/imports/restore', { body: { name: 'A', did: target }, expected: 422 });
+  await post('skip', { name: 'A', did: shared });
+  await post('skip', { name: 'A', did: outsider });
+  await post('restore', { name: 'A', did: outsider });
+  const [pending] = (await admin('history')).interruptedBatches;
+  assert.deepEqual(pending.remaining.map(row => row.did), [shared]);
+  assert.deepEqual(pending.remaining[0].evidence.map(ref => ref.list), ['B']);
+  await app.recover();
+  assert.deepEqual(blocked(), [shared]);
+  await app.tick();
+  assert.deepEqual(blocked(), [independent, outsider, shared].sort());
+  assert.deepEqual((await admin('lists', 'why', target)).evidence, []);
+  assert.ok((await post('verify', {})).every(row => row.verified));
+  assert.deepEqual((await post('exceptions', { name: 'B' })).subjects, [independent]);
+  await post('skip', { name: 'B', did: shared });
+  await post('restore', { name: 'A', did: target });
+  await app.tick();
+  assert.deepEqual(blocked(), [independent, outsider, shared, target].sort());
 });

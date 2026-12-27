@@ -96,6 +96,17 @@ textarea { min-height: 4.9rem; resize: vertical; }
 #imports-view .error { color: var(--alert); }
 #imports-view .primary, #preview-import, #import-options label { margin-top: .85rem; }
 #import-mode { max-width: 24rem; }
+#import-members { margin-block: 1rem; padding-block: .85rem; border-block: 1px solid var(--line); }
+#import-members h4 { margin: 0; }
+#import-search, #import-pages, #import-skips { margin-top: .75rem; }
+#import-search input, #import-search select { margin: 0; flex: 1 1 11rem; min-width: 0; }
+#import-rows, #import-skipped, .exceptions { max-height: 23rem; overflow: auto; margin-top: .45rem; }
+.import-person { display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: .65rem .25rem; border-top: 1px solid var(--line); }
+.import-person > div { min-width: 0; }
+.import-person .button { flex-shrink: 0; }
+.import-person.skipped { background: var(--soft); }
+#import-skips summary { cursor: pointer; font-weight: 650; }
+#import-estimate { display: block; margin-top: .6rem; }
 #public-lists, #import-names, .coverage { max-height: 16rem; overflow: auto; margin-block: .6rem; }
 #public-lists label { padding: .35rem 0; }
 #import-review, #imported article { border-top: 1px solid var(--line); padding-top: 1rem; margin-top: 1rem; }

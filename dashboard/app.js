@@ -166,6 +166,13 @@ async function inspectMembers(name) {
         notify('Daemon membership removed. Existing blocks are unchanged.');
       })));
     }
+    if (member.evidence.some(item => item.source === name && ['mirror', 'snapshot'].includes(item.kind))) {
+      why.append(button('Skip for this import', () => task(async () => {
+        await api('imports/skip', { name, did: member.did });
+        await inspectMembers(name);
+        notify('Skipped for this import. Existing blocks and other sources are unchanged.');
+      })));
+    }
     if (member.evidence.some(item => item.source === name && item.kind === 'snapshot')) {
       why.append(button('Remove from snapshot', () => task(async () => {
         await api('imports/remove', { name, did: member.did });
@@ -357,14 +364,16 @@ function navigateHistory(query, focus) {
 }
 
 function pageControls(container, key, range) {
-  const { page, pages, total, start, end } = range;
+  showPager(container, range, number => {
+    const query = { ...historyQuery(), [key]: number };
+    if (key === 'changes') query.through = range.total;
+    navigateHistory(query, container.id);
+  });
+}
+
+function showPager(container, { page, pages, total, start, end }, go) {
   container.replaceChildren();
   if (!total) return;
-  const go = number => {
-    const query = { ...historyQuery(), [key]: number };
-    if (key === 'changes') query.through = total;
-    navigateHistory(query, container.id);
-  };
   if (page > 1) container.append(button('Previous', () => go(page - 1)));
   container.append(element('span', (start + 1) + '–' + end + ' of ' + total));
   if (page < pages) container.append(button('Next', () => go(page + 1)));
@@ -745,10 +754,93 @@ task(async () => {
 }, 'Loading dashboard…');
 
 let importReview;
+const importSkips = new Map();
 function invalidateImport() {
   importReview = undefined;
+  importSkips.clear();
+  $('import-skips').open = false;
+  $('import-skipped').replaceChildren();
+  $('import-rows').replaceChildren();
   $('import-review').hidden = true;
 }
+
+function importPerson(did, control) {
+  const row = element('div', undefined, 'import-person');
+  const info = element('div');
+  info.append(profile(did));
+  row.append(info, control);
+  return row;
+}
+
+function updateEstimate() {
+  if (!importReview) return;
+  const count = $('import-enable').checked
+    ? importReview.creates - [...importSkips.values()].filter(action => action === 'create').length : 0;
+  $('import-estimate').textContent = count + ' estimated new ' + (count === 1 ? 'block' : 'blocks') +
+    ' · ' + importSkips.size + ' skipped';
+}
+
+function showSkips() {
+  $('import-skips').hidden = !importSkips.size;
+  $('import-skip-count').textContent = 'Skipped accounts (' + importSkips.size + ')';
+  $('import-skipped').replaceChildren(...Array.from(importSkips.keys(), did =>
+    importPerson(did, button('Include', () => {
+      importSkips.delete(did);
+      showImportPage(importReview.accounts);
+      $('import-skip-count').focus();
+    }))));
+  updateEstimate();
+}
+
+const importActions = { create: 'Would block', blocked: 'Already blocked', held: 'On hold', excluded: 'Excluded' };
+function showImportPage(result) {
+  importReview.accounts = result;
+  const pages = $('import-pages');
+  showPager(pages, result.range, number => browseImport(result.filter, number));
+  if (!result.range.total) pages.textContent = 'No matching accounts in this preview.';
+  if (result.subject) pages.append(element('span', result.subject, 'detail'));
+  $('import-rows').replaceChildren(...result.members.map(member => {
+    const { did, action, reason, lists } = member;
+    const update = () => {
+      const skipped = importSkips.has(did);
+      toggle.textContent = skipped ? 'Include' : 'Skip';
+      toggle.setAttribute('aria-label', toggle.textContent + ' ' + did);
+      row.classList.toggle('skipped', skipped);
+    };
+    const toggle = button('', () => {
+      if (importSkips.has(did)) importSkips.delete(did);
+      else importSkips.set(did, action);
+      update();
+      showSkips();
+    });
+    const row = importPerson(did, toggle);
+    row.firstChild.append(' · ' + importActions[action], element('span', lists.join(' · '), 'detail'));
+    if (reason) row.firstChild.append(element('span', reason, 'detail'));
+    update();
+    return row;
+  }));
+  showSkips();
+}
+
+function browseImport(filter, page = 1) {
+  task(async () => {
+    const result = await api('imports/inspect', { id: importReview.previewId, filter, page });
+    showImportPage(result);
+    $('import-account').value = result.subject ? filter : '';
+    $('import-filter').value = result.subject ? 'all' : filter;
+    $('import-rows').scrollTop = 0;
+    $('import-pages').focus();
+    notify('');
+  });
+}
+
+$('import-enable').addEventListener('change', updateEstimate);
+$('import-search').addEventListener('submit', event => {
+  event.preventDefault();
+  browseImport($('import-account').value.trim() || 'all');
+});
+$('import-filter').addEventListener('change', () => browseImport($('import-filter').value));
+$('import-reset').addEventListener('click', () => browseImport('all'));
 
 function sourceLink(item) {
   const [, , author, , key] = item.uri.split('/');
@@ -771,7 +863,8 @@ function showCoverage(row, result) {
   const details = element('details', undefined, 'coverage');
   const label = result.verified ? 'Eligible accounts covered' : result.error ? 'Source unavailable' : 'Coverage incomplete';
   details.append(element('summary', label + ' · ' + result.blocked + ' blocked · ' + result.missing.length +
-    ' missing · ' + result.held.length + ' held · ' + result.excluded.length + ' excluded'));
+    ' missing · ' + result.held.length + ' held · ' + result.excluded.length + ' excluded · ' +
+    result.exceptions + ' skipped'));
   for (const [field, title] of [['missing', 'Missing'], ['held', 'On hold'], ['excluded', 'Excluded']]) {
     if (!result[field].length) continue;
     details.append(element('strong', title));
@@ -803,6 +896,24 @@ async function syncImports(name) {
     (failed ? failed + ' mirrors kept their last complete copy.' : 'Blocks update on the next active check.'), !!failed);
 }
 
+async function showExceptions(row, name, page = 1) {
+  const { subjects, range } = await api('imports/exceptions', { name, page });
+  const panel = element('div', undefined, 'exceptions');
+  const pages = element('div', undefined, 'button-row');
+  showPager(pages, range, next => task(() => showExceptions(row, name, next)));
+  panel.append(element('p', 'Restoring lets this list block the account on the next active check if it is a member.'), pages);
+  for (const did of subjects) {
+    panel.append(importPerson(did, button('Restore', () => task(async () => {
+      await api('imports/restore', { name, did });
+      await refreshImports();
+      notify('Exception removed for ' + name + '.');
+    }))));
+  }
+  row.querySelector('.exceptions')?.remove();
+  row.append(panel);
+  notify('');
+}
+
 async function refreshImports() {
   const imports = await api('imports');
   $('import-status').hidden = !imports.length;
@@ -818,6 +929,8 @@ async function refreshImports() {
     if (item.error) row.append(element('p', 'Sync failed. Kept the previous membership. ' + item.error, 'error'));
     const controls = element('div', undefined, 'button-row');
     controls.append(button('Verify blocks', () => task(() => verifyImports(item.list))));
+    if (item.exceptions) controls.append(button('Skipped accounts (' + item.exceptions + ')',
+      () => task(() => showExceptions(row, item.list))));
     if (mirror) {
       controls.append(button('Sync now', () => task(() => syncImports(item.list))));
       controls.append(button('Disconnect mirror', () => task(async () => {
@@ -880,8 +993,11 @@ $('preview-import').addEventListener('click', () => task(async () => {
   }), ...report.skipped.map(item => element('p', item.list + ' · Already imported')));
   $('import-counts').textContent = report.previewId ? report.unique + ' unique accounts · ' + report.overlapping +
     ' on multiple selected lists · ' + report.existing + ' already blocked · ' + report.excluded +
-    ' excluded · ' + report.held + ' held · ' + report.creates + ' new blocks' : 'No new lists to import.';
+    ' excluded · ' + report.held + ' held · ' + report.creates + ' potential new blocks before skips' : 'No new lists to import.';
   $('import-options').hidden = !report.previewId;
+  $('import-filter').value = 'all';
+  $('import-account').value = '';
+  if (report.previewId) showImportPage(report.accounts);
   $('import-review').hidden = false;
   $('import-review').focus();
   notify('');
@@ -893,7 +1009,7 @@ $('commit-import').addEventListener('click', () => task(async () => {
     throw new Error('A new list has the same name as an unsaved list. Save your changes and preview again.');
   }
   const result = await api('imports/' + $('import-mode').value, {
-    id: importReview.previewId, enabled: $('import-enable').checked,
+    id: importReview.previewId, enabled: $('import-enable').checked, except: [...importSkips.keys()],
   });
   invalidateImport();
   $('import-links').value = '';

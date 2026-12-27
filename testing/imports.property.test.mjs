@@ -86,16 +86,22 @@ test('a failed import rolls back list identities, membership, policy and the bac
 test('shared mirror changes only narrow a queued import, preserving each surviving explanation', async () => {
   const people = ['did:plc:amy', 'did:plc:bea', 'did:plc:cam', 'did:plc:dan'];
   const members = fc.subarray(people);
-  const spec = fc.record({ before: members, after: members });
+  const spec = fc.record({ before: members, after: members, exceptions: members });
   await check(fc.asyncProperty(fc.array(spec, { minLength: 1, maxLength: 8 }), async changes => {
     const lists = changes.map((_, i) => ({ name: 'List ' + i, enabled: true, subjects: [], includes: [] }));
     const rows = key => changes.map((pair, i) => ({
       list: lists[i].name, subjects: pair[key], uri: uri + i, mode: 'mirror',
+      exceptions: key === 'after' ? pair.exceptions : [],
     }));
     const initial = await matches({ lists, rules: [] }, undefined, { submissions: importedMemberships(rows('before')) });
     const result = currentImportPlan([...initial].map(([did, evidence]) => ({ did, evidence })), rows('after'));
+    const active = await matches({ lists, rules: [] }, undefined, { submissions: importedMemberships(rows('after')) });
     for (const did of people) {
-      const expected = changes.flatMap(({ before, after }, i) => before.includes(did) && after.includes(did) ? [uri + i] : []);
+      const current = changes.flatMap(({ after, exceptions }, i) =>
+        after.includes(did) && !exceptions.includes(did) ? [uri + i] : []);
+      assert.deepEqual(active.get(did)?.map(ref => ref.uri) ?? [], current);
+      const expected = changes.flatMap(({ before, after, exceptions }, i) =>
+        before.includes(did) && after.includes(did) && !exceptions.includes(did) ? [uri + i] : []);
       assert.deepEqual(result.find(row => row.did === did)?.evidence.map(ref => ref.uri) ?? [], expected);
     }
     assert.equal(new Set(result.map(row => row.did)).size, result.length);
