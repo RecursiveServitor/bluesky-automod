@@ -20,9 +20,9 @@ const usage = `Usage:
   ./automod [--config FILE] undo RUN_ID
   ./automod [--config FILE] submit FILE
   ./automod [--config FILE] profiles DID [DID ...]
-  ./automod [--config FILE] rules show|active|status|review
-  ./automod [--config FILE] rules preview|save FILE
-  ./automod [--config FILE] rules activate|once REVIEW_ID
+  ./automod [--config FILE] rules show|active|status
+  ./automod [--config FILE] rules preview|activate FILE
+  ./automod [--config FILE] rules once PREVIEW_ID
   ./automod serve [--config FILE] [--port PORT]
   ./automod host --origin HTTPS_ORIGIN [--port PORT] [--interval-seconds SECONDS]
   ./automod remote invite|uninvite DID
@@ -65,70 +65,74 @@ export async function runCommand(args, {
   }
   const statePath = join(directory, config.accountDid + '.json');
   const state = await readState(statePath, config.accountDid);
-  const save = () => writeJson(statePath, state);
   const pds = makePds(config);
   const active = readConfig({ ...config, ...state.activePolicy });
   const activeRevision = policyRevision(active);
-  const staged = state.draftPolicy ?? policyOf(active);
-  const draftRevision = editorRevision(revision, staged);
+  const activePolicy = policyOf(active);
+  const editRevision = editorRevision(revision, activePolicy);
+  let retiredDraft = state.draftPolicy;
+  delete state.draftPolicy;
+  delete state.draftReview;
+  const save = async () => {
+    if (retiredDraft && policyRevision(retiredDraft) !== activeRevision) {
+      await writeJson(join(directory, config.accountDid + '.retired-draft.json'), retiredDraft);
+    }
+    retiredDraft = undefined;
+    await writeJson(statePath, state);
+  };
 
   if (command === 'rules') {
-    if (argument === 'show') {
-      emit({ ...staged, revision: draftRevision });
-      return;
-    }
-    if (argument === 'active') {
-      emit(policyOf(active, activeRevision));
+    if (argument === 'show' || argument === 'active') {
+      emit({ ...activePolicy, revision: editRevision });
       return;
     }
     if (argument === 'status') {
-      emit({ activeRevision, draftActive: policyRevision(staged) === activeRevision });
+      emit({ activeRevision });
       return;
     }
-    if (argument === 'review') {
-      const { plan } = await inspect({ ...config, ...staged }, pds, structuredClone(state), { excluded: true });
-      state.draftReview = capture(plan.filter(row => row.rules.length), draftRevision);
-      await save();
-      emit(state.draftReview);
-      return;
-    }
-    if (argument === 'activate' || argument === 'once') {
-      const draftReview = state.draftReview?.id === input && state.draftReview.revision === draftRevision
-        ? state.draftReview : undefined;
-      if (!draftReview) throw new Error('Rules have changed. Review the saved draft again.');
-      if (argument === 'activate') {
-        state.activePolicy = staged;
-        delete state.draftReview;
-        await save();
-        emit({ activated: true, revision: policyRevision(staged) });
-        return;
-      }
+    if (argument === 'once') {
+      const preview = state.previews?.[input];
+      if (preview?.editRevision !== editRevision) throw new Error('Rules have changed. Preview the rules again.');
       const snapshot = await pds.snapshot();
-      const plan = reviewedPlan(draftReview, pds, state, snapshot);
-      const run = startRun('once', policyRevision(staged));
-      // Check the grant first so an owner can authorize and retry the same review.
+      const plan = reviewedPlan(preview, pds, state, snapshot);
+      const run = startRun('once', preview.revision);
+      // Check the grant first so an owner can authorize and retry the same preview.
       if (plan.some(row => row.action === 'create')) await pds.login(process.env.BSKY_AUTOMOD_APP_PASSWORD);
-      delete state.draftReview;
+      delete state.previews[input];
       await runWithStatus(state, run, save, () => applyPlan(pds, state, snapshot, plan, save, emit, run, true));
       return;
     }
     const draft = JSON.parse(input === '-' && inputText !== undefined ? inputText : await readDraft(input));
-    if (argument === 'save' && draft?.revision !== draftRevision) {
-      throw new Error('Rules have changed. Reload them before saving.');
+    if (draft?.revision !== undefined && draft.revision !== editRevision) {
+      throw new Error('Rules have changed. Reload the active rules before editing them.');
     }
     const updated = await normalizePolicy(config, draft);
     if (argument === 'preview') {
-      const { plan } = await inspect(updated, pds, state, { excluded: true });
-      emit({ policy: policyOf(updated, draftRevision), plan });
+      const { plan } = await inspect(updated, pds, structuredClone(state), { excluded: true });
+      const candidates = plan.filter(row => row.action === 'create');
+      let previewId;
+      if (candidates.length) {
+        const preview = capture(candidates, policyRevision(updated));
+        state.previews = Object.fromEntries(Object.entries(state.previews ?? {})
+          .filter(([, existing]) => existing.editRevision === editRevision));
+        const duplicate = Object.values(state.previews).find(existing => existing.revision === preview.revision &&
+          JSON.stringify(existing.plan) === JSON.stringify(candidates));
+        previewId = duplicate?.id ?? preview.id;
+        if (!duplicate) {
+          state.previews[preview.id] = { ...preview, editRevision };
+          await save();
+        }
+      }
+      emit({ policy: policyOf(updated, editRevision), plan, previewId });
     } else {
       if (revisionOf(await readFile(configPath, 'utf8')) !== revision) {
         throw new Error('Rules have changed. Reload them before saving.');
       }
-      const draftPolicy = policyOf(updated);
-      if (policyRevision(staged) !== policyRevision(draftPolicy)) delete state.draftReview;
-      state.draftPolicy = draftPolicy;
+      const policy = policyOf(updated);
+      if (policyRevision(policy) !== activeRevision) delete state.previews;
+      state.activePolicy = policy;
       await save();
-      emit({ ...draftPolicy, revision: editorRevision(revision, draftPolicy) });
+      emit({ ...policy, revision: editorRevision(revision, policy) });
     }
     return;
   }

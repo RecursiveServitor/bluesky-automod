@@ -11,7 +11,7 @@ export async function normalizePolicy(config, draft, resolve = resolveAccount) {
   const validKeys = ['revision', 'allow', 'rules'];
   if (!draft || Array.isArray(draft) || typeof draft !== 'object' ||
       !Object.keys(draft).every(key => validKeys.includes(key)) || !Array.isArray(draft.rules)) {
-    throw new Error('A rules draft must contain rules and may contain allow and revision.');
+    throw new Error('A rules policy must contain rules and may contain allow and revision.');
   }
 
   const accountIds = new Map();

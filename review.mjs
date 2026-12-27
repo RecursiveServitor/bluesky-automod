@@ -4,23 +4,22 @@ import { policyOf, revisionOf } from './policy.mjs';
 import { reconcile } from './reconcile.mjs';
 
 export const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-export const fileRuleActions = ['preview', 'save'];
-export const plainRuleActions = ['show', 'active', 'status', 'review'];
-export const identifiedRuleActions = ['activate', 'once'];
+export const fileRuleActions = ['preview', 'activate'];
+export const plainRuleActions = ['show', 'active', 'status'];
 
 export function validRuleArgs(args) {
   const [, action, argument] = args;
   return (args.length === 2 && plainRuleActions.includes(action)) ||
     (args.length === 3 && (fileRuleActions.includes(action) ||
-      (identifiedRuleActions.includes(action) && idPattern.test(argument))));
+      (action === 'once' && idPattern.test(argument))));
 }
 
 export function policyRevision(policy) {
   return revisionOf(JSON.stringify(policyOf(policy)));
 }
 
-export function editorRevision(configRevision, draft) {
-  return revisionOf(JSON.stringify([configRevision, draft]));
+export function editorRevision(configRevision, policy) {
+  return revisionOf(JSON.stringify([configRevision, policy]));
 }
 
 export async function inspect(policy, pds, state, { prune = false, excluded = false } = {}) {

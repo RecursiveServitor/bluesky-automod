@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { join } from 'node:path';
+import { fileRuleActions } from '../review.mjs';
 
 async function draftFrom(path) {
   if (!path) throw new Error('Provide a JSON file or - for standard input.');
@@ -23,7 +24,7 @@ async function main() {
   const args = isInvitation ? [first] : rest;
   let draft;
   const fileIndex = args[0] === 'submit' ? 1 :
-    args[0] === 'rules' && ['preview', 'save'].includes(args[1]) ? 2 : undefined;
+    args[0] === 'rules' && fileRuleActions.includes(args[1]) ? 2 : undefined;
   if (fileIndex !== undefined) {
     if (args.length !== fileIndex + 1) throw new Error('Provide one JSON file.');
     draft = await draftFrom(args[fileIndex]);

@@ -95,7 +95,7 @@ test('drafts cannot change the account or PDS or use a different post service', 
   const field = fc.constantFrom('accountDid', 'pds', 'handle', 'session', 'token');
   await check(fc.asyncProperty(malformedPost, field, fc.string(), async (post, key, value) => {
     const neverResolve = () => assert.fail('invalid inputs must not trigger identity resolution');
-    await assert.rejects(normalizePolicy(base, { rules: [], [key]: value }, neverResolve), /rules draft/);
+    await assert.rejects(normalizePolicy(base, { rules: [], [key]: value }, neverResolve), /rules policy/);
     await assert.rejects(normalizePolicy(base, { rules: [{ name: 'Rule', likesOf: [post] }] }, neverResolve), /post/);
   }), 80);
 });

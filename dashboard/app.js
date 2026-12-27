@@ -16,7 +16,7 @@ const planNames = {
 let baseline;
 let history;
 let busy = false;
-let review;
+let previewId;
 let profileTimer;
 let tokenConfigured = false;
 const handles = new Map();
@@ -79,7 +79,7 @@ function addRule(rule = {}) {
   return card;
 }
 
-function draft() {
+function editedRules() {
   return {
     revision: baseline?.revision,
     allow: lines($('allow').value),
@@ -92,16 +92,16 @@ function draft() {
 }
 
 function markDirty() {
-  const dirty = baseline && JSON.stringify(draft()) !== JSON.stringify(baseline);
+  const dirty = baseline && JSON.stringify(editedRules()) !== JSON.stringify(baseline);
   $('dirty').textContent = dirty ? 'Unsaved changes' : '';
-  if (dirty && review) $('result-view').hidden = true;
+  closeResult();
 }
 
 function loadRules(policy) {
   ruleList.replaceChildren();
   for (const rule of policy.rules) addRule(rule);
   $('allow').value = policy.allow.join('\n');
-  baseline = draft();
+  baseline = editedRules();
   baseline.revision = policy.revision;
   markDirty();
 }
@@ -239,37 +239,11 @@ function showHistory(data) {
 
 async function refreshHistory() {
   showHistory(await api('history'));
-  const status = await api('rules/status');
-  $('rule-status').textContent = status.draftActive
-    ? 'The saved draft matches your active rules.'
-    : 'The saved draft has changes awaiting activation.';
 }
 
-async function loadActiveRules() {
-  const policy = await api('rules/active');
-  const rules = policy.rules.map(rule => {
-    const section = element('section');
-    section.append(element('h3', rule.name));
-    for (const did of rule.subjects ?? []) {
-      const item = element('p');
-      item.append(profile(did));
-      section.append(item);
-    }
-    if (rule.likesOf?.length) section.append(ruleEvidence({ evidence: rule.likesOf.map(post => ({ rule: rule.name, post })) }));
-    return section;
-  });
-  const allow = element('div');
-  if (policy.allow.length) {
-    allow.append(element('h3', 'Allowlist'));
-    for (const did of policy.allow) {
-      const item = element('p');
-      item.append(profile(did));
-      allow.append(item);
-    }
-  }
-  $('active-rules-content').replaceChildren(
-    ...(rules.length ? rules : [element('p', 'No active rules.')]), allow,
-  );
+function closeResult() {
+  previewId = undefined;
+  $('result-view').hidden = true;
 }
 
 async function refreshConnection() {
@@ -292,11 +266,10 @@ function showSubmissionToken({ configured, token }) {
   $('submission-secret').hidden = !token;
 }
 
-function showPlan(title, rows, approval) {
-  review = approval;
+function showPlan(title, rows, id) {
+  previewId = id;
   const creates = rows.filter(row => row.action === 'create').length;
-  $('review-actions').hidden = !approval;
-  $('once').hidden = creates === 0;
+  $('preview-actions').hidden = !id;
   $('result-title').textContent = title;
   const removals = rows.filter(row => row.action === 'delete').length;
   const summary = removals ? removals + ' blocks eligible for removal' :
@@ -326,7 +299,7 @@ function showTab(name) {
     if (view === name) $(view + '-tab').setAttribute('aria-current', 'page');
     else $(view + '-tab').removeAttribute('aria-current');
   }
-  $('result-view').hidden = true;
+  closeResult();
   scheduleProfiles();
 }
 
@@ -352,9 +325,6 @@ async function changeBlock(action, entry) {
 
 $('rules-tab').addEventListener('click', () => showTab('rules'));
 $('history-tab').addEventListener('click', () => showTab('history'));
-$('active-rules').addEventListener('toggle', () => {
-  if ($('active-rules').open) task(async () => { await loadActiveRules(); notify(''); });
-});
 $('submission-settings').addEventListener('toggle', async () => {
   if ($('submission-settings').open) {
     $('rotate-submission-token').hidden = true;
@@ -386,50 +356,27 @@ $('copy-submission-token').addEventListener('click', () => task(async () => {
   notify('Token copied.');
 }));
 $('rules-view').addEventListener('input', markDirty);
-$('close-result').addEventListener('click', () => { $('result-view').hidden = true; });
+$('close-result').addEventListener('click', closeResult);
 $('add-rule').addEventListener('click', () => {
   addRule().querySelector('.rule-name').focus();
   markDirty();
 });
-$('reload').addEventListener('click', () => task(async () => {
-  loadRules(await api('rules'));
-  $('result-view').hidden = true;
-  notify('Saved draft loaded.');
-}));
 $('preview').addEventListener('click', () => task(async () => {
-  const { plan } = await api('rules/preview', draft());
-  showPlan('Preview of unsaved edits', plan.filter(row => row.rules.length > 0));
-  notify('');
-}));
-$('save').addEventListener('click', () => task(async () => {
-  loadRules(await api('rules/save', draft()));
-  $('result-view').hidden = true;
-  await refreshHistory();
-  notify('Draft saved. Review it to block once or activate the rules.');
-}));
-$('review').addEventListener('click', () => task(async () => {
-  if (JSON.stringify(draft()) !== JSON.stringify(baseline)) {
-    notify('Save your edits before opening a review.', true);
-    return;
-  }
-  const result = await api('rules/review', {});
-  showPlan('Review saved draft', result.plan, result);
+  const result = await api('rules/preview', editedRules());
+  showPlan('Rule preview', result.plan.filter(row => row.rules.length > 0), result.previewId);
   notify('');
 }));
 $('activate').addEventListener('click', () => task(async () => {
-  await api('rules/activate', { id: review.id });
-  $('result-view').hidden = true;
-  await refreshHistory();
-  if ($('active-rules').open) await loadActiveRules();
-  notify('Rules activated. Scheduled runs use these rules when automation is connected and unpaused.');
+  loadRules(await api('rules/activate', editedRules()));
+  notify('Rules saved and activated.');
 }));
 $('once').addEventListener('click', () => task(async () => {
-  const result = await api('rules/once', { id: review.id });
-  $('result-view').hidden = true;
+  const result = await api('rules/once', { id: previewId });
+  closeResult();
   await refreshHistory();
   const count = result.filter(row => row.applied === 'create').length;
   notify('Created ' + count + (count === 1 ? ' new block.' : ' new blocks.'));
-}, 'Applying the reviewed accounts…'));
+}, 'Blocking accounts from this preview…'));
 $('refresh-history').addEventListener('click', () => task(async () => {
   await refreshHistory();
   notify('');

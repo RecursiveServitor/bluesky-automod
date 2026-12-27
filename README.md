@@ -73,9 +73,11 @@ ssh -N -L 8787:127.0.0.1:8787 your-server
 
 Use the username `automod` and your dashboard password. Choose another server port with `serve --port PORT`. Run the dashboard and any scheduled commands with the same account configuration and state directory.
 
-Rules accept Bluesky handles, account DIDs, Bluesky post links, and AT post URIs. The editor resolves handles and post authors through Bluesky's public API and saves canonical IDs. It looks up public handles for accounts displayed in results and history. **Preview edits** runs a read-only check on unsaved edits. **Save draft** stores the draft privately. Open **Review saved draft** to see potential new blocks, accounts already blocked, holds, and allowlist exclusions.
+Rules accept Bluesky handles, account DIDs, Bluesky post links, and AT post URIs. The editor resolves handles and post authors through Bluesky's public API and saves canonical IDs. It looks up public handles for accounts displayed in results and history. **Preview** shows potential new blocks, accounts already blocked, holds, and allowlist exclusions for the rules in the editor.
 
-**Block these accounts once** checks current ownership and holds, then creates blocks only for the accounts that were marked as new in that review. **Keep checking these rules** makes the reviewed draft the active rules. An old editor or review revision is rejected after changes. Existing rules files start out as active rules. Scheduled runs and **Run active rules now** evaluate the active rules and apply eligible blocks.
+**Block once** checks current ownership and holds, then creates blocks only for accounts marked as new in the preview. The active rules stay in effect. **Save and activate** replaces the active rules with the current edits in one step. Scheduled runs and **Run active rules now** use those rules. After the active rules change, reload an older editor or generate a new preview before using it.
+
+On upgrade an existing saved draft that differs from the active rules is archived as `<account-did>.retired-draft.json` in the private account state directory the next time that state is written.
 
 Block history records new owned blocks, existing blocks observed by a run, holds, manual decisions, releases, and pruning. New blocks record the run, rule revision, and matching direct account or public post. Pre-dashboard ledger entries still appear in the tracked list. Earlier events and evidence that were never recorded are unavailable. History is private and is kept in the same file as ownership state.
 
@@ -85,12 +87,10 @@ Block history records new owned blocks, existing blocks observed by a run, holds
 
 | Dashboard operation | CLI |
 | --- | --- |
-| Load draft or active rules | `./automod rules show` / `./automod rules active` |
-| Preview a draft | `./automod rules preview draft.json` |
-| Save a draft | `./automod rules save draft.json` |
-| Review saved draft | `./automod rules review` |
-| Activate reviewed rules or block once | `./automod rules activate REVIEW_ID` / `./automod rules once REVIEW_ID` |
-| Check which rules are active | `./automod rules status` |
+| Load active rules | `./automod rules show` |
+| Preview edits | `./automod rules preview edited-rules.json` |
+| Block once | `./automod rules once PREVIEW_ID` |
+| Save and activate | `./automod rules activate edited-rules.json` |
 | View tracked blocks and changes | `./automod history [DID]` |
 | Resolve display handles | `./automod profiles DID [DID ...]` |
 | Keep a block | `./automod keep DID` |
@@ -101,7 +101,7 @@ Block history records new owned blocks, existing blocks observed by a run, holds
 | Preview pruning | `./automod plan --prune` |
 | Pause or unpause scheduled checks | `./automod pause` / `./automod unpause` |
 
-For CLI rule editing, start with `./automod rules show > draft.json` in a private directory and preserve the draft's `revision` field. Both rule write commands also accept `-` to read JSON from standard input.
+For CLI rule editing, start with `./automod rules show > edited-rules.json` in a private directory and preserve the file's `revision` field so a concurrent change is detected. Preview and activation accept `-` to read JSON from standard input. Pass the `previewId` from the preview result to `rules once`. The same commands work in hosted mode with `./automod remote DID`.
 
 Point an external timer at `./automod --config /path/to/rules.json tick` for scheduled add-only runs. The dashboard pause control applies to `tick`. An explicit `apply` still runs while paused.
 

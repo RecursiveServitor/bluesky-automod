@@ -66,9 +66,8 @@ export async function api(run, method, url, body) {
     }
   } else if (method === 'POST') {
     if (path === '/api/rules/preview') return (await run(['rules', 'preview', '-'], body))[0];
-    if (path === '/api/rules/save') return (await run(['rules', 'save', '-'], body))[0];
-    if (path === '/api/rules/review') return (await run(['rules', 'review']))[0];
-    if (['/api/rules/activate', '/api/rules/once', '/api/undo'].includes(path)) {
+    if (path === '/api/rules/activate') return (await run(['rules', 'activate', '-'], body))[0];
+    if (['/api/rules/once', '/api/undo'].includes(path)) {
       if (typeof body.id !== 'string' || !idPattern.test(body.id)) throw new RequestError(400, 'Enter a valid ID.');
       return run([...path.slice('/api/'.length).split('/'), body.id]);
     }

@@ -59,14 +59,9 @@
       <div class="section-head">
         <div>
           <h2 id="rules-heading">Rules</h2>
-          <p id="rule-status"></p>
         </div>
         <button id="add-rule" type="button" class="button secondary" data-busy>Add rule</button>
       </div>
-      <details id="active-rules" class="panel allow-panel">
-        <summary>View active rules</summary>
-        <div id="active-rules-content"></div>
-      </details>
       <div id="rules-list" class="rule-list"></div>
 
       <div class="panel allow-panel">
@@ -77,10 +72,8 @@
       <div class="editor-footer">
         <span id="dirty"></span>
         <div class="button-row">
-          <button id="reload" type="button" class="button secondary" data-busy>Reload draft</button>
-          <button id="preview" type="button" class="button secondary" data-busy>Preview edits</button>
-          <button id="save" type="button" class="button secondary" data-busy>Save draft</button>
-          <button id="review" type="button" class="button primary" data-busy>Review saved draft</button>
+          <button id="preview" type="button" class="button secondary" data-busy>Preview</button>
+          <button id="activate" type="button" class="button primary" data-busy>Save and activate</button>
         </div>
       </div>
     </section>
@@ -129,9 +122,8 @@
           <tbody id="result-rows"></tbody>
         </table>
       </div>
-      <div id="review-actions" class="button-row" hidden>
-        <button id="once" type="button" class="button primary" data-busy>Block these accounts once</button>
-        <button id="activate" type="button" class="button secondary" data-busy>Keep checking these rules</button>
+      <div id="preview-actions" class="button-row" hidden>
+        <button id="once" type="button" class="button primary" data-busy>Block once</button>
       </div>
     </section>
   </main>

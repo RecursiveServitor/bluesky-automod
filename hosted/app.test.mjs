@@ -193,19 +193,18 @@ test('hosted accounts have isolated rules, browser sessions, jobs, and OAuth gra
   assert.deepEqual((await b.send('/api/session')).data, { hosted: true, authorized: false });
 
   const aliceRules = (await a.send('/api/rules')).data;
-  const draft = { ...aliceRules, rules: [{ name: 'Private Alice rule', subjects: [target] }] };
-  await a.send('/api/rules/save', { body: draft, site: 'https://other.example', expected: 403 });
-  await a.send('/api/rules/save', { body: draft, writeHeader: false, expected: 403 });
-  await a.send('/api/rules/save', { body: draft });
+  const edited = { ...aliceRules, rules: [{ name: 'Private Alice rule', subjects: [target] }] };
+  const { data: preview } = await a.send('/api/rules/preview', { body: edited });
+  await b.send('/api/rules/once', { body: { id: preview.previewId }, expected: 409 });
+  await a.send('/api/apply', { body: {} });
+  assert.equal(oauth.repositories.get(alice).records.size, 0);
+  await a.send('/api/rules/activate', { body: edited, site: 'https://other.example', expected: 403 });
+  await a.send('/api/rules/activate', { body: edited, writeHeader: false, expected: 403 });
+  await a.send('/api/rules/activate', { body: edited });
   assert.deepEqual((await b.send('/api/rules?owner=' + alice)).data.rules, []);
   assert.equal((await b.send('/api/history?did=' + alice)).data.account, bob);
   assert.equal((await app.admin({ did: alice, args: ['rules', 'show'] }))[0].rules[0].name, 'Private Alice rule');
   await assert.rejects(app.admin({ did: alice, args: ['--config', '/tmp/other.json', 'history'] }), /Unsupported/);
-  await a.send('/api/apply', { body: {} });
-  assert.equal(oauth.repositories.get(alice).records.size, 0);
-  const { data: reviewed } = await a.send('/api/rules/review', { body: {} });
-  await b.send('/api/rules/activate', { body: { id: reviewed.id }, expected: 409 });
-  await a.send('/api/rules/activate', { body: { id: reviewed.id } });
   await a.send('/api/apply', { body: {}, expected: 422 });
   assert.equal(oauth.repositories.get(alice).records.size, 0);
 

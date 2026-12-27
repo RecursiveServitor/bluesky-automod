@@ -214,19 +214,17 @@ test('dashboard and CLI share private rules, scheduled pause, and block history'
   assert.deepEqual(preview.plan.map(item => item.action), ['create', 'existing']);
   assert.deepEqual(preview.policy.rules[0].likesOf, [post]);
   assert.deepEqual((await request('/api/rules')).rules, []);
-  const after = await request('/api/rules/save', draft);
-  await request('/api/rules/save', draft, 409);
-  assert.deepEqual(after, plan(run('rules', 'show'))[0]);
 
   await request('/api/pause', {});
   assert.equal(plan(run('tick'))[0].action, 'skipped');
   await request('/api/unpause', {});
   await request('/api/apply', {});
   assert.deepEqual((await request('/api/history')).events, []);
-  const reviewed = await request('/api/rules/review', {});
-  assert.deepEqual(reviewed.plan.map(item => item.action), ['create', 'existing']);
-  await request('/api/rules/activate', { id: reviewed.id });
-  await request('/api/apply', {});
+  await request('/api/rules/once', { id: preview.previewId });
+  assert.deepEqual((await request('/api/rules')).rules, []);
+  const after = await request('/api/rules/activate', draft);
+  await request('/api/rules/activate', draft, 409);
+  assert.deepEqual(after, plan(run('rules', 'show'))[0]);
   const blocked = await request('/api/history');
   assert.equal(blocked.lastRun.status, 'complete');
   assert.ok(blocked.events.some(event => event.did === automated && event.action === 'blocked' &&
@@ -251,34 +249,57 @@ test('one-time approval uses the reviewed accounts and undo leaves later runs al
   const subjects = () => Object.values(JSON.parse(readFileSync(repositoryPath, 'utf8')).records)
     .map(record => record.value.subject).sort();
   configure([]);
-  const draftPath = configPath + '.draft';
+  const policyPath = configPath + '.edit';
   const [blank] = plan(run('rules', 'show'));
-  const draft = { ...blank, rules: [{ name: 'Private post', likesOf: [post] }] };
-  writeFileSync(draftPath, JSON.stringify(draft));
-  const [saved] = plan(run('rules', 'save', draftPath));
-  const [review] = plan(run('rules', 'review'));
-  assert.ok(review.plan.some(row => row.did === account && row.action === 'allowed'));
+  const edited = { ...blank, rules: [{ name: 'Private post', likesOf: [post] }] };
+  writeFileSync(policyPath, JSON.stringify(edited));
+  const [preview] = plan(run('rules', 'preview', policyPath));
+  assert.ok(preview.plan.some(row => row.did === account && row.action === 'allowed'));
   const repository = JSON.parse(readFileSync(repositoryPath, 'utf8'));
   repository.likers.push(later);
   writeFileSync(repositoryPath, JSON.stringify(repository));
 
-  plan(run('rules', 'once', review.id));
+  plan(run('rules', 'once', preview.previewId));
   const [first] = plan(run('history'));
   assert.deepEqual(subjects(), [automated, manual]);
-  assert.equal(run('rules', 'once', review.id).status, 1);
+  assert.equal(run('rules', 'once', preview.previewId).status, 1);
   assert.deepEqual(plan(run('rules', 'active'))[0].rules, []);
 
-  const [stale] = plan(run('rules', 'review'));
-  writeFileSync(draftPath, JSON.stringify({ ...saved, rules: [{ name: 'Different policy', subjects: [later] }] }));
-  plan(run('rules', 'save', draftPath));
-  assert.equal(run('rules', 'activate', stale.id).status, 1);
-  const [fresh] = plan(run('rules', 'review'));
-  plan(run('rules', 'activate', fresh.id));
+  const [stale] = plan(run('rules', 'preview', policyPath));
+  assert.ok(stale.previewId);
+  writeFileSync(policyPath, JSON.stringify({ ...blank, rules: [{ name: 'Different policy', subjects: [later] }] }));
+  plan(run('rules', 'activate', policyPath));
+  assert.equal(run('rules', 'once', stale.previewId).status, 1);
   plan(run('tick'));
   assert.deepEqual(subjects(), [automated, later, manual]);
   plan(run('undo', first.lastRun.id));
   assert.deepEqual(subjects(), [later, manual]);
   assert.equal(plan(run('history', automated))[0].entries[0].kind, 'held');
+});
+
+test('upgrading preserves active rules and archives a differing legacy draft on the first write', t => {
+  const { configPath, configure, run, stateDir, repositoryPath, manualUri } = fixture(t);
+  configure([]);
+  plan(run('rules', 'show'));
+  const activePolicy = { allow: [], rules: [{ name: 'Active policy', subjects: [manual] }] };
+  const legacyDraft = { allow: [], rules: [{ name: 'Unfinished edits', subjects: [automated] }] };
+  const ledger = join(stateDir, account + '.json');
+  const archive = join(stateDir, account + '.retired-draft.json');
+  writeFileSync(ledger, JSON.stringify({
+    version: 1, account, entries: {}, activePolicy, draftPolicy: legacyDraft, draftReview: { id: 'legacy' },
+  }));
+  assert.deepEqual(plan(run('rules', 'show'))[0].rules, activePolicy.rules);
+  const file = configPath + '.edit';
+  writeFileSync(file, JSON.stringify(legacyDraft));
+  const [preview] = plan(run('rules', 'preview', file));
+  assert.ok(preview.previewId);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(repositoryPath, 'utf8')).records), [manualUri]);
+  assert.deepEqual(JSON.parse(readFileSync(archive, 'utf8')), legacyDraft);
+  const upgraded = JSON.parse(readFileSync(ledger, 'utf8'));
+  assert.equal(upgraded.draftPolicy, undefined);
+  assert.equal(upgraded.draftReview, undefined);
+  assert.deepEqual(upgraded.activePolicy, activePolicy);
+  assert.deepEqual(upgraded.entries, {});
 });
 
 test('scheduled runs apply active rules past the former limit and clear old approval checkpoints', t => {
