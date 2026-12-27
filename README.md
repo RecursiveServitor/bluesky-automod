@@ -75,7 +75,7 @@ Use the username `automod` and your dashboard password. Choose another server po
 
 Rules accept Bluesky handles, account DIDs, Bluesky post links, and AT post URIs. The editor resolves handles and post authors through Bluesky's public API and saves canonical IDs. It looks up public handles for accounts displayed in results and history. **Preview edits** runs a read-only check on unsaved edits. **Save draft** stores the draft privately. Open **Review saved draft** to see potential new blocks, accounts already blocked, holds, and allowlist exclusions.
 
-**Block these accounts once** checks current ownership and holds, then creates blocks only for the accounts that were marked as new in that review. **Keep checking these rules** makes the reviewed draft the active rules. An old editor or review revision is rejected after changes. Existing rules files start out as active rules. **Run active rules now** and scheduled runs both stop if a check would create more than 25 new blocks. Use **Review pending batch** to see and approve those exact accounts.
+**Block these accounts once** checks current ownership and holds, then creates blocks only for the accounts that were marked as new in that review. **Keep checking these rules** makes the reviewed draft the active rules. An old editor or review revision is rejected after changes. Existing rules files start out as active rules. Scheduled runs and **Run active rules now** evaluate the active rules and apply eligible blocks.
 
 Block history records new owned blocks, existing blocks observed by a run, holds, manual decisions, releases, and pruning. New blocks record the run, rule revision, and matching direct account or public post. Pre-dashboard ledger entries still appear in the tracked list. Earlier events and evidence that were never recorded are unavailable. History is private and is kept in the same file as ownership state.
 
@@ -90,7 +90,7 @@ Block history records new owned blocks, existing blocks observed by a run, holds
 | Save a draft | `./automod rules save draft.json` |
 | Review saved draft | `./automod rules review` |
 | Activate reviewed rules or block once | `./automod rules activate REVIEW_ID` / `./automod rules once REVIEW_ID` |
-| Read approval status or open the pending batch | `./automod rules status` / `./automod rules batch` |
+| Check which rules are active | `./automod rules status` |
 | View tracked blocks and changes | `./automod history [DID]` |
 | Resolve display handles | `./automod profiles DID [DID ...]` |
 | Keep a block | `./automod keep DID` |

@@ -93,7 +93,7 @@ function draft() {
 function markDirty() {
   const dirty = baseline && JSON.stringify(draft()) !== JSON.stringify(baseline);
   $('dirty').textContent = dirty ? 'Unsaved changes' : '';
-  if (dirty && review?.kind === 'draft') $('result-view').hidden = true;
+  if (dirty && review) $('result-view').hidden = true;
 }
 
 function loadRules(policy) {
@@ -184,7 +184,7 @@ function showHistory(data) {
   $('schedule').textContent = data.paused ? 'Scheduled checks paused' : 'Scheduled checks unpaused';
   $('pause').textContent = data.paused ? 'Unpause scheduled runs' : 'Pause scheduled runs';
   const last = data.lastRun;
-  $('last-run').textContent = last ? 'Last check ' + (last.status === 'review' ? 'needs review' : last.status) +
+  $('last-run').textContent = last ? 'Last check ' + (last.status === 'review' ? 'was deferred' : last.status) +
     ' · ' + formatTime(last.finishedAt ?? last.startedAt) : '';
   $('run-error').textContent = last?.error ?? '';
   $('run-error').hidden = !last?.error;
@@ -241,8 +241,6 @@ async function refreshHistory() {
   $('rule-status').textContent = status.draftActive
     ? 'The saved draft matches your active rules.'
     : 'The saved draft has changes awaiting activation.';
-  $('batch').hidden = !status.pending;
-  if (status.pending) $('batch').textContent = 'Review pending batch (' + status.pending.count + ')';
 }
 
 async function loadActiveRules() {
@@ -286,7 +284,6 @@ function showPlan(title, rows, approval) {
   const creates = rows.filter(row => row.action === 'create').length;
   $('review-actions').hidden = !approval;
   $('once').hidden = creates === 0;
-  $('activate').hidden = approval?.kind !== 'draft';
   $('result-title').textContent = title;
   const removals = rows.filter(row => row.action === 'delete').length;
   const summary = removals ? removals + ' blocks eligible for removal' :
@@ -376,11 +373,6 @@ $('review').addEventListener('click', () => task(async () => {
   showPlan('Review saved draft', result.plan, result);
   notify('');
 }));
-$('batch').addEventListener('click', () => task(async () => {
-  const result = await api('rules/batch');
-  showPlan('Review pending batch', result.plan, result);
-  notify('Scheduled writes are waiting for your decision.');
-}));
 $('activate').addEventListener('click', () => task(async () => {
   await api('rules/activate', { id: review.id });
   $('result-view').hidden = true;
@@ -416,12 +408,6 @@ $('apply').addEventListener('click', () => task(async () => {
     result = await api('apply', {});
   } finally {
     await refreshHistory();
-  }
-  if (result.some(row => row.action === 'review')) {
-    const pending = await api('rules/batch');
-    showPlan('Review pending batch', pending.plan, pending);
-    notify('This batch needs your approval before blocks are created.');
-    return;
   }
   const created = result.filter(row => row.applied === 'create').length;
   notify(created ? 'Check complete. New blocks: ' + created + '.' : 'Check complete. No new blocks.');

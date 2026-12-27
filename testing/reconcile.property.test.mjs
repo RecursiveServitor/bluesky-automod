@@ -19,7 +19,7 @@ test('approval only writes reviewed candidates and undo only removes surviving r
   await check(fc.asyncProperty(nonemptyDids, setOfDids, setOfDids, async (reviewed, newlyManual, replaced) => {
     const repo = new Repository();
     const preview = repo.preview(asDesired(reviewed));
-    const approval = capture(preview, 'reviewed-revision', 'draft');
+    const approval = capture(preview, 'reviewed-revision');
     for (const did of newlyManual) repo.foreign(did);
     const state = structuredClone(repo.durable);
     const snapshot = repo.snapshot();

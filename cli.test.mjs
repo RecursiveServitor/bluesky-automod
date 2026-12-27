@@ -281,18 +281,24 @@ test('one-time approval uses the reviewed accounts and undo leaves later runs al
   assert.equal(plan(run('history', automated))[0].entries[0].kind, 'held');
 });
 
-test('a large scheduled batch stops before writing until that batch is approved', t => {
-  const { configure, run, repositoryPath, manualUri } = fixture(t);
-  configure([{ name: 'Large rule', subjects: Array.from({ length: 26 }, (_, i) => 'did:plc:target' + i) }]);
-  const [paused] = plan(run('tick'));
-  assert.equal(paused.action, 'review');
-  assert.equal(paused.count, 26);
+test('scheduled runs apply active rules past the former limit and clear old approval checkpoints', t => {
+  const { configure, run, repositoryPath, stateDir, manualUri } = fixture(t);
+  const subjects = Array.from({ length: 26 }, (_, i) => 'did:plc:target' + i);
+  configure([{ name: 'Large rule', subjects }]);
+  const [{ activeRevision }] = plan(run('rules', 'status'));
+  const ledger = join(stateDir, account + '.json');
+  writeFileSync(ledger, JSON.stringify({
+    version: 1, account, entries: {}, paused: true,
+    pendingBatch: {
+      id: '36dfa0e2-7234-4999-9b05-086e43515da5', revision: activeRevision, kind: 'batch',
+      plan: subjects.map(did => ({ action: 'create', did, rules: ['Large rule'] })),
+    },
+  }));
+  assert.equal(plan(run('tick'))[0].action, 'skipped');
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(repositoryPath, 'utf8')).records), [manualUri]);
-  assert.equal(plan(run('tick'))[0].id, paused.id);
-  const [pending] = plan(run('rules', 'batch'));
-  assert.equal(pending.id, paused.id);
-  assert.equal(pending.plan.length, 26);
-  assert.equal(plan(run('rules', 'once', pending.id)).filter(row => row.applied === 'create').length, 26);
-  assert.equal(run('rules', 'once', pending.id).status, 1);
-  assert.equal(plan(run('rules', 'status'))[0].pending, undefined);
+  plan(run('unpause'));
+  const results = plan(run('tick'));
+  assert.deepEqual(new Set(results.filter(row => row.applied === 'create').map(row => row.did)), new Set(subjects));
+  assert.equal(JSON.parse(readFileSync(ledger, 'utf8')).pendingBatch, undefined);
+  assert.equal(plan(run('history'))[0].lastRun.status, 'complete');
 });

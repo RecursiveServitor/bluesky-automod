@@ -6,7 +6,7 @@ import { didPattern, Pds, profiles, readConfig } from './pds.mjs';
 import { normalizePolicy, policyOf, revisionOf } from './policy.mjs';
 import { execute, reconcile, recordEvent } from './reconcile.mjs';
 import {
-  batchLimit, capture, editorRevision, idPattern, inspect, policyRevision, reviewedPlan, undoPlan, validRuleArgs,
+  capture, editorRevision, idPattern, inspect, policyRevision, reviewedPlan, undoPlan, validRuleArgs,
 } from './review.mjs';
 
 const usage = `Usage:
@@ -18,7 +18,7 @@ const usage = `Usage:
   ./automod [--config FILE] keep|release|resume DID
   ./automod [--config FILE] undo RUN_ID
   ./automod [--config FILE] profiles DID [DID ...]
-  ./automod [--config FILE] rules show|active|status|review|batch
+  ./automod [--config FILE] rules show|active|status|review
   ./automod [--config FILE] rules preview|save FILE
   ./automod [--config FILE] rules activate|once REVIEW_ID
   ./automod serve [--config FILE] [--port PORT]
@@ -67,7 +67,6 @@ export async function runCommand(args, {
   const pds = makePds(config);
   const active = readConfig({ ...config, ...state.activePolicy });
   const activeRevision = policyRevision(active);
-  const pending = state.pendingBatch?.revision === activeRevision ? state.pendingBatch : undefined;
   const staged = state.draftPolicy ?? policyOf(active);
   const draftRevision = editorRevision(revision, staged);
 
@@ -81,19 +80,12 @@ export async function runCommand(args, {
       return;
     }
     if (argument === 'status') {
-      emit({ activeRevision, draftActive: policyRevision(staged) === activeRevision,
-        pending: pending && { id: pending.id, count: pending.plan.filter(row => row.action === 'create').length },
-        batchLimit });
-      return;
-    }
-    if (argument === 'batch') {
-      if (!pending) throw new Error('There is no scheduled batch awaiting review.');
-      emit(pending);
+      emit({ activeRevision, draftActive: policyRevision(staged) === activeRevision });
       return;
     }
     if (argument === 'review') {
       const { plan } = await inspect({ ...config, ...staged }, pds, structuredClone(state), { excluded: true });
-      state.draftReview = capture(plan.filter(row => row.rules.length), draftRevision, 'draft');
+      state.draftReview = capture(plan.filter(row => row.rules.length), draftRevision);
       await save();
       emit(state.draftReview);
       return;
@@ -101,25 +93,20 @@ export async function runCommand(args, {
     if (argument === 'activate' || argument === 'once') {
       const draftReview = state.draftReview?.id === input && state.draftReview.revision === draftRevision
         ? state.draftReview : undefined;
-      const batch = pending?.id === input ? pending : undefined;
+      if (!draftReview) throw new Error('Rules have changed. Review the saved draft again.');
       if (argument === 'activate') {
-        if (!draftReview) throw new Error('Rules have changed. Review the saved draft again.');
         state.activePolicy = staged;
         delete state.draftReview;
-        if (policyRevision(staged) !== activeRevision) delete state.pendingBatch;
         await save();
         emit({ activated: true, revision: policyRevision(staged) });
         return;
       }
-      const review = draftReview ?? batch;
-      if (!review) throw new Error('Rules have changed. Open the current review again.');
       const snapshot = await pds.snapshot();
-      const plan = reviewedPlan(review, pds, state, snapshot);
-      const run = startRun('once', draftReview ? policyRevision(staged) : activeRevision);
+      const plan = reviewedPlan(draftReview, pds, state, snapshot);
+      const run = startRun('once', policyRevision(staged));
       // Check the grant first so an owner can authorize and retry the same review.
       if (plan.some(row => row.action === 'create')) await pds.login(process.env.BSKY_AUTOMOD_APP_PASSWORD);
-      if (draftReview) delete state.draftReview;
-      else delete state.pendingBatch;
+      delete state.draftReview;
       await runWithStatus(state, run, save, () => applyPlan(pds, state, snapshot, plan, save, emit, run, true));
       return;
     }
@@ -218,19 +205,11 @@ export async function runCommand(args, {
     return;
   }
 
-  if (pending) {
-    emit({ action: 'review', id: pending.id, reason: 'A batch is waiting for review' });
-    return;
-  }
   const run = startRun(command, activeRevision);
+  // Retire the approval checkpoint written by the previous scheduled-run limit.
+  delete state.pendingBatch;
   await runWithStatus(state, run, save, async () => {
     const { snapshot, plan } = await inspect(active, pds, state, { prune: values.prune });
-    const creates = plan.filter(row => row.action === 'create');
-    if (creates.length > batchLimit) {
-      state.pendingBatch = capture(creates, activeRevision, 'batch');
-      emit({ action: 'review', id: state.pendingBatch.id, count: creates.length });
-      return 'review';
-    }
     await applyPlan(pds, state, snapshot, plan, save, emit, run);
   });
 }
@@ -243,7 +222,8 @@ async function runWithStatus(state, run, save, work) {
   state.lastRun = run;
   await save();
   try {
-    run.status = await work() ?? 'complete';
+    await work();
+    run.status = 'complete';
   } catch (error) {
     run.status = 'failed';
     run.error = error.message;

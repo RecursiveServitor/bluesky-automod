@@ -59,7 +59,6 @@ export async function api(run, method, url, body) {
     if (path === '/api/rules') return (await run(['rules', 'show']))[0];
     if (path === '/api/rules/active') return (await run(['rules', 'active']))[0];
     if (path === '/api/rules/status') return (await run(['rules', 'status']))[0];
-    if (path === '/api/rules/batch') return (await run(['rules', 'batch']))[0];
     if (path === '/api/history') {
       const did = url.searchParams.get('did');
       if (did !== null && !didPattern.test(did)) throw new RequestError(400, 'Enter a valid account DID.');

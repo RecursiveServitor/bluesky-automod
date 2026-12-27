@@ -3,10 +3,9 @@ import { eligibleTargets, matches } from './pds.mjs';
 import { policyOf, revisionOf } from './policy.mjs';
 import { reconcile } from './reconcile.mjs';
 
-export const batchLimit = 25;
 export const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 export const fileRuleActions = ['preview', 'save'];
-export const plainRuleActions = ['show', 'active', 'status', 'review', 'batch'];
+export const plainRuleActions = ['show', 'active', 'status', 'review'];
 export const identifiedRuleActions = ['activate', 'once'];
 
 export function validRuleArgs(args) {
@@ -42,8 +41,8 @@ export async function inspect(policy, pds, state, { prune = false, excluded = fa
   return { snapshot, plan };
 }
 
-export function capture(plan, revision, kind) {
-  return { id: randomUUID(), kind, revision, at: new Date().toISOString(), plan };
+export function capture(plan, revision) {
+  return { id: randomUUID(), revision, at: new Date().toISOString(), plan };
 }
 
 export function reviewedPlan(review, pds, state, snapshot) {
