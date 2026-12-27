@@ -39,3 +39,51 @@ The password and session tokens stay in memory. Preview requires no app password
 `likesOf` uses the likes currently visible to the public Bluesky AppView. Cached results may lag, and changes in likes can affect eligibility on the next run. Review the prune preview when using those rules.
 
 Run the ownership and mocked-PDS CLI tests with `node --test`.
+
+## Private dashboard
+
+Start the dashboard on the server that holds the rules and ownership ledger. Supply a separate dashboard password of at least 16 characters, and supply the Bluesky app password if you want to run checks or release blocks from the browser.
+
+```bash
+read -rsp 'Dashboard password: ' automod_dashboard_password
+printf '\n'
+read -rsp 'Bluesky app password: ' automod_password
+printf '\n'
+BSKY_AUTOMOD_DASHBOARD_PASSWORD="$automod_dashboard_password" \
+BSKY_AUTOMOD_APP_PASSWORD="$automod_password" \
+./automod serve --config rules.json
+unset automod_dashboard_password automod_password
+```
+
+The dashboard listens only on IPv4 loopback. On the same machine, open `http://127.0.0.1:8787`. From another machine, forward the port over SSH and open the same address locally.
+
+```bash
+ssh -N -L 8787:127.0.0.1:8787 your-server
+```
+
+Use the username `automod` and your dashboard password. Choose another server port with `serve --port PORT`. Run the dashboard and any scheduled commands with the same account configuration and state directory.
+
+Rules accept Bluesky handles, account DIDs, Bluesky post links, and AT post URIs. The editor resolves handles and post authors through Bluesky's public API and saves canonical IDs. Preview uses the unsaved draft and makes no writes. Saving a draft changes the rules only. **Run now** applies saved rules and creates missing blocks. An old editor revision is rejected if the file changed. Reload the latest version before applying your edits again.
+
+Block history records new owned blocks, existing blocks observed by a run, holds, manual decisions, releases, and pruning. It includes the rule names known when a block was created or first observed. Pre-dashboard ledger entries still appear in the tracked list. Earlier events and rule names that were never recorded are unavailable. History is private and is kept in the same file as ownership state.
+
+**Release** deletes one exact tool-owned record and puts its account on hold. **Keep** leaves the record in Bluesky and gives up tool ownership. **Clear hold** lets rules manage that account again. A release pending after an interrupted request can be retried from the same screen. The pruning preview leaves all records in place.
+
+### CLI commands
+
+| Dashboard operation | CLI |
+| --- | --- |
+| Load rules | `./automod rules show` |
+| Preview a draft | `./automod rules preview draft.json` |
+| Save a draft | `./automod rules save draft.json` |
+| View tracked blocks and changes | `./automod history [DID]` |
+| Keep a block | `./automod keep DID` |
+| Release one tool-owned block | `./automod release DID` |
+| Clear a hold | `./automod resume DID` |
+| Run a check now | `./automod apply` |
+| Preview pruning | `./automod plan --prune` |
+| Pause or unpause scheduled checks | `./automod pause` / `./automod unpause` |
+
+For CLI rule editing, start with `./automod rules show > draft.json` in a private directory and preserve the draft's `revision` field. Both rule write commands also accept `-` to read JSON from standard input.
+
+Point an external timer at `./automod --config /path/to/rules.json tick` for scheduled add-only runs. The dashboard pause control applies to `tick`. An explicit `apply` still runs while paused.

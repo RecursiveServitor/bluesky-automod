@@ -16,42 +16,72 @@ function newKey() {
   return result;
 }
 
-export function reconcile(pds, state, snapshot, desired, prune) {
+export function recordEvent(state, action, did, { rules = [], reason, uri, cid } = {}) {
+  (state.history ??= []).push({ at: new Date().toISOString(), action, did, rules, reason, uri, cid });
+}
+
+function trackBlock(pds, state, did, entry, cid, reason) {
+  const owned = { kind: 'owned', key: entry.key, cid, rules: entry.rules ?? [] };
+  recordEvent(state, 'blocked', did, { ...owned, uri: pds.uri(entry.key), reason });
+  return owned;
+}
+
+function finishDelete(pds, state, did, entry) {
+  const release = entry.deleteMode === 'release';
+  recordEvent(state, release ? 'released' : 'pruned', did, { ...entry, uri: pds.uri(entry.key) });
+  return release ? { kind: 'held', reason: 'Released by the user', rules: entry.rules ?? [] } : undefined;
+}
+
+export function reconcile(pds, state, snapshot, desired, prune, releaseDid) {
   const plan = [];
-  const subjects = [...new Set([...desired.keys(), ...Object.keys(state.entries)])].sort();
+  const subjects = releaseDid ? [releaseDid] : [...new Set([...desired.keys(), ...Object.keys(state.entries)])].sort();
 
   for (const did of subjects) {
     const wanted = desired.has(did);
     const existing = snapshot.subjects.has(did);
     const rules = [...(desired.get(did) ?? [])];
-    let entry = state.entries[did];
+    const previous = state.entries[did];
+    let entry = previous;
     const record = entry?.key && snapshot.records.get(pds.uri(entry.key));
+    const hold = reason => ({ kind: 'held', reason, rules: previous?.rules ?? rules });
 
     if (entry?.kind === 'creating') {
       if (record && record.value.subject === did && record.value.createdAt === entry.createdAt &&
           Object.keys(record.value).length === 3) {
-        entry = { kind: 'owned', key: entry.key, cid: record.cid };
+        entry = trackBlock(pds, state, did, { ...entry, rules: entry.rules ?? rules }, record.cid,
+          'Recovered after an interrupted request');
       } else if (record || entry.baseCommit !== snapshot.commit) {
-        entry = { kind: 'held', reason: 'Unconfirmed create after the repository changed' };
+        entry = hold('Unconfirmed create after the repository changed');
       }
     }
 
     if (entry?.kind === 'owned' || entry?.kind === 'deleting') {
-      if (!record && entry.kind === 'deleting' && !wanted) {
-        entry = undefined;
-      } else if (record?.cid !== entry.cid || record.value.subject !== did) {
-        entry = { kind: 'held', reason: 'The exact block was removed or changed outside the tool' };
+      if (!record && entry.kind === 'deleting' && (entry.deleteMode === 'release' || (!wanted && !releaseDid))) {
+        entry = finishDelete(pds, state, did, entry);
+      } else if (!record || record.cid !== entry.cid || record.value.subject !== did) {
+        entry = hold('The exact block was removed or changed outside the tool');
       }
     }
 
-    if (entry?.kind === 'external') {
+    if (entry?.kind === 'external' && !releaseDid) {
       if (!wanted) entry = undefined;
-      else if (!existing) entry = { kind: 'held', reason: 'An existing block was removed outside the tool' };
+      else if (!existing) entry = hold('An existing block was removed outside the tool');
     }
 
-    if (!entry && wanted && existing) entry = { kind: 'external' };
+    if (!entry && wanted && existing) {
+      entry = { kind: 'external', rules };
+      recordEvent(state, 'observed', did, entry);
+    }
+    if (entry?.kind === 'held' && previous?.kind !== 'held' && entry.reason !== 'Released by the user') {
+      recordEvent(state, 'held', did, entry);
+    }
     if (entry) state.entries[did] = entry;
     else delete state.entries[did];
+
+    if (releaseDid && (entry?.kind === 'owned' || entry?.kind === 'deleting')) {
+      plan.push({ action: 'delete', mode: 'release', did, rules: entry.rules ?? [] });
+      continue;
+    }
 
     switch (entry?.kind) {
       case 'held':
@@ -64,8 +94,13 @@ export function reconcile(pds, state, snapshot, desired, prune) {
         if (wanted && !existing) plan.push({ action: 'create', did, rules });
         else plan.push({ action: 'hold', did, reason: 'A prior create may still be in flight', rules });
         break;
-      case 'owned':
       case 'deleting':
+        if (entry.deleteMode === 'release') {
+          plan.push({ action: 'hold', did, reason: 'Release is pending. Run release again to finish it.', rules });
+          break;
+        }
+        // A pending prune uses the same ownership checks as a confirmed block.
+      case 'owned':
         if (wanted) {
           plan.push({ action: 'owned', did, rules });
         } else {
@@ -82,10 +117,10 @@ export function reconcile(pds, state, snapshot, desired, prune) {
 
 export async function execute(pds, state, snapshot, plan, save) {
   let commit = snapshot.commit;
-  for (const { action, did } of plan) {
+  for (const { action, did, rules, mode } of plan) {
     if (action === 'create') {
       const previous = state.entries[did];
-      const intent = previous ?? { key: newKey(), createdAt: new Date().toISOString() };
+      const intent = previous ?? { key: newKey(), createdAt: new Date().toISOString(), rules };
       const entry = { ...intent, kind: 'creating', baseCommit: commit };
       state.entries[did] = entry;
       await save();
@@ -99,13 +134,13 @@ export async function execute(pds, state, snapshot, plan, save) {
         }
         throw error;
       }
-      state.entries[did] = { kind: 'owned', key: entry.key, cid: result.cid };
+      state.entries[did] = trackBlock(pds, state, did, entry, result.cid);
       commit = result.commit;
       await save();
       console.log(JSON.stringify({ applied: 'create', did }));
     } else if (action === 'delete') {
       const previous = state.entries[did];
-      const entry = { ...previous, kind: 'deleting' };
+      const entry = { ...previous, kind: 'deleting', deleteMode: mode ?? 'prune' };
       state.entries[did] = entry;
       await save();
       try {
@@ -117,9 +152,11 @@ export async function execute(pds, state, snapshot, plan, save) {
         }
         throw error;
       }
-      delete state.entries[did];
+      const remaining = finishDelete(pds, state, did, entry);
+      if (remaining) state.entries[did] = remaining;
+      else delete state.entries[did];
       await save();
-      console.log(JSON.stringify({ applied: 'delete', did }));
+      console.log(JSON.stringify({ applied: mode === 'release' ? 'release' : 'delete', did }));
     }
   }
 }

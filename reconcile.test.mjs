@@ -72,7 +72,8 @@ test('an interrupted create is recovered by the saved key and exact value', () =
   const pending = { kind: 'creating', key, createdAt, baseCommit: 'before' };
   const state = ledger(pending);
   assert.equal(reconcile(pds, state, snapshot('original'), desired, false)[0].action, 'owned');
-  assert.deepEqual(state.entries[subject], owned);
+  assert.deepEqual(state.entries[subject], { ...owned, rules: ['A', 'B'] });
+  assert.equal(state.history[0].action, 'blocked');
   const mismatch = ledger(pending);
   assert.equal(reconcile(pds, mismatch, snapshot('replacement', 'head', 'different'), desired, true)[0].action, 'hold');
   const absent = ledger(pending);
@@ -121,4 +122,25 @@ test('a concurrent manual block defeats a fresh create without claiming it', asy
   }), /InvalidSwap/);
   assert.deepEqual(saved.entries, {});
   assert.equal(reconcile(pds, saved, snapshot('manual', 'updated'), desired, true)[0].action, 'existing');
+});
+
+test('a release recovered after a lost response holds the account even if its rules still match', async () => {
+  const state = ledger({ ...owned, rules: ['Personal exclusions'] });
+  let saved;
+  const before = snapshot('original');
+  const release = reconcile(pds, state, before, empty, false, subject);
+  const brokenPds = {
+    ...pds,
+    async remove() {
+      assert.equal(saved.entries[subject].deleteMode, 'release');
+      throw new Error('simulated lost response');
+    },
+  };
+  await assert.rejects(execute(brokenPds, state, before, release, async () => {
+    saved = structuredClone(state);
+  }), /lost response/);
+  assert.equal(reconcile(pds, saved, snapshot(undefined, 'after'), desired, false)[0].action, 'hold');
+  assert.equal(saved.entries[subject].kind, 'held');
+  assert.deepEqual(saved.history[0].rules, ['Personal exclusions']);
+  assert.equal(saved.history[0].action, 'released');
 });

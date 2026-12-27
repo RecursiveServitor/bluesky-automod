@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +11,7 @@ const account = 'did:plc:owner';
 const manual = 'did:plc:manual';
 const automated = 'did:plc:automated';
 const collection = 'app.bsky.graph.block';
+const launcher = fileURLToPath(new URL('./automod', import.meta.url));
 
 function installMock() {
   globalThis.fetch = async (url, options) => {
@@ -19,6 +21,17 @@ function installMock() {
     const repo = JSON.parse(readFileSync(path, 'utf8'));
     const method = url.pathname.split('/').at(-1);
     const respond = (body, status = 200) => Response.json(body, { status });
+    if (method === 'app.bsky.actor.getProfile') {
+      assert.equal(url.origin, 'https://public.api.bsky.app');
+      const handle = url.searchParams.get('actor');
+      assert.ok(repo.handles[handle]);
+      return respond({ did: repo.handles[handle], handle });
+    }
+    if (method === 'app.bsky.feed.getLikes') {
+      assert.equal(url.origin, 'https://public.api.bsky.app');
+      assert.equal(url.searchParams.get('uri'), repo.post);
+      return respond({ likes: repo.likers.map(did => ({ actor: { did } })) });
+    }
     assert.equal(url.origin, 'https://test-pds.example');
 
     if (method === 'com.atproto.sync.getLatestCommit') {
@@ -47,7 +60,8 @@ function installMock() {
       repo.records[uri] = { uri, cid: 'created-cid', value: body.record };
       repo.commit = 'after-create';
       writeFileSync(path, JSON.stringify(repo));
-      throw new Error('test disconnected after remote create');
+      if (repo.disconnectOnCreate) throw new Error('test disconnected after remote create');
+      return respond({ uri, cid: 'created-cid', commit: { cid: repo.commit } });
     }
     if (method === 'com.atproto.repo.deleteRecord') {
       assert.equal(body.swapRecord, repo.records[uri]?.cid);
@@ -60,7 +74,7 @@ function installMock() {
   };
 }
 
-test('CLI recovers a lost create response, then prunes only its own record', t => {
+function fixture(t, options = {}) {
   const temp = mkdtempSync(join(tmpdir(), 'bluesky-automod-test-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
   const configPath = join(temp, 'rules.json');
@@ -70,7 +84,7 @@ test('CLI recovers a lost create response, then prunes only its own record', t =
   const manualUri = 'at://' + account + '/' + collection + '/3jzfcijpj2z2a';
   writeFileSync(preload, '(' + installMock.toString() + ')()');
   writeFileSync(repositoryPath, JSON.stringify({
-    account, collection, commit: 'initial',
+    account, collection, commit: 'initial', ...options,
     records: { [manualUri]: {
       uri: manualUri, cid: 'manual-cid',
       value: { $type: collection, subject: manual, createdAt: '2026-12-27T00:00:00.000Z' },
@@ -79,19 +93,23 @@ test('CLI recovers a lost create response, then prunes only its own record', t =
   function configure(rules) {
     writeFileSync(configPath, JSON.stringify({ accountDid: account, pds: 'https://test-pds.example', rules }));
   }
+  const env = {
+    ...process.env, NODE_OPTIONS: '--import=' + preload, AUTOMOD_TEST_REPO: repositoryPath,
+    BSKY_AUTOMOD_STATE_DIR: stateDir, BSKY_AUTOMOD_APP_PASSWORD: 'test-app-password',
+  };
   function run(...args) {
-    return spawnSync(fileURLToPath(new URL('./automod', import.meta.url)), ['--config', configPath, ...args], {
-      encoding: 'utf8',
-      env: {
-        ...process.env, NODE_OPTIONS: '--import=' + preload, AUTOMOD_TEST_REPO: repositoryPath,
-        BSKY_AUTOMOD_STATE_DIR: stateDir, BSKY_AUTOMOD_APP_PASSWORD: 'test-app-password',
-      },
-    });
+    return spawnSync(launcher, ['--config', configPath, ...args], { encoding: 'utf8', env });
   }
-  function plan(result) {
-    assert.equal(result.status, 0, result.stderr);
-    return result.stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-  }
+  return { configPath, stateDir, repositoryPath, manualUri, env, configure, run };
+}
+
+function plan(result) {
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+}
+
+test('CLI recovers a lost create response, then prunes only its own record', t => {
+  const { configPath, stateDir, repositoryPath, manualUri, configure, run } = fixture(t, { disconnectOnCreate: true });
 
   configure([{ name: 'Private reason', subjects: [manual, automated] }]);
   assert.deepEqual(plan(run('plan')).map(row => row.action), ['create', 'existing']);
@@ -109,4 +127,75 @@ test('CLI recovers a lost create response, then prunes only its own record', t =
   assert.deepEqual(plan(run('apply', '--prune')).map(row => row.action ?? row.applied), ['delete', 'delete']);
   const remaining = JSON.parse(readFileSync(repositoryPath, 'utf8'));
   assert.deepEqual(Object.keys(remaining.records), [manualUri]);
+});
+
+test('dashboard and CLI share private rules, scheduled pause, and block history', { timeout: 20_000 }, async t => {
+  const postKey = '3jzfcijpj2z2a';
+  const post = 'at://' + automated + '/app.bsky.feed.post/' + postKey;
+  const { configPath, repositoryPath, manualUri, env, configure, run } = fixture(t, {
+    handles: { 'manual.example': manual, 'author.example': automated },
+    post, likers: [automated],
+  });
+  configure([]);
+  const password = 'test-dashboard-password';
+  const server = spawn(launcher, ['serve', '--config', configPath, '--port', '0'], {
+    env: { ...env, BSKY_AUTOMOD_DASHBOARD_PASSWORD: password },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => server.kill());
+  const origin = await Promise.race([
+    once(server.stdout, 'data').then(([chunk]) => chunk.toString().match(/http:\/\/127\.0\.0\.1:\d+/)?.[0]),
+    once(server, 'exit').then(() => assert.fail('The dashboard exited before listening.')),
+  ]);
+  assert.ok(origin);
+  const authorization = 'Basic ' + Buffer.from('automod:' + password).toString('base64');
+  async function request(path, body, expected = 200, requestOrigin = origin) {
+    const headers = { authorization };
+    if (body !== undefined) Object.assign(headers, {
+      origin: requestOrigin, 'content-type': 'application/json', 'x-automod-request': '1',
+    });
+    const response = await fetch(origin + path, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    assert.equal(response.status, expected);
+    return response.json();
+  }
+
+  const anonymous = await fetch(origin + '/api/history');
+  assert.equal(anonymous.status, 401);
+  assert.equal(anonymous.headers.get('cache-control'), 'no-store');
+  await request('/api/pause', {}, 403, 'https://other.example');
+  const before = await request('/api/rules');
+  const draft = { ...before, rules: [{
+    name: 'Private rule', subjects: ['@manual.example'],
+    likesOf: ['https://bsky.app/profile/author.example/post/' + postKey],
+  }] };
+  const preview = await request('/api/rules/preview', draft);
+  assert.deepEqual(preview.plan.map(item => item.action), ['create', 'existing']);
+  assert.deepEqual(preview.policy.rules[0].likesOf, [post]);
+  assert.deepEqual((await request('/api/rules')).rules, []);
+  const after = await request('/api/rules/save', draft);
+  await request('/api/rules/save', draft, 409);
+  assert.deepEqual(after, plan(run('rules', 'show'))[0]);
+
+  await request('/api/pause', {});
+  assert.equal(plan(run('tick'))[0].action, 'skipped');
+  await request('/api/unpause', {});
+  await request('/api/apply', {});
+  const blocked = await request('/api/history');
+  assert.equal(blocked.lastRun.status, 'complete');
+  assert.ok(blocked.events.some(event => event.did === automated && event.action === 'blocked' &&
+    event.rules[0] === 'Private rule'));
+  await request('/api/release', { did: manual }, 422);
+  await request('/api/release', { did: automated });
+  const remaining = JSON.parse(readFileSync(repositoryPath, 'utf8'));
+  assert.deepEqual(Object.keys(remaining.records), [manualUri]);
+  const released = await request('/api/history?did=' + automated);
+  assert.equal(released.entries[0].kind, 'held');
+  assert.equal(released.events[0].action, 'released');
+  assert.deepEqual(released, plan(run('history', automated))[0]);
+  plan(run('resume', automated));
+  assert.deepEqual((await request('/api/history?did=' + automated)).entries, []);
 });

@@ -63,6 +63,20 @@ async function xrpc(origin, method, { query, body, token, methodType = body === 
   return result;
 }
 
+export async function resolveAccount(value) {
+  const identifier = value.trim().replace(/^@/, '');
+  if (didPattern.test(identifier)) return identifier;
+  const handle = identifier.toLowerCase();
+  if (!/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/.test(handle)) {
+    throw new Error('Enter a Bluesky handle or account DID.');
+  }
+  const profile = await xrpc(publicApi, 'app.bsky.actor.getProfile', { query: { actor: handle } });
+  if (profile.handle?.toLowerCase() !== handle || !didPattern.test(profile.did ?? '')) {
+    throw new Error('Bluesky did not return a confirmed account for ' + handle + '.');
+  }
+  return profile.did;
+}
+
 async function* pages(origin, method, query, field) {
   const seen = new Set();
   let cursor;
