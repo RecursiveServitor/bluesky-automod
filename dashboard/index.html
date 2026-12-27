@@ -40,6 +40,30 @@
         <button id="sign-out" type="button" class="button subtle" data-busy>Sign out</button>
       </div>
     </div>
+    <details id="extension" class="panel allow-panel" hidden>
+      <summary>Browser extension</summary>
+      <p>Download for <a href="/api/extension/firefox.zip" download>Firefox</a> or
+        <a href="/api/extension/chromium.zip" download>Chromium</a>. These builds connect only to this dashboard.</p>
+      <p>In Firefox, open <code>about:debugging#/runtime/this-firefox</code> and load the ZIP as a temporary add-on.
+        For Chromium, unzip it and choose Developer mode → Load unpacked in <code>chrome://extensions</code>.</p>
+      <form class="button-row" id="pair-browser">
+        <label>Device name<input id="device-label" required maxlength="80" placeholder="Home Firefox"></label>
+        <label>Access<select id="device-scope" data-busy>
+          <option value="read">Read only</option>
+          <option value="manage">Read and moderate</option>
+        </select></label>
+        <button class="button primary" data-busy>Create pairing code</button>
+      </form>
+      <p>Read access includes private history, list names and automation status. Moderation also allows individual block actions, one-time batches, rule additions and pausing or resuming automation.</p>
+      <div id="pair-secret" hidden>
+        <p>Paste this single-use code into the toolbar popup within 10 minutes. Treat it as a password.</p>
+        <code id="pair-code"></code>
+        <button type="button" class="button secondary" id="copy-code" data-busy>Copy code</button>
+      </div>
+      <div class="button-row"><h3>Browser access</h3>
+        <button type="button" class="button subtle" id="devices-refresh" data-busy>Refresh</button></div>
+      <div id="devices"></div>
+    </details>
     <details id="submission-settings" class="panel allow-panel" hidden>
       <summary>Daemon integration</summary>
       <p>Submit account DIDs to <code>POST /api/submissions</code> with a bearer token.</p>

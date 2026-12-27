@@ -113,6 +113,11 @@ textarea { min-height: 4.9rem; resize: vertical; }
 #imported .button-row { margin-top: .6rem; }
 #imported summary { cursor: pointer; }
 #submission-settings select { max-width: 24rem; }
+#extension { overflow-wrap: anywhere; }
+#extension summary { font-weight: 650; cursor: pointer; }
+#extension .button-row { margin-top: .75rem; align-items: end; }
+#pair-code { display: block; margin-block: .6rem; user-select: all; }
+#devices .button-row { align-items: center; justify-content: space-between; border-top: 1px solid var(--line); padding-top: .6rem; }
 #member-rows button { white-space: normal; }
 .rule-head { flex-wrap: wrap; }
 .rule-head label { min-width: min(12rem, 100%); }

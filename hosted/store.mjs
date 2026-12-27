@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { lstat, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { accountStore, openDatabase } from '../state.mjs';
@@ -26,6 +26,11 @@ export function openStore(directory) {
   const accounts = accountStore(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS invites (did TEXT PRIMARY KEY NOT NULL);
+    CREATE TABLE IF NOT EXISTS extension_devices (
+      id TEXT PRIMARY KEY NOT NULL, did TEXT NOT NULL REFERENCES invites(did) ON DELETE CASCADE,
+      label TEXT NOT NULL, scope TEXT NOT NULL, created INTEGER NOT NULL,
+      code TEXT UNIQUE, expires INTEGER, token TEXT UNIQUE, preview TEXT
+    );
     CREATE TABLE IF NOT EXISTS submission_tokens (
       did TEXT PRIMARY KEY NOT NULL, id TEXT UNIQUE NOT NULL
     );
@@ -46,6 +51,15 @@ export function openStore(directory) {
     admitted: query('SELECT did FROM invites WHERE did = ?'),
     invite: query('INSERT OR IGNORE INTO invites (did) VALUES (?)'),
     uninvite: query('DELETE FROM invites WHERE did = ?'),
+    pair: query('INSERT INTO extension_devices (id,did,label,scope,created,code,expires) VALUES (?,?,?,?,?,?,?)'),
+    redeem: query(`UPDATE extension_devices SET token=?, code=NULL, expires=NULL
+      WHERE code=? AND expires>? RETURNING id,did,scope,label`),
+    devices: query(`SELECT id,label,scope,created,expires FROM extension_devices
+      WHERE did=? AND (expires IS NULL OR expires>?) ORDER BY rowid DESC`),
+    device: query('SELECT id,did,scope,label,preview FROM extension_devices WHERE token=?'),
+    revoke: query('DELETE FROM extension_devices WHERE did=? AND id=?'),
+    remember: query('UPDATE extension_devices SET preview=? WHERE id=?'),
+    pruneDevices: query('DELETE FROM extension_devices WHERE expires<=?'),
     submissionToken: query('SELECT id FROM submission_tokens WHERE did = ?'),
     submissionAccount: query(`SELECT t.did FROM submission_tokens t JOIN invites i ON i.did = t.did
       WHERE t.id = ?`),
@@ -83,6 +97,7 @@ export function openStore(directory) {
   function prune() {
     const time = now();
     statement.pruneBrowsers.run(time);
+    statement.pruneDevices.run(time);
     statement.pruneFlows.run(time);
     statement.pruneOauth.run(time);
   }
@@ -95,6 +110,23 @@ export function openStore(directory) {
   return {
     close: () => db.close(),
     accounts,
+    pairExtension(did, label, scope) {
+      const code = token();
+      const id = randomUUID();
+      const created = now();
+      const expires = created + flowSeconds;
+      statement.pair.run(id, did, label, scope, created, tokenId(code), expires);
+      return { id, code, expires };
+    },
+    redeemExtension(code) {
+      const value = token();
+      const row = statement.redeem.get(tokenId(value), tokenId(code), now());
+      if (row) return { ...row, token: value };
+    },
+    extensions: did => statement.devices.all(did, now()),
+    extension: value => statement.device.get(tokenId(value)),
+    revokeExtension: (did, id) => statement.revoke.run(did, id).changes === 1,
+    extensionPreview: (id, preview) => statement.remember.run(preview, id),
     admitted: did => !!statement.admitted.get(did),
     invite: did => statement.invite.run(did),
     uninvite(did) {

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bluesky automod</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.js"></script>
+</head>
+<body>
+  <header><img src="icon.png" alt="" width="34" height="34">
+    <div><strong>Bluesky automod</strong><small id="server"></small></div>
+    <a id="open" target="_blank" rel="noreferrer">Dashboard ↗</a>
+  </header>
+  <main>
+    <p id="notice" role="status">Connecting…</p>
+    <form id="pair" hidden>
+      <h1>Pair this browser</h1>
+      <p>Sign in to the dashboard and open <b>Browser extension</b> to create a one-time code.</p>
+      <label>Pairing code<input id="code" type="password" required autocomplete="off" spellcheck="false" placeholder="Paste code"></label>
+      <button class="primary">Pair browser</button>
+      <p class="muted">Opening this popup on a Bluesky profile or list sends its identifier to this dashboard. Post details are sent when you request a preview. The credential stays in this browser profile.</p>
+    </form>
+    <section id="connected" hidden>
+      <div id="status"></div>
+      <article id="context"></article>
+      <div id="confirm" role="group" aria-label="Confirm action" hidden>
+        <p id="question"></p><div class="row"><button id="yes" class="primary">Confirm</button><button id="no">Cancel</button></div>
+      </div>
+    </section>
+  </main>
+  <footer id="device" hidden>
+    <div><strong id="access"></strong><small id="owner"></small></div>
+    <button id="disconnect">Unpair</button>
+  </footer>
+</body>
+</html>

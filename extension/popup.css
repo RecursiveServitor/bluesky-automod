@@ -1,0 +1,43 @@
+:root {
+  font: 14px/1.45 system-ui, sans-serif;
+  color: #17213a;
+  background: #f3f5f9;
+  --accent: #354ba2;
+  --border: #d7dfea;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { width: 376px; margin: 0; overflow-wrap: anywhere; }
+header, footer, .row, .split { display: flex; align-items: center; gap: 8px; }
+header, footer { padding: 14px 16px; }
+header { background: #19233d; color: white; }
+header strong { font-size: 15px; }
+header small { color: #c9d3ea; }
+header a { color: #edf0fc; margin-left: auto; font-size: 12px; flex-shrink: 0; }
+footer, .split { justify-content: space-between; }
+footer { border-top: 1px solid var(--border); font-size: 12px; }
+footer button { flex-shrink: 0; }
+main { padding: 14px; }
+.row { flex-wrap: wrap; margin-top: 10px; }
+h1, p { margin: 0; }
+h1 { font-size: 18px; letter-spacing: -.025em; }
+p, details, label, #context, #confirm, ul { margin-top: 10px; }
+#pair, article, #confirm { padding: 14px; background: white; border-radius: 12px; border: 1px solid var(--border); }
+#notice { margin: 0 0 10px; font-weight: 600; }
+#notice:empty { display: none; }
+.error { color: #982631; }
+small, .muted { display: block; color: #526179; font-size: 12px; }
+label, summary { display: block; font-weight: 600; }
+summary { display: list-item; cursor: pointer; }
+button, select, input { font: inherit; background: white; color: inherit; border: 1px solid #b9c3d6; border-radius: 7px; padding: 8px 10px; }
+input, select { margin: 5px 0 8px; display: block; width: 100%; }
+button { font-size: 13px; font-weight: 600; cursor: pointer; }
+button:hover { background: #edf0fc; }
+.primary { background: var(--accent); color: white; border-color: var(--accent); }
+.primary:hover { background: #273980; }
+:focus-visible { outline: 3px solid #7295ff; outline-offset: 2px; }
+button:disabled { opacity: .6; cursor: wait; }
+ul { padding-left: 18px; margin-bottom: 0; max-height: 145px; overflow-y: auto; }
+li + li { margin-top: 6px; }
+#confirm { border-color: var(--accent); }
+#question { margin: 0; }

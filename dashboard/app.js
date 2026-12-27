@@ -549,6 +549,7 @@ async function refreshConnection() {
   if (!session.hosted) return;
   hosted = true;
   $('hosted-controls').hidden = false;
+  $('extension').hidden = false;
   $('submission-settings').hidden = false;
   $('connection').textContent = session.authorized ? 'Block automation connected' : 'Block automation disconnected';
   $('connect').hidden = session.authorized;
@@ -625,6 +626,56 @@ async function changeBlock(action, entry) {
 
 $('rules-tab').addEventListener('click', () => showTab('rules'));
 $('history-tab').addEventListener('click', () => showTab('history'));
+let pairing;
+let expiryTimer;
+function hidePairing() {
+  clearTimeout(expiryTimer);
+  pairing = undefined;
+  $('pair-code').textContent = '';
+  $('pair-secret').hidden = true;
+}
+
+async function refreshDevices() {
+  const devices = await api('extension/devices', { action: 'list' });
+  if (!devices.some(item => item.id === pairing && item.expires)) hidePairing();
+  $('devices').replaceChildren(...devices.map(item => {
+    const row = element('div', undefined, 'button-row');
+    const label = element('div', item.label);
+    label.append(element('span', (item.scope === 'manage' ? 'Read and moderate' : 'Read only') +
+      (item.expires ? ' · Pending until ' + formatTime(item.expires * 1000) : ' · Paired'), 'detail'));
+    row.append(label, button(item.expires ? 'Cancel code' : 'Revoke', () => task(async () => {
+      await api('extension/devices', { action: 'revoke', id: item.id });
+      await refreshDevices();
+      notify('Browser access removed.');
+    })));
+    return row;
+  }));
+  if (!devices.length) $('devices').textContent = 'No paired browsers.';
+}
+$('extension').addEventListener('toggle', () => {
+  if ($('extension').open) task(async () => { await refreshDevices(); notify(''); });
+  else hidePairing();
+});
+$('devices-refresh').addEventListener('click', () => task(async () => { await refreshDevices(); notify(''); }));
+$('pair-browser').addEventListener('submit', event => {
+  event.preventDefault();
+  task(async () => {
+    hidePairing();
+    const result = await api('extension/devices', { action: 'pair', label: $('device-label').value.trim(), scope: $('device-scope').value });
+    if ($('extension').open) {
+      pairing = result.id;
+      $('pair-code').textContent = result.code;
+      $('pair-secret').hidden = false;
+      expiryTimer = setTimeout(hidePairing, 600000);
+    }
+    await refreshDevices();
+    notify('');
+  });
+});
+$('copy-code').addEventListener('click', () => task(async () => {
+  await navigator.clipboard.writeText($('pair-code').textContent);
+  notify('Pairing code copied.');
+}));
 async function refreshToken() {
   const name = $('token-list').value;
   $('submission-token-value').textContent = '';
@@ -748,6 +799,38 @@ task(async () => {
   loadRules(await api('rules'));
   await refreshHistory();
   const status = new URLSearchParams(location.search).get('auth');
+  let destination = location.hash;
+  try {
+    destination ||= sessionStorage.getItem('automod-view') ?? '';
+    sessionStorage.removeItem('automod-view');
+  } catch { /* Browser storage is optional. */ }
+  if (hosted && destination === '#extension') {
+    $('extension').open = true;
+    await refreshDevices();
+    $('extension').scrollIntoView();
+  }
+  const link = new URLSearchParams(destination.slice(1));
+  if (link.has('view')) {
+    window.history.replaceState(null, '', '/');
+    if (link.get('owner') !== history.account) throw new Error('Sign in with the same account as your paired browser.');
+    const subject = link.get('subject');
+    if (link.get('view') === 'history') {
+      if (subject && /^did:[a-z]+:[A-Za-z0-9._:%-]+$/.test(subject)) {
+        await refreshHistory({ account: subject });
+        $('history-account').value = subject;
+      }
+      showTab('history');
+    } else if (link.get('view') === 'imports') {
+      showTab('imports');
+      const key = link.get('key');
+      if (/^did:[a-z]+:[A-Za-z0-9._:%-]+$/.test(subject) && key && /^[a-zA-Z0-9._~:-]+$/.test(key)) {
+        $('import-links').value = 'at://' + subject + '/app.bsky.graph.list/' + key;
+        $('import-mode').value = link.get('mode') === 'mirror' ? 'mirror' : 'snapshot';
+        updateMode();
+      }
+      await refreshImports();
+    }
+  }
   if (status) window.history.replaceState(null, '', '/');
   if (status === 'failed') notify('Bluesky authorization could not be completed. Try again.', true);
   else notify(status === 'connected' ? 'Block automation connected.' : '');

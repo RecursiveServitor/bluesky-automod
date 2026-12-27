@@ -1,0 +1,274 @@
+import { origin } from './config.js';
+import { blueskyContext } from './context.js';
+
+const api = globalThis.browser ?? chrome;
+const $ = id => document.getElementById(id);
+const panel = $('context');
+let device, context, status, busy;
+$('server').textContent = new URL(origin).host;
+$('open').href = origin + '/#extension';
+
+function node(tag, text, className) {
+  const item = document.createElement(tag);
+  if (text) item.textContent = text;
+  if (className) item.className = className;
+  return item;
+}
+
+function notice(message = '', error = false) {
+  $('notice').textContent = message;
+  $('notice').classList.toggle('error', error);
+}
+
+async function task(work) {
+  if (busy) return;
+  busy = true;
+  notice('Working…');
+  const controls = [...document.querySelectorAll('button, input, select')];
+  controls.forEach(control => { control.disabled = true; });
+  try {
+    await work();
+    if ($('notice').textContent === 'Working…') notice();
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    controls.forEach(control => { control.disabled = false; });
+    busy = false;
+  }
+}
+
+function button(label, work, primary = false) {
+  const control = node('button', label, primary ? 'primary' : '');
+  control.type = 'button';
+  control.onclick = () => task(work);
+  return control;
+}
+
+function row(...children) {
+  const item = node('div', '', 'row');
+  item.append(...children);
+  return item;
+}
+
+function ask(message, label, work) {
+  $('question').textContent = message;
+  $('yes').textContent = label;
+  $('yes').onclick = () => {
+    closeQuestion();
+    task(work);
+  };
+  $('confirm').hidden = false;
+  panel.inert = $('status').inert = true;
+  $('confirm').scrollIntoView({ block: 'nearest' });
+  setTimeout(() => { if (!$('confirm').hidden) $('no').focus(); }, 0);
+}
+
+function closeQuestion() {
+  $('confirm').hidden = true;
+  panel.inert = $('status').inert = false;
+}
+$('no').onclick = closeQuestion;
+
+function dashboard(view, params = {}) {
+  const hash = new URLSearchParams({ view, owner: device.did, ...params });
+  return api.tabs.create({ url: origin + '/#' + hash });
+}
+
+async function forget() {
+  await api.storage.local.remove('device');
+  device = undefined;
+  closeQuestion();
+  panel.replaceChildren();
+  $('status').replaceChildren();
+  $('device').hidden = $('connected').hidden = true;
+  $('pair').hidden = false;
+}
+
+async function request(path, body) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (path === 'command') headers.Authorization = 'Bearer ' + device.token;
+  const response = await fetch(origin + '/api/extension/' + path, {
+    method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
+    headers, body: JSON.stringify(body),
+  });
+  if (response.status === 401 && path === 'command') await forget();
+  if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('Dashboard unavailable. Try again later.');
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || 'Request failed.');
+  return result;
+}
+const command = (action, data = {}) => request('command', { action, ...data });
+
+$('pair').onsubmit = event => {
+  event.preventDefault();
+  task(async () => {
+    const code = $('code').value.trim();
+    $('code').value = '';
+    device = { ...await request('redeem', { code }), origin };
+    await api.storage.local.set({ device });
+    await refresh();
+  });
+};
+$('disconnect').onclick = () => ask('Revoke access for this browser?', 'Unpair', async () => {
+  await command('disconnect');
+  await forget();
+  notice('Browser unpaired.');
+});
+
+function showStatus() {
+  const bar = $('status');
+  const line = node('div', '', 'split');
+  const mode = status.paused ? 'Paused' : status.authorized ? 'Automation on' : 'Automation disconnected';
+  line.append(node('strong', mode), button('History · ' + status.pending + ' pending', () => dashboard('history')));
+  bar.replaceChildren(line);
+  if (status.scope === 'manage') {
+    line.append(button(status.paused ? 'Resume' : 'Pause', async () => {
+      await command(status.paused ? 'unpause' : 'pause');
+      await refresh();
+    }));
+  }
+  if (status.lastRun?.error) bar.append(node('p', status.lastRun.error, 'error'));
+}
+
+function save(label, action, data) {
+  return button(label, () => {
+    const input = data();
+    const warning = status.pending ? ' Saving cancels unfinished batches, as in the dashboard.' : '';
+    ask(label + '? This updates active rules.' + warning, 'Save and activate', async () => {
+      const result = await command(action, input);
+      await refresh();
+      notice(result.changed ? 'Saved. Changes apply on the next active check.' : 'Already saved.');
+    });
+  });
+}
+
+async function profile() {
+  const { subject, entry, events, allowed, lists } = await command('profile', { actor: context.actor });
+  const actor = subject;
+  const names = { held: 'On hold', owned: 'Blocked by automod', external: 'Existing block',
+    creating: 'Create pending', deleting: 'Removal pending' };
+  panel.append(node('h1', context.actor === actor ? 'Profile' : '@' + context.actor), node('small', actor),
+    node('p', names[entry?.kind] ?? 'No tracked block'));
+  if (allowed) panel.append(node('p', 'On your allowlist'));
+  if (entry?.reason) panel.append(node('small', entry.reason));
+  const evidence = entry?.provenance?.evidence;
+  const reasons = evidence?.length ? evidence.map(item =>
+    [item.list, item.source !== item.list && item.source, item.rule, item.post].filter(Boolean).join(' · ')) : entry?.rules;
+  if (reasons?.length) {
+    const list = node('ul');
+    for (const reason of reasons) list.append(node('li', reason));
+    panel.append(list);
+  }
+  if (events.length) {
+    const changes = node('details');
+    changes.append(node('summary', 'Recent changes'));
+    for (const event of events) changes.append(node('p', event.action + ' · ' + new Date(event.at).toLocaleString()));
+    panel.append(changes);
+  }
+  panel.append(row(button('View history', () => dashboard('history', { subject }))));
+  if (status.scope !== 'manage' || actor === device.did) return;
+  const actions = row();
+  function action(label, name, question) {
+    actions.append(button(label, () => ask(question, label, async () => {
+      const result = await command(name, { actor });
+      await refresh();
+      notice(name !== 'block' ? 'Account checked. Status updated.' : result.created ? 'Blocked.' :
+        result.held ? 'On hold.' : result.excluded ? 'Excluded.' : 'Already blocked.');
+    }), true));
+  }
+  if (!entry && !allowed && status.authorized && !status.paused) action('Block', 'block', 'Create a public individual block for ' + actor + '?');
+  if (status.authorized && (['owned', 'creating'].includes(entry?.kind) || entry?.deleteMode === 'release')) {
+    action('Release', 'release', 'Release this owned block and put the account on hold?');
+  }
+  if (['external', 'owned'].includes(entry?.kind)) action('Keep', 'keep', 'Keep the block and give up automod ownership?');
+  if (entry?.kind === 'held') action('Clear hold', 'resume', 'Let rules manage this account again?');
+  if (!allowed) actions.append(save('Allowlist', 'allow', () => ({ actor })));
+  panel.append(actions);
+  if (lists.length) {
+    const label = node('label', 'Private list');
+    const select = node('select');
+    for (const list of lists) select.add(new Option(list, list));
+    label.append(select);
+    panel.append(label, save('Add to list', 'add', () => ({ actor, list: select.value })));
+  }
+}
+
+async function post() {
+  panel.append(node('h1', 'Post likes'), node('small', context.actor + ' · ' + context.key));
+  if (status.scope !== 'manage') return panel.append(node('p', 'Pair with moderation access to preview and block likers.'));
+  panel.append(node('p', 'Preview current likes before blocking once or creating a recurring rule.'));
+  panel.append(row(button('Preview likers', async () => {
+    const report = await command('preview', { actor: context.actor, key: context.key });
+    panel.replaceChildren(node('h1', report.creates + ' proposed blocks'), node('small', report.total + ' matching accounts'));
+    if (report.creates) {
+      const details = node('details');
+      details.append(node('summary', 'Candidates'));
+      const list = node('ul');
+      const pager = row();
+      function showPage({ candidates, range }) {
+        const go = async page => showPage(await command('candidates', { id: report.previewId, page }));
+        list.replaceChildren(...candidates.map(did => node('li', did)));
+        list.scrollTop = 0;
+        pager.replaceChildren();
+        if (range.page > 1) pager.append(button('Previous', () => go(range.page - 1)));
+        pager.append(node('small', (range.start + 1) + '–' + range.end + ' of ' + range.total));
+        if (range.page < range.pages) pager.append(button('Next', () => go(range.page + 1)));
+      }
+      showPage(report);
+      details.append(pager, list);
+      panel.append(details);
+      if (status.authorized) panel.append(row(button('Block once', () => ask(
+        'Queue ' + report.creates + ' public blocks?' + (status.paused ? ' Automation is paused.' : ''), 'Queue batch', async () => {
+          await command('queue', { id: report.previewId });
+          await refresh();
+          notice('Queued. Follow progress in Block history.');
+        }), true)));
+    }
+    const label = node('label', 'Recurring rule name');
+    const input = node('input');
+    input.value = 'Likes on ' + context.key;
+    label.append(input);
+    panel.append(label, save('Create recurring rule', 'watch', () => ({
+      actor: report.subject, key: context.key, name: input.value.trim(),
+    })));
+  }, true)));
+}
+
+async function moderationList() {
+  const { key, actor } = context;
+  const result = await command('list', { actor, key });
+  panel.append(node('h1', result.list || 'Moderation list'), node('small', actor + ' · ' + key));
+  if (result.list) {
+    panel.append(node('p', result.mode + ' · ' + result.blocked + ' blocked · ' + result.missing +
+      ' missing · ' + result.held + ' held · ' + result.excluded + ' excluded'));
+    if (result.error) panel.append(node('p', result.error, 'error'));
+    panel.append(row(button('Manage imports', () => dashboard('imports'))));
+  } else {
+    panel.append(node('p', 'Review members and exceptions in the dashboard before importing.'));
+    const open = mode => dashboard('imports', { subject: result.subject, mode, key });
+    panel.append(row(button('Review snapshot', () => open('snapshot'), true), button('Review mirror', () => open('mirror'))));
+  }
+}
+
+async function refresh() {
+  $('pair').hidden = true;
+  $('connected').hidden = $('device').hidden = false;
+  $('owner').textContent = device.did;
+  $('access').textContent = device.label + ' · ' + (device.scope === 'manage' ? 'Moderation' : 'Read only');
+  panel.replaceChildren();
+  status = await command('status');
+  showStatus();
+  if (context?.type === 'profile') await profile();
+  else if (context?.type === 'post') await post();
+  else if (context?.type === 'list') await moderationList();
+  else panel.append(node('h1', 'Ready on Bluesky'), node('p', 'Open this popup on a profile, post or moderation list.'));
+}
+
+task(async () => {
+  const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+  context = blueskyContext(tab?.url);
+  ({ device } = await api.storage.local.get('device'));
+  if (device?.origin === origin) await refresh();
+  else if (device) await forget();
+  else $('pair').hidden = false;
+});

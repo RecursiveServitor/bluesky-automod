@@ -642,6 +642,13 @@ test('pause waits for a write in flight, then stops the worker before the next w
   try {
     await started.promise;
     assert.equal((await a.send('/api/history')).data.lastRun.status, 'running');
+    const [pairing] = await app.admin({ did: alice, args: ['extension', 'pair', 'read', 'Busy browser'] });
+    const { data: { token } } = await a.send('/api/extension/redeem', { body: { code: pairing.code } });
+    const { data: status } = await a.send('/api/extension/command', {
+      authorization: 'Bearer ' + token, body: { action: 'status' },
+    });
+    assert.equal(status.pending, 1);
+    assert.equal(status.lastRun.status, 'running');
     pausing = app.admin({ did: alice, args: ['pause'] });
   } finally {
     finish.resolve();
@@ -748,6 +755,14 @@ test('bulk migration freezes the preview, preserves private names and queues eac
   assert.equal(created[0].provenance.run, imported.runId);
   assert.deepEqual(created[0].provenance.evidence.map(item => item.uri), sources.slice(0, 2).map(row => row.uri));
   const [one, two] = (await a.send('/api/imports/verify', { body: {} })).data;
+  const [device] = await app.admin({ did: alice, args: ['extension', 'pair', 'read', 'Coverage'] });
+  const token = store.redeemExtension(device.code).token;
+  const { data: coverage } = await a.send('/api/extension/command', {
+    authorization: 'Bearer ' + token, body: { action: 'list', actor: alice, key: 'one' },
+  });
+  assert.equal(coverage.list, 'Willow (2)');
+  assert.equal(coverage.held, 1);
+  assert.equal(coverage.blocked, 2);
   assert.equal(one.blocked, 2);
   assert.equal(one.verified, false);
   assert.deepEqual(one.held, [held]);
@@ -893,4 +908,119 @@ test('private import exceptions narrow pending work and preserve other sources a
   await post('restore', { name: 'A', did: target });
   await app.tick();
   assert.deepEqual(blocked(), [independent, outsider, shared, target].sort());
+});
+
+test('extension codes are single use, device-scoped and separate from browser and daemon credentials', async t => {
+  const { app, store, newBrowser } = await fixture(t);
+  const a = newBrowser(), b = newBrowser(), device = newBrowser();
+  for (const [did, browser] of [[alice, a], [bob, b]]) {
+    await app.admin({ did, args: ['invite'] });
+    await signIn(browser, did);
+  }
+  const route = '/api/extension/';
+  const pair = { action: 'pair', label: 'My browser', scope: 'read' };
+  await device.send(route + 'devices', { body: pair, expected: 401 });
+  await a.send(route + 'devices', { body: pair, site: 'https://other.example', expected: 403 });
+  await a.send(route + 'devices', { body: { ...pair, scope: 'admin' }, expected: 400 });
+  for (const name of ['firefox', 'chromium']) {
+    await device.send(route + name + '.zip', { expected: 401 });
+    const archive = await a.send(route + name + '.zip');
+    assert.equal(archive.headers['content-type'], 'application/zip');
+    assert.ok(archive.text.startsWith('PK'));
+    assert.ok(archive.text.includes(origin));
+    assert.ok(!archive.text.includes(alice));
+  }
+  const { data: { id, code } } = await a.send(route + 'devices', { body: pair });
+  assert.equal(store.extension(code), undefined);
+  const results = await Promise.all([device.send(route + 'redeem', { body: { code } }),
+    device.send(route + 'redeem', { body: { code }, expected: 401 })]);
+  const { token, scope, did } = results[0].data;
+  assert.equal(scope, 'read');
+  assert.equal(did, alice);
+  const authorization = 'Bearer ' + token;
+  const command = (body, expected = 200) => device.send(route + 'command', { body, expected, authorization });
+  assert.equal((await command({ action: 'status', did: bob })).data.did, alice);
+  assert.equal((await command({ action: 'profile', actor: target })).data.subject, target);
+  for (const action of ['block', 'release', 'keep', 'resume', 'queue', 'preview', 'pause', 'unpause', 'watch', 'allow', 'add']) {
+    await command({ action, actor: target }, 403);
+  }
+  await a.send(route + 'command', { body: { action: 'status' }, expected: 401 });
+  await device.send('/api/history', { authorization, expected: 401 });
+  await device.send('/api/submissions', { authorization, body: { dids: [target] }, expected: 401 });
+  const daemon = store.rotateSubmissionToken(alice);
+  await device.send(route + 'command', { body: { action: 'status' }, authorization: 'Bearer ' + daemon, expected: 401 });
+  const listed = await a.send(route + 'devices', { body: { action: 'list' } });
+  assert.equal(listed.data[0].id, id);
+  assert.ok(!listed.text.includes(code) && !listed.text.includes(token));
+  assert.deepEqual((await b.send(route + 'devices', { body: { action: 'list' } })).data, []);
+  assert.equal((await b.send(route + 'devices', { body: { action: 'revoke', id } })).data.revoked, false);
+  assert.equal((await command({ action: 'status' })).data.did, alice);
+  await app.admin({ did: alice, args: ['extension', 'revoke', id] });
+  await command({ action: 'status' }, 401);
+  const [pending] = await app.admin({ did: alice, args: ['extension', 'pair', 'manage', 'My laptop'] });
+  const next = store.pairExtension(alice, 'Other', 'manage');
+  const paired = store.redeemExtension(next.code);
+  await app.admin({ did: alice, args: ['uninvite'] });
+  await app.admin({ did: alice, args: ['invite'] });
+  assert.equal(store.extension(paired.token), undefined);
+  assert.equal(store.redeemExtension(pending.code), undefined);
+});
+
+test('extension manages individual blocks, adds to private policy, and queues only its own post preview', async t => {
+  const { app, oauth, newBrowser } = await fixture(t);
+  const a = newBrowser(), device = newBrowser();
+  await app.admin({ did: alice, args: ['invite'] });
+  await signIn(a, alice);
+  await a.send(await begin(a, 'grant', alice), { expected: 303 });
+  await a.send('/api/rules/activate', { body: { allow: [bob], rules: [{ name: 'Existing', subjects: [outsider] }],
+    lists: [{ name: 'Saved', subjects: [outsider] }] } });
+  const [pair] = await app.admin({ did: alice, args: ['extension', 'pair', 'manage', 'My browser'] });
+  const { data } = await device.send('/api/extension/redeem', { body: { code: pair.code } });
+  const call = async (action, params = {}, expected = 200) => (await device.send('/api/extension/command', {
+    body: { action, ...params }, authorization: 'Bearer ' + data.token, expected,
+  })).data;
+  const actor = target;
+  assert.equal((await call('status')).authorized, true);
+  assert.deepEqual((await call('profile', { actor })).lists, ['Saved']);
+  await call('block', { actor: alice }, 400);
+  await call('release', { actor: '--config' }, 400);
+  await call('submission-token', {}, 400);
+  await call('pause');
+  await call('block', { actor }, 409);
+  await call('unpause');
+  assert.equal((await call('block', { actor: bob })).excluded, 1);
+  assert.equal((await call('block', { actor })).created, 1);
+  assert.equal((await call('profile', { actor })).entry.rules[0], 'Browser extension');
+  await call('release', { actor });
+  assert.equal((await call('profile', { actor })).entry.kind, 'held');
+  await call('resume', { actor });
+  assert.equal((await call('add', { actor, list: 'Saved' })).changed, true);
+  assert.equal((await call('add', { actor, list: 'Saved' })).changed, false);
+  await call('allow', { actor: outsider });
+  const post = { actor: alice, key: 'test123' };
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(url.searchParams.get('uri'), 'at://' + alice + '/app.bsky.feed.post/test123');
+    return Response.json({ likes: [alice, target, bob].map(did => ({ actor: { did } })) });
+  });
+  const preview = await call('preview', post);
+  assert.equal(preview.total, 3);
+  assert.deepEqual(preview.candidates, [target]);
+  assert.deepEqual((await call('candidates', { id: preview.previewId, page: 1 })).candidates, [target]);
+  await call('candidates', { id: pair.id, page: 1 }, 400);
+  assert.equal(oauth.repositories.get(alice).records.size, 0);
+  await call('queue', { id: pair.id }, 400);
+  assert.equal((await call('queue', { id: preview.previewId })).queued, true);
+  await call('queue', { id: preview.previewId }, 400);
+  await app.recover();
+  assert.equal(oauth.repositories.get(alice).records.size, 1);
+  await call('keep', { actor });
+  assert.equal((await call('profile', { actor })).entry.kind, 'held');
+  await call('watch', { ...post, name: 'Watch likes' });
+  const policy = (await a.send('/api/rules')).data;
+  assert.deepEqual(policy.allow, [bob, outsider]);
+  assert.deepEqual(policy.lists[0].subjects, [outsider, target]);
+  assert.deepEqual(policy.rules.map(row => row.name), ['Existing', 'Watch likes']);
+  assert.deepEqual(policy.rules[1].likesOf, ['at://' + alice + '/app.bsky.feed.post/test123']);
+  assert.equal((await call('disconnect')).revoked, true);
+  await call('status', {}, 401);
 });

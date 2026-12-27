@@ -1,0 +1,128 @@
+import { RequestError } from '../dashboard/http.mjs';
+import { didPattern, validAccount } from '../pds.mjs';
+import { validListName } from '../lists.mjs';
+import { idPattern } from '../review.mjs';
+import { pageRange } from '../history.mjs';
+
+export function validDeviceArgs([, action, arg, label, ...rest]) {
+  if (rest.length) return false;
+  if (action === 'list') return arg === undefined && label === undefined;
+  if (action === 'revoke') return typeof arg === 'string' && idPattern.test(arg) && label === undefined;
+  return action === 'pair' && ['read', 'manage'].includes(arg) && typeof label === 'string' &&
+    label.length <= 80 && !!label.trim() && !/^[-\s]|[\x00-\x1f\x7f]/.test(label);
+}
+
+export function deviceCommand(store, did, args) {
+  if (!validDeviceArgs(args)) throw new RequestError(400, 'Choose access and a device name of 1–80 characters.');
+  const [, action, arg, label] = args;
+  if (action === 'pair') return store.pairExtension(did, label.trim(), arg);
+  if (action === 'list') return store.extensions(did);
+  return { revoked: store.revokeExtension(did, arg) };
+}
+
+const invalid = () => { throw new RequestError(400, 'Invalid extension request.'); };
+
+// Intentionally separate from the operator and dashboard command routers. Device
+// credentials can never grant access to OAuth, other devices, or arbitrary CLI args.
+export async function extensionRequest({ store, operate, findAccount, token, body }) {
+  const device = store.extension(token);
+  if (!device) throw new RequestError(401, 'Pair this browser with the dashboard again.');
+  const { did, scope, id } = device;
+  const { action, actor, key } = body;
+  const resolveSubject = async () => {
+    if (typeof actor !== 'string' || !validAccount(actor)) invalid();
+    try {
+      const subject = await findAccount(actor);
+      if (didPattern.test(subject)) return subject;
+    } catch { /* Do not forward lookup service details. */ }
+    throw new RequestError(422, 'Could not resolve this Bluesky account. Check the handle and try again.');
+  };
+  const run = async (args, draft) => {
+    if (!store.extension(token)) throw new RequestError(401, 'Device access revoked.');
+    return operate(did, args, draft, undefined, 'Browser extension');
+  };
+  if (action === 'disconnect') return { revoked: store.revokeExtension(did, id) };
+  if (action === 'status') {
+    const [page] = await run(['history', 'page']);
+    const [connection] = await run(['connection']);
+    return { did, scope, authorized: connection.authorized, paused: page.paused,
+      pending: page.interruptedBatches.length, lastRun: page.lastRun };
+  }
+  if (action === 'profile' || action === 'list') {
+    const subject = await resolveSubject();
+    if (action === 'list') {
+      if (!validKey(key)) invalid();
+      const uri = 'at://' + subject + '/app.bsky.graph.list/' + key;
+      const [sources] = await run(['imports']);
+      const saved = sources.find(item => item.uri === uri);
+      if (!saved) return { subject };
+      const [[report]] = await run(['imports', 'verify', saved.list]);
+      return { subject, list: saved.list, mode: saved.mode, verified: report.verified,
+        blocked: report.blocked, missing: report.missing.length, held: report.held.length,
+        excluded: report.excluded.length, error: report.error };
+    }
+    const [history] = await run(['history', 'page', 'account=' + subject]);
+    const [rules] = await run(['rules', 'show']);
+    return { subject, entry: history.entries[0], events: history.events.slice(0, 5),
+      allowed: rules.allow.includes(subject), lists: (rules.lists ?? []).map(list => list.name) };
+  }
+  if (scope !== 'manage') throw new RequestError(403, 'This browser has read-only access.');
+  if (action === 'pause' || action === 'unpause') return (await run([action]))[0];
+  if (['add', 'allow', 'watch'].includes(action)) {
+    if (typeof actor !== 'string' || !didPattern.test(actor) || actor.length > 2048) invalid();
+    const [policy] = await run(['rules', 'show']);
+    if (action === 'watch') {
+      if (!validKey(key) || !validListName(body.name)) invalid();
+      const post = 'at://' + actor + '/app.bsky.feed.post/' + key;
+      if (policy.rules.some(rule => rule.likesOf?.includes(post) && !rule.list)) return { changed: false };
+      policy.rules.push({ name: body.name, likesOf: [post] });
+    } else {
+      const members = action === 'allow' ? policy.allow :
+        policy.lists?.find(list => list.name === body.list)?.subjects;
+      if (!members) throw new RequestError(409, 'Choose a saved private list.');
+      if (members.includes(actor)) return { changed: false };
+      members.push(actor);
+    }
+    // Apply the same editor revision check and invalidation as Save and activate.
+    await run(['rules', 'activate', '-'], policy);
+    return { changed: true };
+  }
+  if (action === 'preview') {
+    if (!validKey(key)) invalid();
+    const subject = await resolveSubject();
+    const post = 'at://' + subject + '/app.bsky.feed.post/' + key;
+    const [policy] = await run(['rules', 'show']);
+    const [report] = await run(['rules', 'preview', '-'], { revision: policy.revision,
+      allow: policy.allow, lists: [], rules: [{ name: 'Likes on ' + key, likesOf: [post] }] });
+    const matches = report.plan.filter(row => row.evidence?.some(item => item.post === post));
+    const creates = matches.filter(row => row.action === 'create');
+    store.extensionPreview(id, report.previewId ?? null);
+    return { subject, previewId: report.previewId, total: matches.length, creates: creates.length,
+      ...candidatePage(creates, 1) };
+  }
+  if (action === 'candidates') {
+    if (!device.preview || body.id !== device.preview || !Number.isSafeInteger(body.page) || body.page < 1) invalid();
+    const preview = store.accounts.preview(did, device.preview);
+    if (!preview || preview.runId) throw new RequestError(409, 'Preview the post again.');
+    return candidatePage(preview.plan, body.page);
+  }
+  if (action === 'queue') {
+    if (typeof body.id !== 'string' || !idPattern.test(body.id) || device.preview !== body.id) invalid();
+    const [result] = await run(['rules', 'queue', body.id]);
+    store.extensionPreview(id, null);
+    return result;
+  }
+  if (!['block', 'release', 'keep', 'resume'].includes(action) ||
+      typeof actor !== 'string' || !didPattern.test(actor) || actor.length > 2048 || actor === did) invalid();
+  if (action === 'block') return (await run(['submit', '-'], { dids: [actor] }))[0];
+  return { results: await run([action, actor]) };
+}
+
+function validKey(key) {
+  return typeof key === 'string' && /^[a-zA-Z0-9._~:-]+$/.test(key) && key !== '.' && key !== '..';
+}
+
+function candidatePage(rows, page) {
+  const range = pageRange(rows.length, page);
+  return { range, candidates: rows.slice(range.start, range.end).map(row => row.did) };
+}

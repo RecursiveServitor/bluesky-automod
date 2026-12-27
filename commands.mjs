@@ -48,6 +48,9 @@ const usage = `Usage:
   ./automod serve [--config FILE] [--port PORT]
   ./automod host --origin HTTPS_ORIGIN [--port PORT] [--interval-seconds SECONDS]
   ./automod remote invite|uninvite DID
+  ./automod remote DID extension list
+  ./automod remote DID extension pair read|manage LABEL
+  ./automod remote DID extension revoke DEVICE_ID
   ./automod remote DID COMMAND
 `;
 
@@ -60,6 +63,7 @@ export async function runCommand(args, {
   accounts,
   signal,
   workerActive = false,
+  submissionRule,
   recoverOnTick = true,
 } = {}) {
   const { values, positionals } = parseArgs({
@@ -94,7 +98,7 @@ export async function runCommand(args, {
       accounts = accountStore(db);
       await migrateAccount(accounts, stateDir, config);
     }
-    const context = { values, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, workerActive };
+    const context = { values, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, workerActive, submissionRule };
     if (configPath && (config.lists?.length || accounts.listNames(config.accountDid).length)) {
       const { state, save } = accounts.load(config.accountDid, { includeEntries: false });
       if (!state.activePolicy) {
@@ -138,7 +142,7 @@ function activeConfig(config, state) {
   return state.activePolicy ? readConfig({ ...config, lists: [], ...state.activePolicy }) : config;
 }
 
-async function runAccountCommand({ values, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, workerActive }) {
+async function runAccountCommand({ values, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, workerActive, submissionRule }) {
   const [command, argument, input] = positionals;
   const did = config.accountDid;
   const page = command === 'history' && argument === 'page'
@@ -315,7 +319,7 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
     let receipt;
     await runWithStatus(state, run, save, async () => {
       const snapshot = await pds.snapshot();
-      const plan = submittedPlan(active, dids, pds, state, snapshot);
+      const plan = submittedPlan(active, dids, pds, state, snapshot, submissionRule);
       if (list) {
         for (const row of plan) {
           row.evidence = [{ list: input, source: input, rule: 'Daemon submission', kind: 'daemon', run: run.id }];

@@ -7,6 +7,8 @@ import { flowSeconds, sessionSeconds } from './store.mjs';
 import { validListArgs, validListName } from '../lists.mjs';
 import { validImportArgs } from '../imports.mjs';
 import { validHistoryArgs } from '../history.mjs';
+import { validDeviceArgs, deviceCommand, extensionRequest } from './extensions.mjs';
+import { extensionArchive } from '../extension/build.mjs';
 
 const browserCookie = '__Host-automod';
 const flowCookie = '__Host-automod-flow';
@@ -28,6 +30,7 @@ function redirect(response, location, newCookies = []) {
 function validRemoteArgs(args, draft) {
   if (!Array.isArray(args) || !args.every(value => typeof value === 'string')) return false;
   const [command, argument, input] = args;
+  if (command === 'extension') return validDeviceArgs(args);
   const optionalList = args.length === 2 || (args.length === 3 && validListName(input));
   if (command === 'submission-token') return optionalList && ['status', 'rotate', 'revoke'].includes(argument);
   if (command === 'submit') return optionalList && argument === '-' && !!draft;
@@ -87,10 +90,10 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
     await worker.done;
   }
 
-  async function operate(did, args, draft, signal) {
+  async function operate(did, args, draft, signal, submissionRule) {
     if (['pause', 'disconnect', 'undo'].includes(args[0]) ||
         (args[0] === 'rules' && ['discard', 'activate'].includes(args[1]))) await stopWorker(did);
-    const readingWorker = workers.has(did) && (args[0] === 'history' ||
+    const readingWorker = workers.has(did) && (args[0] === 'history' || args[0] === 'connection' ||
       args[0] === 'imports' && (args.length === 1 || ['verify', 'inspect', 'exceptions'].includes(args[1])) ||
       args[0] === 'rules' && ['show', 'active', 'status'].includes(args[1]) ||
       args[0] === 'submission-token' && args[1] === 'status');
@@ -116,7 +119,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
       const result = [];
       try {
         await run(args, {
-          signal, workerActive: readingWorker, recoverOnTick: false,
+          signal, workerActive: readingWorker, recoverOnTick: false, submissionRule,
           accounts: store.accounts,
           expectedAccount: did,
           emit: row => result.push(row),
@@ -227,6 +230,18 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
         if (url.origin !== origin) throw new RequestError(403, 'Use the configured dashboard address.');
         const method = request.method;
         const path = url.pathname;
+        if (method === 'POST' && path === '/api/extension/redeem') {
+          const { code } = await bodyOf(request);
+          const result = store.redeemExtension(code);
+          if (!result) throw new RequestError(401, 'Pairing code expired, invalid or already used.');
+          return send(response, 200, result);
+        }
+        if (method === 'POST' && path === '/api/extension/command') {
+          const token = request.headers.authorization?.match(/^Bearer ([A-Za-z0-9_-]{43})$/i)?.[1];
+          if (!store.extension(token)) throw new RequestError(401, 'Pair this browser with the dashboard again.');
+          const body = await bodyOf(request);
+          return send(response, 200, await extensionRequest({ store, operate, findAccount, token, body }));
+        }
         if (method === 'POST' && path === '/api/submissions') {
           const value = request.headers.authorization?.match(/^Bearer ([A-Za-z0-9_-]{43})$/i)?.[1];
           if (!store.submissionScope(value)) throw new RequestError(401, 'A valid submission token is required.');
@@ -239,6 +254,13 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
         const clientCookies = cookies(request);
         const browser = store.browser(clientCookies.get(browserCookie));
         if (method === 'GET') {
+          const archive = path.match(/^\/api\/extension\/(firefox|chromium)\.zip$/);
+          if (browser && archive) {
+            const bytes = await extensionArchive(origin, archive[1]);
+            response.writeHead(200, { 'Content-Type': 'application/zip',
+              'Content-Disposition': 'attachment; filename="automod-' + archive[1] + '.zip"' });
+            return response.end(bytes);
+          }
           if (path === '/oauth/client.json') return send(response, 200, oauth.metadata);
           if (path === '/oauth/jwks.json') return send(response, 200, oauth.jwks);
           if (path === '/oauth/callback') return await finishFlow(clientCookies, browser, url.searchParams, response);
@@ -266,6 +288,12 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           }
         }
         if (!browser) throw new RequestError(401, 'Sign in with Bluesky first.');
+        if (method === 'POST' && path === '/api/extension/devices') {
+          const args = ['extension', body.action];
+          if (body.action === 'pair') args.push(body.scope, body.label);
+          if (body.action === 'revoke') args.push(body.id);
+          return send(response, 200, deviceCommand(store, browser.did, args));
+        }
         if (method === 'POST' && path === '/api/submission-token') {
           if (!['rotate', 'revoke'].includes(body.action)) throw new RequestError(400, 'Choose rotate or revoke.');
           const args = ['submission-token', body.action];
@@ -308,6 +336,10 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
         });
       }
       if (!validRemoteArgs(args, draft)) throw new RequestError(400, 'Unsupported hosted command.');
+      if (args[0] === 'extension') {
+        requireInvite(did);
+        return [deviceCommand(store, did, args)];
+      }
       return operate(did, args, draft);
     },
     async recover() {

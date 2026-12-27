@@ -5,6 +5,7 @@ Automate individual Bluesky blocks from your own rules or from a batch of accoun
 **Bluesky publishes the individual block records.** Your list names, memberships, rules, matched posts, ownership history, and daemon receipts stay in automod's private state.
 
 - Sign in with Bluesky or run an invite-only instance. [Hosted dashboard](#hosted-dashboard)
+- Inspect and manage blocks from the [Firefox and Chromium toolbar popup](#browser-extension).
 - Group rules, people and submissions. [Private lists](#private-lists)
 - Migrate public moderation lists in bulk. [Import from Bluesky](#import-from-bluesky)
 - Run the CLI for one account or open a dashboard over SSH. [Standalone mode](#standalone-mode)
@@ -41,6 +42,38 @@ In another terminal, with the same service user and `BSKY_AUTOMOD_HOST_DIR`, inv
 ```
 
 The account must sign in once before you can manage its rules and history. The host checks connected, unpaused accounts every 15 minutes by default. Change the interval with `--interval-seconds`. Use `./automod remote uninvite DID` to withdraw access and disconnect automation. Existing blocks and history are retained.
+
+## Browser extension
+
+The hosted dashboard builds a Firefox or Chromium extension for its own HTTPS origin, including self-hosted instances. In **Browser extension**, download the ZIP for your browser.
+
+1. In Firefox desktop 140 or later, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select the Firefox ZIP. This unsigned development build needs to be loaded again after a restart.
+2. For Chromium, extract the Chromium ZIP, open `chrome://extensions`, enable **Developer mode**, and choose **Load unpacked**. Select the folder containing `manifest.json`. Keep that folder in place.
+3. In the dashboard, give the browser a name and choose **Read only** or **Read and moderate**. Create a pairing code and paste it into the toolbar popup within ten minutes. Each code works once.
+
+| Open the popup on | Available actions |
+| --- | --- |
+| Profile | View recorded ownership, matching reasons and recent changes. With moderation access, block an account, release an owned block, keep a block, clear a hold, allowlist the account or add it to a private list. |
+| Post | With moderation access, preview the current likers, page through proposed blocks, queue the preview once or save a recurring rule. |
+| Moderation list | Verify saved individual block coverage or open the dashboard with Snapshot or Mirror preselected. Review the membership and exceptions there before importing. |
+| Other pages | View automation status, pending batches and recent errors. Moderators can pause and resume automation. |
+
+Profile status comes from private history. An untracked profile may already have a manual block. Automod checks the repository before writing. Blocking requires the account's existing Bluesky automation grant. Saving an allowlist entry, a private list member or a recurring rule has the same effect as **Save and activate** in the dashboard, including clearing unfinished batches.
+
+The popup reads the current tab on demand. It sends profile and list identifiers to the paired server when opened and sends a post identifier when you ask for a preview. It ignores query strings, fragments and unrelated pages. There are no content scripts, background listeners or analytics. Dashboard links use your regular sign-in. The device token lives in browser-local storage and stays valid across dashboard sign-outs. Unpair in the popup or revoke the device in the dashboard, especially before removing the extension. Revocation stops future requests. It leaves existing blocks, saved rules and queued work intact.
+
+The operator can manage the same pairings from the CLI.
+
+```bash
+./automod remote DID extension pair read "Home Firefox"
+./automod remote DID extension pair manage "Work Chromium"
+./automod remote DID extension list
+./automod remote DID extension revoke DEVICE_ID
+```
+
+For automation, exchange a single-use code by sending JSON `{"code":"CODE"}` to `POST /api/extension/redeem`. Send the returned token as `Authorization: Bearer TOKEN` with JSON requests to `POST /api/extension/command`. Use `{"action":"status"}` to verify the account and scope. The server stores hashes of both secrets. Device access is independent of dashboard cookies, daemon tokens and OAuth grants.
+
+Build both packages offline with `node extension/build.mjs https://automod.example`, substituting your own HTTPS origin. The output goes to `dist/`. The server generates the same archives on demand.
 
 ## Standalone mode
 

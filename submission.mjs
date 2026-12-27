@@ -28,10 +28,10 @@ export function readSubmission(body) {
   };
 }
 
-export function submittedPlan(active, dids, pds, state, snapshot) {
+export function submittedPlan(active, dids, pds, state, snapshot, rule = 'Daemon submission') {
   const allow = new Set([active.accountDid, ...active.allow]);
   const eligible = dids.filter(did => !allow.has(did));
-  const desired = new Map(eligible.map(did => [did, new Set(['Daemon submission'])]));
+  const desired = new Map(eligible.map(did => [did, new Set([rule])]));
   const plan = reconcile(pds, state, snapshot, desired, false, undefined, eligible);
   for (const row of plan) {
     if (row.action === 'existing') state.entries[row.did].submitted = true;

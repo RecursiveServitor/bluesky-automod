@@ -122,6 +122,7 @@ export function accountStore(db) {
   const completed = prepare(`SELECT subject FROM state_events WHERE account = ? AND run = ?
     AND json_extract(value, '$.action') = 'blocked'`);
   const previews = prepare('SELECT id AS key, value FROM state_previews WHERE account = ?');
+  const preview = prepare('SELECT value FROM state_previews WHERE account = ? AND id = ?');
   const interrupted = prepare(`SELECT value FROM state_previews
     WHERE account = ? AND json_extract(value, '$.runId') IS NOT NULL ORDER BY rowid DESC`);
   const pending = prepare(`SELECT DISTINCT p.account FROM state_previews p
@@ -238,6 +239,7 @@ export function accountStore(db) {
     importReview: did => JSON.parse(review.get(did)?.value ?? 'null'),
     removeMember: (did, name, subject) => dropMember.run(did, name, subject).changes > 0,
     interruptedPreviews: did => decode(interrupted.all(did)),
+    preview: (did, id) => JSON.parse(preview.get(did, id)?.value ?? 'null'),
     dueAccounts: () => pending.all(new Date().toISOString()).map(row => row.account),
     historyPage: historyReader(db),
     completedSubjects: (did, run) => new Set(completed.all(did, run).map(row => row.subject)),

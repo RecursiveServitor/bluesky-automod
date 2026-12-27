@@ -24,6 +24,11 @@ form.addEventListener('submit', async event => {
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error);
+    // Keep a toolbar handoff in this tab across the OAuth round trip.
+    try {
+      if (location.hash) sessionStorage.setItem('automod-view', location.hash);
+      else sessionStorage.removeItem('automod-view');
+    } catch { /* Sign-in still works if browser storage is disabled. */ }
     window.location.assign(data.url);
   } catch (error) {
     showError(error.message);

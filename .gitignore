@@ -2,3 +2,4 @@
 /.env
 /.automod-state/
 /node_modules/
+/dist/
