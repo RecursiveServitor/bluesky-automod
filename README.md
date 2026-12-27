@@ -208,6 +208,8 @@ Scheduled checks add missing blocks. Removing a rule or adding someone to the al
 
 Automod leaves existing manual blocks under your control. If you remove a block that automod is managing, it puts the account on hold. Block history records the rule or daemon submission behind owned blocks, along with releases, pruning, and holds.
 
+If you release a pending create, automod saves a hold immediately after checking the repository. Recovery will not send another create. If the original request arrives late, the next full check can remove its exact record. A manual replacement stays untouched.
+
 Before writing to Bluesky, automod records its intent. If a response is lost, it checks the exact record before claiming ownership or retrying. It checks both the repository revision and the owned record's content ID before removing a block.
 
 ### Find a block
@@ -228,6 +230,8 @@ For stable event paging, pass the first response's `changes.total` as `through` 
 The host saves the approved batch in SQLite before responding. You can close the browser or sign out. The worker checks for due jobs at startup and every five seconds, independently of scheduled rule checks. Standalone installations run due jobs on each `tick` or `recover` invocation.
 
 Open **Block history → Pending batches** to see remaining accounts and retry status. Retries reuse the run ID and frozen candidates, recheck holds and existing blocks, and skip confirmed creates even after release. Transient errors back off from 30 seconds to one hour, honoring longer server delays. Reconnect automation after an authorization failure. Other rejected requests can require a manual retry.
+
+Scheduled rule checks leave pending accounts to their approved batches. Overlapping batches respect an existing retry deadline for the same account and can still process other candidates. An explicit retry with `rules once` runs immediately.
 
 Pausing stops automatic retries after any write in progress. **Discard remaining** leaves existing blocks alone. **Undo this run** covers all attempts. Changing the active rules or list definitions invalidates unfinished previews. Preview alone never queues work.
 
@@ -311,8 +315,27 @@ npm test
 npm run test:properties
 ```
 
-The suite exercises the CLI, dashboards, simulated OAuth and PDS workflows, account isolation, and SQLite migrations. Property tests cover rules, ownership, pagination, and recovery after partial writes. Set `FC_RUNS` to increase generated cases. Use the reported seed and shrink path to replay a failure.
+The Node suite runs offline against simulated repositories, OAuth and temporary SQLite databases. It includes property tests. The command model generates sequences of policy edits, interruptions, recovery, release, submissions, pruning and Undo. After each step it compares remote blocks, write attempts, queued jobs and ownership with an independent model. Scheduler tests advance a simulated clock across retry deadlines and authorization failures.
+
+Set `FC_RUNS` to increase generated cases. Replay a failing property with its reported seed and shrink path. For command sequences, also set `FC_REPLAY_PATH` to the reported `replayPath` when present.
 
 ```bash
+FC_RUNS=2000 FC_SEED=83 node --test testing/commands.property.test.mjs
 FC_SEED=123 FC_PATH='0:1' node --test --test-name-pattern 'stateful block histories' testing/reconcile.property.test.mjs
 ```
+
+### Browser and mutation tests
+
+Run these in a Git checkout with OpenSSL and Playwright's browser dependencies installed. On a fresh Ubuntu runner, use `npx playwright install --with-deps chromium firefox` for the first command.
+
+```bash
+npx playwright install chromium firefox
+npm run test:browsers
+npm run test:mutations
+```
+
+Firefox and Chromium use a temporary HTTPS dashboard and simulated Bluesky sign-in. The tests download the browser-specific package and run its popup in a separate browser context with simulated tab and extension storage APIs. They exercise pairing, cancellation, blocking, release, unpairing, rule editing, history and mobile layout. Native add-on installation and toolbar permissions still need a separate check.
+
+The mutation runner copies tracked files to a temporary directory, verifies each baseline, injects one known regression at a time and requires its designated test to fail. A stale mutation or surviving change fails the run. The count measures detection of those specific regressions.
+
+GitHub Actions runs the Node suite on Node 22, 24 and 26, plus the browser and mutation checks on Node 24.

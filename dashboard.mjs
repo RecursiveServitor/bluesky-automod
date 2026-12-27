@@ -21,7 +21,9 @@ function runCli(config, args, input) {
         if (error?.code === 75) return reject(new RequestError(409, 'Another automod command is running. Try again shortly.'));
         if (error) {
           const message = stderr.trim() || 'The automod command failed.';
-          return reject(new RequestError(message.startsWith('Rules have changed.') ? 409 : 422, message));
+          // Node 22 can print a SQLite warning before the CLI diagnostic.
+          const conflict = message.match(/^Rules have changed\..*$/m);
+          return reject(new RequestError(conflict ? 409 : 422, conflict?.[0] ?? message));
         }
         try {
           const data = stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));

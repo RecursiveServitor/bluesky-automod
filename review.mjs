@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { eligibleTargets, matches } from './pds.mjs';
 import { policyOf, revisionOf } from './policy.mjs';
-import { reconcile } from './reconcile.mjs';
+import { reconcile, recordEvent } from './reconcile.mjs';
 import { destinations } from './lists.mjs';
 
 export const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -89,6 +89,19 @@ export function reviewedPlan(review, pds, state, snapshot) {
     .map(row => ({ ...row, evidence: selected.get(row.did).evidence }));
 }
 
+export function releasePlan(pds, state, snapshot, did) {
+  const plan = reconcile(pds, state, snapshot, new Map(), false, did);
+  const entry = state.entries[did];
+  if (entry?.kind !== 'creating') return plan;
+  // Never retry the write. Keep the intent to identify its exact record
+  // if it lands after the snapshot, even after restarting the worker.
+  const reason = 'Released by the user';
+  state.entries[did] = { kind: 'held', reason, rules: entry.rules ?? [],
+    ...(!entry.rejected && { pendingCreate: entry }) };
+  recordEvent(state, 'held', did, { ...entry, reason });
+  return [{ action: 'hold', did, reason, rules: entry.rules ?? [] }];
+}
+
 export function undoPlan(runId, pds, state, snapshot, events = state.history ?? []) {
   const candidates = new Map(events.filter(event => event.action === 'blocked' &&
     event.provenance?.run === runId).map(event => [event.did, event]));
@@ -105,7 +118,7 @@ export function undoPlan(runId, pds, state, snapshot, events = state.history ?? 
         (event.cid !== undefined && entry.cid !== event.cid)) {
       return [{ action: 'skipped', did, reason: 'The exact block is no longer owned by this run' }];
     }
-    const plan = reconcile(pds, state, snapshot, new Map(), false, did);
+    const plan = releasePlan(pds, state, snapshot, did);
     return plan.length ? plan : [{ action: 'skipped', did, reason: 'The original create is pending' }];
   });
 }

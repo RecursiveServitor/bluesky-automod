@@ -15,6 +15,7 @@ const collection = 'app.bsky.graph.block';
 const launcher = fileURLToPath(new URL('./automod', import.meta.url));
 
 function installMock() {
+  if (process.env.AUTOMOD_TEST_WARNING) console.error('Test runtime warning before CLI output.');
   globalThis.fetch = async (url, options) => {
     const { readFileSync, writeFileSync } = await import('node:fs');
     const assert = (await import('node:assert/strict')).default;
@@ -259,7 +260,7 @@ test('dashboard and CLI share private rules, scheduled pause, and block history'
   configure([]);
   const password = 'test-dashboard-password';
   const server = spawn(launcher, ['serve', '--config', configPath, '--port', '0'], {
-    env: { ...env, BSKY_AUTOMOD_DASHBOARD_PASSWORD: password },
+    env: { ...env, AUTOMOD_TEST_WARNING: '1', BSKY_AUTOMOD_DASHBOARD_PASSWORD: password },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   t.after(() => server.kill());
@@ -305,7 +306,7 @@ test('dashboard and CLI share private rules, scheduled pause, and block history'
   await request('/api/rules/once', { id: preview.previewId });
   assert.deepEqual((await request('/api/rules')).rules, []);
   const after = await request('/api/rules/activate', draft);
-  await request('/api/rules/activate', draft, 409);
+  assert.match((await request('/api/rules/activate', draft, 409)).error, /^Rules have changed\./);
   assert.deepEqual(after, plan(run('rules', 'show'))[0]);
   const blocked = await request('/api/history');
   const found = await request('/api/history/page', { account: '@author.example' });

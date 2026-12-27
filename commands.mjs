@@ -5,9 +5,9 @@ import { parseArgs } from 'node:util';
 import { didPattern, matches, Pds, profiles, readConfig, resolveAccount } from './pds.mjs';
 import { pageRange, validHistoryArgs } from './history.mjs';
 import { normalizePolicy, policyOf, revisionOf } from './policy.mjs';
-import { execute, reconcile, recordEvent } from './reconcile.mjs';
+import { execute, recordEvent } from './reconcile.mjs';
 import {
-  capture, editorRevision, idPattern, inspect, inspectList, policyRevision, remainingCandidates, reviewedPlan, undoPlan, validRuleArgs,
+  capture, editorRevision, idPattern, inspect, inspectList, policyRevision, remainingCandidates, releasePlan, reviewedPlan, undoPlan, validRuleArgs,
 } from './review.mjs';
 import { readSubmission, SubmissionError, submissionReceipt, submittedPlan } from './submission.mjs';
 import { accountStore, openDatabase } from './state.mjs';
@@ -125,7 +125,7 @@ export async function runCommand(args, {
         }
         if (preview.editRevision !== revision || !due(preview)) continue;
         try {
-          await runAccountCommand({ ...context, positionals: ['rules', 'once', preview.id] });
+          await runAccountCommand({ ...context, automatic: true, positionals: ['rules', 'once', preview.id] });
         } catch (error) {
           emit({ action: 'interrupted', runId: preview.runId, error: error.message });
         }
@@ -142,7 +142,7 @@ function activeConfig(config, state) {
   return state.activePolicy ? readConfig({ ...config, lists: [], ...state.activePolicy }) : config;
 }
 
-async function runAccountCommand({ values, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, workerActive, submissionRule }) {
+async function runAccountCommand({ values, automatic, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, workerActive, submissionRule }) {
   const [command, argument, input] = positionals;
   const did = config.accountDid;
   const page = command === 'history' && argument === 'page'
@@ -214,8 +214,24 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
           const plan = reviewedPlan(preview, pds, state, snapshot);
           // Retire skips before writing. Retrying must never expand the batch.
           preview.plan = plan.filter(row => row.action === 'create');
-          await applyPlan(pds, state, snapshot, plan, save, emit, run, signal);
-          delete state.previews[input];
+          // Another approved batch may have just been rate limited for the
+          // same DID. Run the independent rows now and retain only the overlap.
+          const delays = new Map();
+          if (automatic) {
+            for (const other of Object.values(state.previews)) {
+              if (other.editRevision !== editRevision || !other.runId || !other.retryAt || due(other)) continue;
+              for (const row of remaining(other)) {
+                delays.set(row.did, Math.max(delays.get(row.did) ?? 0, Date.parse(other.retryAt)));
+              }
+            }
+          }
+          const ready = plan.filter(row => row.action !== 'create' || !delays.has(row.did));
+          await applyPlan(pds, state, snapshot, ready, save, emit, run, signal);
+          preview.plan = preview.plan.filter(row => delays.has(row.did));
+          if (preview.plan.length) {
+            const next = preview.plan.reduce((min, row) => Math.min(min, delays.get(row.did)), Infinity);
+            preview.retryAt = new Date(next).toISOString();
+          } else delete state.previews[input];
         } catch (error) {
           if (!signal?.aborted) scheduleRetry(preview, error);
           throw error;
@@ -387,15 +403,15 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
 
   if (command === 'release') {
     const entry = state.entries[argument];
-    if (entry?.kind === 'held' && entry.reason === 'Released by the user') {
+    if (entry?.kind === 'held' && !entry.pendingCreate && entry.reason === 'Released by the user') {
       emit({ action: 'hold', did: argument, reason: entry.reason });
       return;
     }
-    if (!['creating', 'owned', 'deleting'].includes(entry?.kind)) {
+    if (!entry?.pendingCreate && !['creating', 'owned', 'deleting'].includes(entry?.kind)) {
       throw new Error('There is no tool-owned or pending block to release.');
     }
     const snapshot = await pds.snapshot();
-    const plan = reconcile(pds, state, snapshot, new Map(), false, argument);
+    const plan = releasePlan(pds, state, snapshot, argument);
     await applyPlan(pds, state, snapshot, plan, save, emit);
     return;
   }
@@ -435,7 +451,17 @@ async function runAccountCommand({ values, positionals, config, configPath, orig
   const run = startRun(command, activeRevision);
   await runWithStatus(state, run, save, async () => {
     const { snapshot, plan } = await inspect(active, pds, state, { prune: values.prune, submissions: submissions() });
-    await applyPlan(pds, state, snapshot, plan, save, emit, run);
+    // Hosted recovery and policy checks run on separate clocks. Re-read the
+    // approved jobs after recovery, including any delays just set by this tick.
+    const reserved = new Set();
+    if (command === 'tick') {
+      for (const job of accounts.interruptedPreviews(did)) {
+        if (job.editRevision !== editRevision) continue;
+        for (const row of remaining(job)) reserved.add(row.did);
+      }
+    }
+    const ready = plan.filter(row => row.action !== 'create' || !reserved.has(row.did));
+    await applyPlan(pds, state, snapshot, ready, save, emit, run);
   });
 }
 

@@ -10,89 +10,9 @@ import { runCommand } from '../commands.mjs';
 import { migrateHostedAccounts } from '../migration.mjs';
 import { revisionOf } from '../policy.mjs';
 import { createHostedApp } from './app.mjs';
-import { blockScope, hasBlockGrant, loginScope } from './oauth.mjs';
+import { blockScope, hasBlockGrant } from './oauth.mjs';
 import { openStore } from './store.mjs';
-
-const origin = 'https://automod.example';
-const pds = 'https://pds.example';
-const alice = 'did:plc:alice';
-const bob = 'did:plc:bob';
-const outsider = 'did:plc:outsider';
-const target = 'did:plc:target';
-const collection = 'app.bsky.graph.block';
-
-function credential(did, scope) {
-  return { tokenSet: { sub: did, scope, refresh_token: 'private-test-refresh-token' } };
-}
-
-function mockOAuth(store) {
-  const states = new Map();
-  const repositories = new Map([alice, bob].map(did => [did, { head: 'initial', records: new Map() }]));
-  const grants = store.values('grants');
-  let next = 0;
-  return {
-    metadata: { client_id: origin + '/oauth/client.json' },
-    jwks: { keys: [{ kty: 'EC' }] },
-    repositories,
-    async authorize(flow, did, mode) {
-      const state = String(++next);
-      states.set(flow, { did, mode, state });
-      return new URL('https://signin.example/authorize?state=' + state);
-    },
-    async callback(flow, params) {
-      const { state, did, mode } = states.get(flow);
-      assert.equal(state, params.get('state'));
-      const subject = params.get('subject') ?? did;
-      return { did: subject, credential: credential(subject, mode === 'grant' ? blockScope : loginScope) };
-    },
-    async acceptGrant(did, auth) {
-      assert.equal(hasBlockGrant(auth, did), true);
-      await grants.set(did, auth);
-    },
-    async revokeGrant(did, credential) {
-      assert.equal(credential.tokenSet.sub, did);
-      assert.equal(await grants.get(did), undefined);
-    },
-    async hasGrant(did) {
-      return !!await grants.get(did);
-    },
-    async resolvePds() {
-      return pds;
-    },
-    async safeFetch(url) {
-      assert.equal(url.origin, pds);
-      const repo = repositories.get(url.searchParams.get('did') ?? url.searchParams.get('repo'));
-      if (url.pathname.endsWith('.getLatestCommit')) return Response.json({ cid: repo.head });
-      if (url.pathname.endsWith('.listRecords')) return Response.json({ records: [...repo.records.values()] });
-      throw new Error('Unexpected public repository request.');
-    },
-    async connect(did, audience) {
-      assert.equal(audience, pds);
-      if (!await this.hasGrant(did)) throw new Error('Connect Bluesky block automation first.');
-      return {
-        async fetchHandler(path, init) {
-          const body = JSON.parse(init.body);
-          assert.equal(body.repo, did);
-          const repo = repositories.get(did);
-          const uri = 'at://' + did + '/' + collection + '/' + body.rkey;
-          assert.equal(body.swapCommit, repo.head);
-          repo.head = 'commit-' + ++next;
-          if (path.endsWith('.createRecord')) {
-            const record = { uri, cid: 'record-' + next, value: body.record };
-            repo.records.set(uri, record);
-            return Response.json({ uri, cid: record.cid, commit: { cid: repo.head } });
-          }
-          if (path.endsWith('.deleteRecord')) {
-            assert.equal(repo.records.get(uri).cid, body.swapRecord);
-            repo.records.delete(uri);
-            return Response.json({ commit: { cid: repo.head } });
-          }
-          throw new Error('Unexpected authenticated repository request.');
-        },
-      };
-    },
-  };
-}
+import { origin, pds, alice, bob, outsider, target, collection, credential, mockOAuth } from '../testing/mock-oauth.mjs';
 
 function client(port) {
   const cookies = new Map();
@@ -1023,4 +943,84 @@ test('extension manages individual blocks, adds to private policy, and queues on
   assert.deepEqual(policy.rules[1].likesOf, ['at://' + alice + '/app.bsky.feed.post/test123']);
   assert.equal((await call('disconnect')).revoked, true);
   await call('status', {}, 401);
+});
+
+test('the due queue drains multiple approvals, waits for Retry-After and resumes authorization failures only on reconnect', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { app, store, oauth, newBrowser } = await fixture(t);
+  const a = newBrowser();
+  await app.admin({ did: alice, args: ['invite'] });
+  await signIn(a, alice);
+  const connect = async () => a.send(await begin(a, 'grant', alice), { expected: 303 });
+  await connect();
+  const preview = async subject => (await a.send('/api/rules/preview', {
+    body: { rules: [{ name: 'Candidates', subjects: [subject] }] },
+  })).data.previewId;
+  await preview('did:plc:draft');
+  assert.deepEqual(store.accounts.dueAccounts(), []);
+  const queue = async subject => a.send('/api/rules/queue', { body: { id: await preview(subject) } });
+  await queue(target);
+  await queue(bob);
+  assert.deepEqual(store.accounts.dueAccounts(), [alice]);
+  await app.recover();
+  const repo = oauth.repositories.get(alice);
+  assert.equal(repo.records.size, 2);
+  assert.deepEqual(store.accounts.dueAccounts(), []);
+
+  const original = oauth.connect.bind(oauth);
+  const attempts = [];
+  oauth.connect = async (...args) => {
+    const client = await original(...args);
+    return { async fetchHandler(...args) {
+      attempts.push(Date.now());
+      if (attempts.length === 1) return Response.json({}, { status: 429, headers: { 'Retry-After': '120' } });
+      if (attempts.length === 2) return Response.json({}, { status: 401 });
+      return client.fetchHandler(...args);
+    } };
+  };
+  await queue(outsider);
+  await app.recover();
+  t.mock.timers.tick(119999);
+  await app.recover();
+  assert.equal(attempts.length, 1);
+  t.mock.timers.tick(1);
+  await app.recover();
+  assert.equal(attempts[1] - attempts[0], 120000);
+  assert.equal(store.accounts.interruptedPreviews(alice)[0].suspended, 'authorization');
+  t.mock.timers.tick(3600000);
+  await app.recover();
+  assert.equal(attempts.length, 2);
+  await connect();
+  await app.recover();
+  assert.equal(attempts.length, 3);
+  assert.equal(repo.records.size, 3);
+  assert.deepEqual(store.accounts.interruptedPreviews(alice), []);
+});
+
+test('extension review pages enumerate all frozen candidates once without re-fetching likes', async t => {
+  const { app, newBrowser } = await fixture(t);
+  const a = newBrowser(), device = newBrowser();
+  await app.admin({ did: alice, args: ['invite'] });
+  await signIn(a, alice);
+  const [pair] = await app.admin({ did: alice, args: ['extension', 'pair', 'manage', 'Browser'] });
+  const { data } = await device.send('/api/extension/redeem', { body: { code: pair.code } });
+  const call = async body => (await device.send('/api/extension/command', {
+    body, authorization: 'Bearer ' + data.token,
+  })).data;
+  const subjects = Array.from({ length: 53 }, (_, i) => 'did:plc:like' + i);
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    requests++;
+    return Response.json({ likes: subjects.map(did => ({ actor: { did } })) });
+  });
+  const first = await call({ action: 'preview', actor: alice, key: 'example' });
+  assert.equal(first.range.pages, 3);
+  const seen = [...first.candidates];
+  for (const page of [2, 3]) {
+    const next = await call({ action: 'candidates', id: first.previewId, page });
+    assert.equal(next.range.start, seen.length);
+    seen.push(...next.candidates);
+  }
+  assert.deepEqual(seen.sort(), subjects.sort());
+  assert.equal(requests, 1);
 });

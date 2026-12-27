@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as fc from 'fast-check';
+import { unpack } from './archive.mjs';
 import { check } from './property.mjs';
 import { blueskyContext } from '../extension/context.js';
 import { extensionArchive } from '../extension/build.mjs';
@@ -31,15 +32,7 @@ test('extension packages contain only the selected host, activeTab and local sto
   const origin = 'https://automod.example:8443';
   for (const name of ['firefox', 'chromium']) {
     const bytes = await extensionArchive(origin, name);
-    const entries = new Map();
-    let offset = 0;
-    while (bytes.readUInt32LE(offset) === 0x04034b50) {
-      const start = offset + 30;
-      const end = start + bytes.readUInt16LE(offset + 26);
-      const next = end + bytes.readUInt32LE(offset + 18);
-      entries.set(bytes.toString('utf8', start, end), bytes.subarray(end, next));
-      offset = next;
-    }
+    const entries = unpack(bytes);
     const manifest = JSON.parse(entries.get('manifest.json'));
     assert.deepEqual(manifest.permissions, ['activeTab', 'storage']);
     assert.deepEqual(manifest.host_permissions, ['https://automod.example/*']);

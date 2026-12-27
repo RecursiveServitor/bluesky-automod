@@ -42,16 +42,25 @@ export function reconcile(pds, state, snapshot, desired, prune, releaseDid, only
     const existing = snapshot.subjects.has(did);
     const rules = [...(desired.get(did) ?? [])];
     const previous = state.entries[did];
-    let entry = previous;
+    // Only a full reconciliation or an explicit Release may finish a late
+    // write. A submission or reviewed batch must always remain add-only.
+    const cancelled = previous?.pendingCreate && (!only || releaseDid);
+    let entry = cancelled ? previous.pendingCreate : previous;
     const record = entry?.key && snapshot.records.get(pds.uri(entry.key));
     const hold = reason => ({ kind: 'held', reason, rules: previous?.rules ?? rules });
 
     if (entry?.kind === 'creating') {
-      if (record && record.value.subject === did && record.value.createdAt === entry.createdAt &&
+      if (!entry.rejected && record && record.value.subject === did && record.value.createdAt === entry.createdAt &&
           Object.keys(record.value).length === 3) {
         entry = trackBlock(pds, state, did, { ...entry, rules: entry.rules ?? rules }, record.cid,
           'Recovered after an interrupted request');
-      } else if (record || entry.baseCommit !== snapshot.commit) {
+        // Keep the release decision durable even if login or shutdown stops
+        // this check between reconciliation and the conditional delete.
+        if (cancelled) entry = { ...entry, kind: 'deleting', deleteMode: 'release' };
+      } else if (cancelled) {
+        // Once the repository advances, the original swapCommit cannot succeed.
+        entry = record || snapshot.commit !== entry.baseCommit ? hold(previous.reason) : previous;
+      } else if (record || existing || (!entry.rejected && entry.baseCommit !== snapshot.commit)) {
         entry = hold('Unconfirmed create after the repository changed');
       }
     }
@@ -79,7 +88,7 @@ export function reconcile(pds, state, snapshot, desired, prune, releaseDid, only
     if (entry) state.entries[did] = entry;
     else delete state.entries[did];
 
-    if (releaseDid && (entry?.kind === 'owned' || entry?.kind === 'deleting')) {
+    if ((releaseDid || cancelled) && (entry?.kind === 'owned' || entry?.kind === 'deleting')) {
       plan.push({ action: 'delete', mode: 'release', did, rules: entry.rules ?? [] });
       continue;
     }
@@ -124,16 +133,26 @@ export async function execute(pds, state, snapshot, plan, save, emit = value => 
     if (action === 'create') {
       const previous = state.entries[did];
       const provenance = run && { run: run.id, kind: run.kind, revision: run.revision, evidence };
-      const intent = previous ?? { key: newKey(), createdAt: new Date().toISOString(), rules, provenance };
+      // A retry shares its run's durable identity. A different run attempting
+      // a genuinely missing block needs its own key, evidence and undo scope.
+      const retry = previous && previous.provenance?.run === run?.id;
+      const intent = retry ? previous : { key: newKey(), createdAt: new Date().toISOString(), rules, provenance };
       const entry = { ...intent, kind: 'creating', baseCommit: commit };
+      delete entry.rejected;
       state.entries[did] = entry;
       await save(did);
       let result;
       try {
         result = await pds.create(did, entry, commit);
       } catch (error) {
-        if (error.xrpcCode === 'InvalidSwap' && !previous) {
-          delete state.entries[did];
+        // A definitive refusal is safe to retry after an unrelated write.
+        // Never erase uncertainty from a previous lost response.
+        if ([401, 403, 429].includes(error.httpStatus) && (!previous || previous.rejected)) {
+          entry.rejected = true;
+          await save(did);
+        } else if (error.xrpcCode === 'InvalidSwap' && !retry) {
+          if (previous) state.entries[did] = previous;
+          else delete state.entries[did];
           await save(did);
         }
         throw error;

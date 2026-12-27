@@ -1,0 +1,93 @@
+// Fixed behavioral regressions from the audit. Each must fail the intended
+// test in a disposable copy. Broken setup, syntax errors and timeouts are errors.
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+
+const host = 'hosted/app.test.mjs';
+const recovery = 'testing/recovery.test.mjs';
+const browsers = 'testing/browsers.mjs';
+const cases = [
+  ['popup-action', 'extension/popup.js', "'release', 'Release this owned block", "'keep', 'Release this owned block",
+    browsers, 'chromium dashboard'],
+  ['dashboard-pairing', 'dashboard/app.js', "{ action: 'pair', label:", "{ action: 'disabled', label:",
+    browsers, 'chromium dashboard'],
+  ['scheduled-recovery', 'hosted/scheduler.mjs', 'setInterval(recover, 5000)', 'undefined',
+    'hosted/scheduler.test.mjs', 'startup, recurring recovery'],
+  ['daemon-protection', 'reconcile.mjs', 'prune && !independent', 'prune', host, 'submission tokens authorize'],
+  ['history-following-page', 'history.mjs', 'total - through + changes.start', 'changes.start',
+    'testing/state.property.test.mjs', 'history pages cover'],
+  ['unapproved-job', 'state.mjs', "WHERE json_extract(p.value, '$.runId') IS NOT NULL", 'WHERE 1=1',
+    host, 'the due queue drains'],
+  ['incomplete-review', 'hosted/extensions.mjs', 'rows.slice(range.start, range.end)', 'rows.slice(0, range.end - range.start)',
+    host, 'extension review pages'],
+  ['held-recheck', 'review.mjs', "new Set(events.filter(event => event.action === 'blocked').map(event => event.did))",
+    'new Set()', 'cli.test.mjs', 'Block once resumes'],
+  ['sync-disabled', 'imports.mjs', '(scheduled && !enabled.has(source.list))', 'false',
+    recovery, 'automatic checks skip disabled'],
+  ['scope-filter', 'imports.mjs', "exceptions: action === 'mirror' ? [...exceptions] : skipped", 'exceptions: skipped',
+    'cli.test.mjs', 'import inspection is frozen'],
+  ['self-exclusion', 'pds.mjs', 'new Set([config.accountDid, ...config.allow])', 'new Set(config.allow)',
+    'cli.test.mjs', 'one-time approval uses'],
+  ['list-overlap', 'commands.mjs', 'current.size > 1 || ', 'false || ', recovery, 'undo preserves a block shared'],
+  ['multi-job', 'commands.mjs', 'for (const preview of jobs.reverse())', 'for (const preview of jobs.reverse().slice(0, 1))',
+    host, 'the due queue drains'],
+  ['retry-floor', 'batches.mjs', 'Math.max(error.retryAfter ?? 0,', 'Math.max(0,',
+    'testing/lists.property.test.mjs', 'job delays persist'],
+  ['trim-post-preview', 'hosted/extensions.mjs', 'allow: policy.allow, lists: [], rules:', 'allow: [], lists: [], rules:',
+    host, 'extension manages individual'],
+  ['release-intent', 'review.mjs', "if (entry?.kind !== 'creating') return plan;", 'if (true) return plan;',
+    recovery, 'Release survives recovery after interruption before'],
+  ['wrong-owner', 'reconcile.mjs', 'previous && previous.provenance?.run === run?.id', 'previous',
+    recovery, 'the daemon receives credit'],
+  ['overlapping-retries', 'commands.mjs', 'if (automatic) {', 'if (false) {',
+    recovery, 'overlapping batches respect'],
+  ['retry-bypass', 'commands.mjs', '!reserved.has(row.did)', 'true',
+    recovery, 'standalone tick respects'],
+];
+
+const cwd = await mkdtemp(join(tmpdir(), 'automod-mutations-'));
+function passes(file, name) {
+  const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--test-name-pattern', name, file], {
+    cwd, encoding: 'utf8', timeout: 90000, env: { ...process.env, FC_SEED: '27122026', FC_PATH: '', FC_RUNS: '80' },
+  });
+  if (result.error) throw result.error;
+  const match = result.stdout.split('\n').find(line => /^(not )?ok \d+ - /.test(line) && line.includes(name));
+  if (!match || match.includes('# SKIP') || result.status !== Number(match.startsWith('not ok')) ||
+      /testTimeoutFailure|cancelledByParent/.test(result.stdout)) {
+    throw new Error('Invalid test run for ' + name + '\n' + result.stdout + result.stderr);
+  }
+  return result.status === 0;
+}
+
+try {
+  const paths = execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean);
+  for (const path of paths) {
+    await mkdir(dirname(join(cwd, path)), { recursive: true });
+    await copyFile(path, join(cwd, path));
+  }
+  await symlink(resolve('node_modules'), join(cwd, 'node_modules'), 'dir');
+  const verified = new Set();
+  const survived = [];
+  for (const [label, source, before, after, file, name] of cases) {
+    const path = join(cwd, source);
+    const original = await readFile(path, 'utf8');
+    assert.equal(original.split(before).length, 2, 'Update stale or ambiguous mutation ' + label);
+    if (!verified.has(name)) {
+      assert.ok(passes(file, name), 'Baseline failed for ' + name);
+      verified.add(name);
+    }
+    await writeFile(path, original.replace(before, after));
+    execFileSync(process.execPath, ['--check', path]);
+    const missed = passes(file, name);
+    await writeFile(path, original);
+    if (missed) survived.push(label);
+    console.log(missed ? 'MISSED' : 'Caught', label);
+  }
+  console.log('Caught ' + (cases.length - survived.length) + ' of ' + cases.length + ' targeted mutations.');
+  assert.deepEqual(survived, []);
+} finally {
+  await rm(cwd, { force: true, recursive: true });
+}

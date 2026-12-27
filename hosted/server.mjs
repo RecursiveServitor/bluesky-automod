@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { bodyOf, RequestError, send } from '../dashboard/http.mjs';
 import { migrateHostedAccounts } from '../migration.mjs';
+import { startScheduler } from './scheduler.mjs';
 import { createHostedApp } from './app.mjs';
 import { createOAuth } from './oauth.mjs';
 import { openStore, privateDirectory } from './store.mjs';
@@ -66,37 +67,21 @@ async function main() {
     }
   });
   const web = createServer(app.web);
-  let currentTick;
-  let timer;
-  let recoveryTimer;
-  const recoveries = new Set();
+  let stopScheduler;
   try {
     const ready = Promise.all([once(web, 'listening'), once(control, 'listening')]);
     web.listen(port, '127.0.0.1');
     control.listen(socket);
     await ready;
     await chmod(socket, 0o600);
-    function recover() {
-      const recovery = app.recover().catch(() => console.error('Batch recovery failed.'))
-        .finally(() => recoveries.delete(recovery));
-      recoveries.add(recovery);
-    }
-    recover();
-    recoveryTimer = setInterval(recover, 5000);
-    timer = setInterval(() => {
-      if (currentTick) return;
-      currentTick = app.tick().catch(() => console.error('Scheduled run management failed.'))
-        .finally(() => { currentTick = undefined; });
-    }, interval * 1000);
+    stopScheduler = startScheduler(app, interval);
     console.log('Hosted Bluesky automod for ' + url.origin + ' listening on 127.0.0.1:' + web.address().port);
     await new Promise(resolve => {
       process.once('SIGINT', resolve);
       process.once('SIGTERM', resolve);
     });
   } finally {
-    clearInterval(timer);
-    clearInterval(recoveryTimer);
-    await Promise.all([new Promise(resolve => web.close(resolve)), new Promise(resolve => control.close(resolve)), currentTick, ...recoveries]);
+    await Promise.all([new Promise(resolve => web.close(resolve)), new Promise(resolve => control.close(resolve)), stopScheduler?.()]);
     await oauth.close();
     store.close();
   }
