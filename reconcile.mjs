@@ -115,7 +115,7 @@ export function reconcile(pds, state, snapshot, desired, prune, releaseDid) {
   return plan;
 }
 
-export async function execute(pds, state, snapshot, plan, save) {
+export async function execute(pds, state, snapshot, plan, save, emit = value => console.log(JSON.stringify(value))) {
   let commit = snapshot.commit;
   for (const { action, did, rules, mode } of plan) {
     if (action === 'create') {
@@ -137,7 +137,7 @@ export async function execute(pds, state, snapshot, plan, save) {
       state.entries[did] = trackBlock(pds, state, did, entry, result.cid);
       commit = result.commit;
       await save();
-      console.log(JSON.stringify({ applied: 'create', did }));
+      emit({ applied: 'create', did });
     } else if (action === 'delete') {
       const previous = state.entries[did];
       const entry = { ...previous, kind: 'deleting', deleteMode: mode ?? 'prune' };
@@ -156,7 +156,7 @@ export async function execute(pds, state, snapshot, plan, save) {
       if (remaining) state.entries[did] = remaining;
       else delete state.entries[did];
       await save();
-      console.log(JSON.stringify({ applied: mode === 'release' ? 'release' : 'delete', did }));
+      emit({ applied: mode === 'release' ? 'release' : 'delete', did });
     }
   }
 }

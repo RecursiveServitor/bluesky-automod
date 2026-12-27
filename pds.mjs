@@ -40,13 +40,15 @@ export function readConfig(config) {
   return { ...config, pds: pds.origin, allow };
 }
 
-async function xrpc(origin, method, { query, body, token, methodType = body === undefined ? 'GET' : 'POST' } = {}) {
+async function xrpc(origin, method, {
+  query, body, token, fetcher = globalThis.fetch, methodType = body === undefined ? 'GET' : 'POST',
+} = {}) {
   const url = new URL('/xrpc/' + method, origin);
   url.search = new URLSearchParams(query);
   const headers = { accept: 'application/json' };
   if (body !== undefined) headers['content-type'] = 'application/json';
   if (token) headers.authorization = 'Bearer ' + token;
-  const response = await fetch(url, {
+  const response = await fetcher(url, {
     method: methodType,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -77,13 +79,13 @@ export async function resolveAccount(value) {
   return profile.did;
 }
 
-async function* pages(origin, method, query, field) {
+async function* pages(origin, method, query, field, fetcher) {
   const seen = new Set();
   let cursor;
   do {
     const params = { ...query, limit: 100 };
     if (cursor) params.cursor = cursor;
-    const result = await xrpc(origin, method, { query: params });
+    const result = await xrpc(origin, method, { query: params, fetcher });
     if (!Array.isArray(result[field])) throw new Error('Invalid response from ' + method);
     yield* result[field];
     cursor = result.cursor;
@@ -129,29 +131,36 @@ async function likes(uri) {
 }
 
 export class Pds {
-  constructor(config) {
+  constructor(config, { readFetch, resolveOrigin, openOAuthSession } = {}) {
     this.origin = config.pds;
     this.account = config.accountDid;
     this.identifier = config.handle ?? config.accountDid;
+    this.readFetch = readFetch;
+    this.resolveOrigin = resolveOrigin;
+    this.openOAuthSession = openOAuthSession;
   }
 
   uri(key) {
     return 'at://' + this.account + '/' + blockCollection + '/' + key;
   }
 
-  async head() {
-    const result = await xrpc(this.origin, 'com.atproto.sync.getLatestCommit', { query: { did: this.account } });
+  async head(origin = this.origin) {
+    const result = await xrpc(origin, 'com.atproto.sync.getLatestCommit', {
+      query: { did: this.account }, fetcher: this.readFetch,
+    });
     return contentId(result.cid);
   }
 
   async snapshot() {
+    const origin = this.resolveOrigin ? await this.resolveOrigin() : this.origin;
+    this.snapshotOrigin = origin;
     const prefix = this.uri('');
     for (let attempt = 0; attempt < 3; attempt++) {
-      const commit = await this.head();
+      const commit = await this.head(origin);
       const records = new Map();
       const subjects = new Set();
       const query = { repo: this.account, collection: blockCollection };
-      for await (const record of pages(this.origin, 'com.atproto.repo.listRecords', query, 'records')) {
+      for await (const record of pages(origin, 'com.atproto.repo.listRecords', query, 'records', this.readFetch)) {
         const { uri, value } = record;
         if (typeof uri !== 'string' || !uri.startsWith(prefix) ||
             typeof value?.subject !== 'string' || !didPattern.test(value.subject) ||
@@ -161,12 +170,16 @@ export class Pds {
         records.set(uri, { cid: contentId(record.cid), value });
         subjects.add(value.subject);
       }
-      if (commit === await this.head()) return { commit, records, subjects };
+      if (commit === await this.head(origin)) return { commit, records, subjects };
     }
     throw new Error('The account changed during all three inventory reads. Try again.');
   }
 
   async login(password) {
+    if (this.openOAuthSession) {
+      this.oauthSession = await this.openOAuthSession(this.snapshotOrigin);
+      return;
+    }
     if (!password) throw new Error('Set BSKY_AUTOMOD_APP_PASSWORD to an app password to apply changes.');
     const response = await xrpc(this.origin, 'com.atproto.server.createSession', {
       body: { identifier: this.identifier, password },
@@ -184,6 +197,13 @@ export class Pds {
   }
 
   async write(method, body) {
+    const input = { repo: this.account, collection: blockCollection, ...body };
+    if (this.oauthSession) {
+      return xrpc(this.snapshotOrigin, 'com.atproto.repo.' + method, {
+        body: input,
+        fetcher: (url, init) => this.oauthSession.fetchHandler(url.href, init),
+      });
+    }
     if (Date.now() - this.sessionTime > 60_000) {
       this.acceptSession(await xrpc(this.origin, 'com.atproto.server.refreshSession', {
         methodType: 'POST',
@@ -191,7 +211,7 @@ export class Pds {
       }));
     }
     return xrpc(this.origin, 'com.atproto.repo.' + method, {
-      body: { repo: this.account, collection: blockCollection, ...body },
+      body: input,
       token: this.session.accessJwt,
     });
   }

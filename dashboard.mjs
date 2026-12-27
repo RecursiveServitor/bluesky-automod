@@ -1,42 +1,15 @@
 import { execFile } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { didPattern } from './pds.mjs';
+import { api, bodyOf, RequestError, responseHeaders, send, serveAsset } from './dashboard/http.mjs';
 
 const launcher = fileURLToPath(new URL('./automod', import.meta.url));
 const hostPattern = /^(127\.0\.0\.1|localhost)(:\d+)?$/i;
-const assets = {
-  '/': ['index.html', 'text/html; charset=utf-8'],
-  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
-  '/style.css': ['style.css', 'text/css; charset=utf-8'],
-};
-
-class RequestError extends Error {
-  constructor(status, message) {
-    super(message);
-    this.status = status;
-  }
-}
-
 function digest(value) {
   return createHash('sha256').update(value).digest();
-}
-
-function responseHeaders(response) {
-  response.setHeader('Cache-Control', 'no-store');
-  response.setHeader('X-Content-Type-Options', 'nosniff');
-  response.setHeader('Referrer-Policy', 'no-referrer');
-  response.setHeader('Content-Security-Policy',
-    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
-}
-
-function send(response, status, value) {
-  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-  response.end(JSON.stringify(value));
 }
 
 function runCli(config, args, input) {
@@ -60,53 +33,6 @@ function runCli(config, args, input) {
     child.stdin.on('error', () => {});
     child.stdin.end(input === undefined ? undefined : JSON.stringify(input));
   });
-}
-
-async function bodyOf(request) {
-  if (request.headers['content-type']?.split(';')[0] !== 'application/json') {
-    throw new RequestError(415, 'Expected a JSON body.');
-  }
-  let size = 0;
-  const chunks = [];
-  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
-    size += chunk.length;
-    if (size > 1024 * 1024) {
-      request.resume();
-      throw new RequestError(413, 'The request is too large.');
-    }
-    chunks.push(chunk);
-  }
-  try {
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    if (body && typeof body === 'object' && !Array.isArray(body)) return body;
-  } catch {
-    // Reply with the same error for malformed JSON and other unsupported bodies.
-  }
-  throw new RequestError(400, 'Expected a JSON object.');
-}
-
-async function api(config, method, url, body) {
-  const path = url.pathname;
-  if (method === 'GET') {
-    if (path === '/api/rules') return (await runCli(config, ['rules', 'show']))[0];
-    if (path === '/api/history') {
-      const did = url.searchParams.get('did');
-      if (did !== null && !didPattern.test(did)) throw new RequestError(400, 'Enter a valid account DID.');
-      return (await runCli(config, did ? ['history', did] : ['history']))[0];
-    }
-  } else if (method === 'POST') {
-    if (path === '/api/rules/preview') return (await runCli(config, ['rules', 'preview', '-'], body))[0];
-    if (path === '/api/rules/save') return (await runCli(config, ['rules', 'save', '-'], body))[0];
-    if (path === '/api/plan') return runCli(config, body.prune === true ? ['plan', '--prune'] : ['plan']);
-    if (path === '/api/apply') return runCli(config, ['apply']);
-    if (path === '/api/pause') return (await runCli(config, ['pause']))[0];
-    if (path === '/api/unpause') return (await runCli(config, ['unpause']))[0];
-    if (['/api/keep', '/api/release', '/api/resume'].includes(path)) {
-      if (typeof body.did !== 'string' || !didPattern.test(body.did)) throw new RequestError(400, 'Enter a valid account DID.');
-      return runCli(config, [path.slice('/api/'.length), body.did]);
-    }
-  }
-  throw new RequestError(404, 'No such dashboard endpoint.');
 }
 
 async function main() {
@@ -150,16 +76,15 @@ async function main() {
           throw new RequestError(403, 'Dashboard writes require a same-origin request.');
         }
       }
-      const asset = request.method === 'GET' && Object.hasOwn(assets, url.pathname) && assets[url.pathname];
-      if (asset) {
-        const [file, type] = asset;
-        const contents = await readFile(new URL('./dashboard/' + file, import.meta.url));
-        response.writeHead(200, { 'Content-Type': type });
-        response.end(contents);
-        return;
+      if (request.method === 'GET') {
+        if (url.pathname === '/api/session') {
+          send(response, 200, { hosted: false });
+          return;
+        }
+        if (await serveAsset(response, url.pathname)) return;
       }
       const body = request.method === 'POST' ? await bodyOf(request) : undefined;
-      send(response, 200, await api(config, request.method, url, body));
+      send(response, 200, await api((args, input) => runCli(config, args, input), request.method, url, body));
     } catch (error) {
       if (!response.destroyed) {
         send(response, error.status ?? 500, { error: error.status ? error.message : 'Dashboard request failed.' });

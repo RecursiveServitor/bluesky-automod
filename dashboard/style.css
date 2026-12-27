@@ -83,6 +83,15 @@ textarea::placeholder, input::placeholder { color: #626f84; }
 .editor-footer { margin-top: 1rem; color: var(--muted); font-size: .88rem; }
 .notice { padding: .65rem .85rem; margin-bottom: 1.2rem; background: var(--soft); color: var(--accent-dark); border-radius: .45rem; }
 .notice.error { background: #ffeaeb; color: var(--alert); }
+.hosted-controls {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: .55rem; margin-bottom: 1.15rem; color: var(--muted); font-size: .88rem;
+}
+.login-frame { max-width: 32rem; margin-top: clamp(2rem, 9vh, 6rem); }
+.login-panel { padding: clamp(1.05rem, 4vw, 2rem); }
+.login-panel form { display: grid; gap: .9rem; margin-top: 1rem; }
+.login-panel .notice { margin-top: .9rem; margin-bottom: 0; }
+.login-panel .button { justify-self: start; }
 .empty { padding-block: .85rem; color: var(--muted); font-size: .93rem; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; text-align: left; font-size: .9rem; }

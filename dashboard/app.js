@@ -17,17 +17,19 @@ let baseline;
 let history;
 let busy = false;
 
-async function api(path, body) {
+async function request(path, body) {
   const options = body === undefined ? {} : {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Automod-Request': '1' },
     body: JSON.stringify(body),
   };
-  const response = await fetch('/api/' + path, options);
+  const response = await fetch(path, options);
   const data = await response.json();
   if (!response.ok) throw new Error(data.error);
   return data;
 }
+
+const api = (path, body) => request('/api/' + path, body);
 
 function notify(message, error = false) {
   const notice = $('notice');
@@ -170,6 +172,15 @@ async function refreshHistory() {
   showHistory(await api('history'));
 }
 
+async function refreshConnection() {
+  const session = await api('session');
+  if (!session.hosted) return;
+  $('hosted-controls').hidden = false;
+  $('connection').textContent = session.authorized ? 'Block automation connected' : 'Block automation disconnected';
+  $('connect').hidden = session.authorized;
+  $('disconnect').hidden = !session.authorized;
+}
+
 function showPlan(title, rows) {
   $('result-title').textContent = title;
   $('result-summary').textContent = rows.length === 0 ? 'No matching changes.' :
@@ -256,8 +267,27 @@ $('apply').addEventListener('click', () => task(async () => {
   notify(created ? 'Check complete. New blocks: ' + created + '.' : 'Check complete. No new blocks.');
 }, 'Checking saved rules…'));
 
+$('connect').addEventListener('click', () => task(async () => {
+  const { url } = await request('/auth/grant', {});
+  window.location.assign(url);
+}, 'Opening Bluesky authorization…'));
+$('disconnect').addEventListener('click', () => task(async () => {
+  const result = await request('/auth/disconnect', {});
+  await refreshConnection();
+  notify(result.revocationConfirmed ? 'Block automation disconnected.' :
+    'Block automation disconnected here. Bluesky could not confirm revocation.');
+}));
+$('sign-out').addEventListener('click', () => task(async () => {
+  await request('/auth/logout', {});
+  window.location.assign('/');
+}));
+
 task(async () => {
+  await refreshConnection();
   loadRules(await api('rules'));
   await refreshHistory();
-  notify('');
+  const status = new URLSearchParams(location.search).get('auth');
+  if (status) window.history.replaceState(null, '', '/');
+  if (status === 'failed') notify('Bluesky authorization could not be completed. Try again.', true);
+  else notify(status === 'connected' ? 'Block automation connected.' : '');
 }, 'Loading dashboard…');

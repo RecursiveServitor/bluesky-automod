@@ -87,3 +87,33 @@ Block history records new owned blocks, existing blocks observed by a run, holds
 For CLI rule editing, start with `./automod rules show > draft.json` in a private directory and preserve the draft's `revision` field. Both rule write commands also accept `-` to read JSON from standard input.
 
 Point an external timer at `./automod --config /path/to/rules.json tick` for scheduled add-only runs. The dashboard pause control applies to `tick`. An explicit `apply` still runs while paused.
+
+## Hosted dashboard for multiple users
+
+Hosted mode serves one invite-only dashboard for multiple Bluesky accounts. It uses AT Protocol OAuth for sign-in and keeps the browser session separate from the authorization used for scheduled work. Users can inspect and edit rules after signing in. **Enable automation** requests only permission to create and delete their individual block records. Signing out ends the browser session. **Disconnect automation** stops scheduled writes and asks Bluesky to revoke the grant.
+
+On Linux with Node.js 22.13 or newer, install the locked production dependencies, then run one hosted process behind an HTTPS reverse proxy.
+
+```bash
+npm ci --omit=dev
+export BSKY_AUTOMOD_HOST_DIR=/path/to/private/automod-state
+./automod host --origin https://automod.example.net --port 8787
+```
+
+Set `--origin` to the actual public HTTPS origin. Forward it to `127.0.0.1:8787`, preserving the public `Host` header. The public origin serves the OAuth metadata and signing keys at `/oauth/client.json` and `/oauth/jwks.json`. The provider returns the browser to `/oauth/callback`. Keep OAuth callback query strings out of proxy logs.
+
+Use a separate terminal as the same Linux service user with the same `BSKY_AUTOMOD_HOST_DIR` to invite accounts by DID and run operator commands.
+
+```bash
+./automod remote invite did:plc:example
+./automod remote did:plc:example connection
+./automod remote did:plc:example history
+./automod remote did:plc:example rules show
+./automod remote did:plc:example plan
+```
+
+After an invited account signs in once, its rules, preview, apply, pause, unpause, keep, release, and resume commands are available through that same CLI. Rule drafts use the same format as in single-account mode. The operator socket is local to the service user. The web session determines the account for every dashboard request. The hosted operator explicitly selects an account on the CLI.
+
+The host checks connected, unpaused accounts every 15 minutes by default. Change the interval with `--interval-seconds`. Scheduled checks only add blocks. To suspend a user's access and disconnect their automation, use `./automod remote uninvite DID`. Existing Bluesky blocks and their local history are retained.
+
+The hosted state directory holds the service signing key, OAuth grants, browser session records, and per-account rules and block history. Use a persistent directory owned by the service user with mode `0700` and treat its backups as credentials.

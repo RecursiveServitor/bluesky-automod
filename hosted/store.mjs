@@ -1,0 +1,125 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { lstat, mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+export const sessionSeconds = 7 * 24 * 60 * 60;
+export const flowSeconds = 10 * 60;
+const now = () => Math.floor(Date.now() / 1000);
+const token = () => randomBytes(32).toString('base64url');
+export const digest = value => createHash('sha256').update(value).digest('hex');
+
+function tokenId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value) ? digest(value) : '';
+}
+
+export async function privateDirectory(path) {
+  await mkdir(path, { mode: 0o700, recursive: true });
+  const stat = await lstat(path);
+  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o077)) {
+    throw new Error('The hosted state directory must be owned by this user and accessible only to them.');
+  }
+}
+
+export function openStore(directory) {
+  const db = new DatabaseSync(join(directory, 'host.sqlite3'));
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS invites (did TEXT PRIMARY KEY NOT NULL);
+    CREATE TABLE IF NOT EXISTS browser_sessions (
+      id TEXT PRIMARY KEY NOT NULL, did TEXT NOT NULL, expires INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS flows (
+      id TEXT PRIMARY KEY NOT NULL, did TEXT NOT NULL, mode TEXT NOT NULL,
+      browser_id TEXT, expires INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS oauth (
+      space TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, expires INTEGER,
+      PRIMARY KEY (space, key)
+    );
+  `);
+  const query = sql => db.prepare(sql);
+  const statement = {
+    admitted: query('SELECT did FROM invites WHERE did = ?'),
+    invite: query('INSERT OR IGNORE INTO invites (did) VALUES (?)'),
+    uninvite: query('DELETE FROM invites WHERE did = ?'),
+    startBrowser: query('INSERT INTO browser_sessions (id, did, expires) VALUES (?, ?, ?)'),
+    browser: query(`SELECT s.id, s.did FROM browser_sessions s JOIN invites i ON i.did = s.did
+      WHERE s.id = ? AND s.expires > ?`),
+    removeBrowser: query('DELETE FROM browser_sessions WHERE id = ?'),
+    removeBrowsers: query('DELETE FROM browser_sessions WHERE did = ?'),
+    startFlow: query('INSERT INTO flows (id, did, mode, browser_id, expires) VALUES (?, ?, ?, ?, ?)'),
+    claimFlow: query(`DELETE FROM flows WHERE id = ? AND expires > ?
+      RETURNING id, did, mode, browser_id`),
+    removeFlow: query('DELETE FROM flows WHERE id = ?'),
+    removeFlows: query('DELETE FROM flows WHERE did = ?'),
+    countFlows: query('SELECT count(*) AS total FROM flows'),
+    get: query('SELECT value FROM oauth WHERE space = ? AND key = ? AND (expires IS NULL OR expires > ?)'),
+    set: query(`INSERT INTO oauth (space, key, value, expires) VALUES (?, ?, ?, ?)
+      ON CONFLICT (space, key) DO UPDATE SET value = excluded.value, expires = excluded.expires`),
+    del: query('DELETE FROM oauth WHERE space = ? AND key = ?'),
+    clear: query('DELETE FROM oauth WHERE space = ?'),
+    enabled: query("SELECT i.did FROM invites i JOIN oauth o ON o.space = 'grants' AND o.key = i.did ORDER BY i.did"),
+    pruneBrowsers: query('DELETE FROM browser_sessions WHERE expires <= ?'),
+    pruneFlows: query('DELETE FROM flows WHERE expires <= ?'),
+    pruneOauth: query('DELETE FROM oauth WHERE expires <= ?'),
+  };
+
+  function prune() {
+    const time = now();
+    statement.pruneBrowsers.run(time);
+    statement.pruneFlows.run(time);
+    statement.pruneOauth.run(time);
+  }
+
+  return {
+    close: () => db.close(),
+    admitted: did => !!statement.admitted.get(did),
+    invite: did => statement.invite.run(did),
+    uninvite(did) {
+      statement.uninvite.run(did);
+      statement.removeBrowsers.run(did);
+      statement.removeFlows.run(did);
+    },
+    enabled: () => statement.enabled.all().map(row => row.did),
+    browser: value => statement.browser.get(tokenId(value), now()),
+    startBrowser(did) {
+      const value = token();
+      statement.startBrowser.run(tokenId(value), did, now() + sessionSeconds);
+      return value;
+    },
+    endBrowser: value => statement.removeBrowser.run(tokenId(value)),
+    startFlow(did, mode, browserId) {
+      prune();
+      if (statement.countFlows.get().total >= 100) return undefined;
+      const value = token();
+      const id = tokenId(value);
+      statement.startFlow.run(id, did, mode, browserId ?? null, now() + flowSeconds);
+      return { value, id };
+    },
+    claimFlow: value => statement.claimFlow.get(tokenId(value), now()),
+    endFlow(value) {
+      const id = tokenId(value);
+      statement.removeFlow.run(id);
+      statement.clear.run('flow:' + id);
+    },
+    prune,
+    values(space, ttl = null) {
+      return {
+        async get(key) {
+          const row = statement.get.get(space, key, now());
+          return row ? JSON.parse(row.value) : undefined;
+        },
+        async set(key, value) {
+          statement.set.run(space, key, JSON.stringify(value), ttl === null ? null : now() + ttl);
+        },
+        async del(key) {
+          statement.del.run(space, key);
+        },
+      };
+    },
+  };
+}
+
+export function accountDirectory(directory, did) {
+  return join(directory, 'accounts', digest(did));
+}

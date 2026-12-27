@@ -3,8 +3,23 @@ set -euo pipefail
 umask 077
 export BSKY_AUTOMOD_STATE_DIR="${BSKY_AUTOMOD_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/bluesky-automod}"
 mkdir -p -m 700 -- "$BSKY_AUTOMOD_STATE_DIR"
-if [[ "${1:-}" == serve ]]; then
-  shift
-  exec node "$(dirname -- "$0")/dashboard.mjs" "$@"
-fi
-exec flock -n -E 75 "$BSKY_AUTOMOD_STATE_DIR/lock" node "$(dirname -- "$0")/cli.mjs" "$@"
+automod_root=$(dirname -- "$0")
+export BSKY_AUTOMOD_HOST_DIR="${BSKY_AUTOMOD_HOST_DIR:-$BSKY_AUTOMOD_STATE_DIR/hosted}"
+case "${1:-}" in
+  serve)
+    shift
+    exec node "$automod_root/dashboard.mjs" "$@"
+    ;;
+  host)
+    shift
+    mkdir -p -m 700 -- "$BSKY_AUTOMOD_HOST_DIR"
+    exec flock -n -F -E 75 "$BSKY_AUTOMOD_HOST_DIR/host.lock" node "$automod_root/hosted/server.mjs" "$@"
+    ;;
+  remote)
+    shift
+    exec node "$automod_root/hosted/remote.mjs" "$@"
+    ;;
+  *)
+    exec flock -n -E 75 "$BSKY_AUTOMOD_STATE_DIR/lock" node "$automod_root/cli.mjs" "$@"
+    ;;
+esac

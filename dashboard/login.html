@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · Bluesky automod</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/login.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="topbar frame"><h1>Bluesky automod</h1></div>
+  </header>
+  <main class="frame login-frame">
+    <section class="panel login-panel" aria-labelledby="heading">
+      <h2 id="heading">Sign in</h2>
+      <p>This dashboard is invite-only. Sign in with the Bluesky account you were invited with.</p>
+      <form id="login">
+        <label for="account">Bluesky handle or DID</label>
+        <input id="account" name="account" type="text" autocomplete="username" autocapitalize="off"
+          spellcheck="false" placeholder="you.bsky.social" required>
+        <button id="sign-in" type="submit" class="button primary">Sign in with Bluesky</button>
+      </form>
+      <p id="sign-in-status" class="notice error" role="status" hidden></p>
+    </section>
+  </main>
+</body>
+</html>

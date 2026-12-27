@@ -1,3 +1,4 @@
 /rules.json
 /.env
 /.automod-state/
+/node_modules/

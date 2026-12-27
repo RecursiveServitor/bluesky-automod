@@ -1,0 +1,19 @@
+{
+  "name": "bluesky-automod",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "dependencies": {
+    "@atproto-labs/fetch-node": "0.7.0",
+    "@atproto/oauth-client-node": "0.7.0"
+  },
+  "overrides": {
+    "zod": "4.6.7"
+  }
+}
