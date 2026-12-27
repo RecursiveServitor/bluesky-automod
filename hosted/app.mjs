@@ -66,9 +66,9 @@ export function createHostedApp({ origin, directory, store, oauth, findAccount =
     if (!store.admitted(did)) throw new RequestError(403, 'This Bluesky account is not invited.');
   }
 
-  async function disconnect(did) {
+  async function revokeGrant(did, credential) {
     try {
-      await oauth.disconnect(did);
+      if (credential) await oauth.revokeGrant(did, credential);
       return { authorized: false, revocationConfirmed: true };
     } catch {
       return { authorized: false, revocationConfirmed: false };
@@ -79,7 +79,7 @@ export function createHostedApp({ origin, directory, store, oauth, findAccount =
     return withAccount(did, async () => {
       requireInvite(did);
       if (args[0] === 'connection') return [{ authorized: await oauth.hasGrant(did) }];
-      if (args[0] === 'disconnect') return [await disconnect(did)];
+      if (args[0] === 'disconnect') return [await revokeGrant(did, store.takeGrant(did))];
       const path = accountDirectory(directory, did);
       const config = join(path, 'rules.json');
       try {
@@ -241,8 +241,8 @@ export function createHostedApp({ origin, directory, store, oauth, findAccount =
       }
       if (args?.length === 1 && args[0] === 'uninvite') {
         return withAccount(did, async () => {
-          store.uninvite(did);
-          return [{ uninvited: did, ...await disconnect(did) }];
+          const credential = store.uninvite(did);
+          return [{ uninvited: did, ...await revokeGrant(did, credential) }];
         });
       }
       if (!validRemoteArgs(args, draft)) throw new RequestError(400, 'Unsupported hosted command.');

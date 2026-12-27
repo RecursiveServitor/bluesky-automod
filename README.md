@@ -38,7 +38,17 @@ The password and session tokens stay in memory. Preview requires no app password
 
 `likesOf` uses the likes currently visible to the public Bluesky AppView. Cached results may lag, and changes in likes can affect eligibility on the next run. Review the prune preview when using those rules.
 
-Run the ownership and mocked-PDS CLI tests with `node --test`.
+## Tests
+
+Run `npm ci` once to install test dependencies, then `npm test`. The suite covers the CLI and dashboards, the AT Protocol OAuth SDK against a simulated provider, and hosted account, grant, and session isolation.
+
+Run `npm run test:properties` for generated cases covering rules, repository pagination, block ownership, compare-and-swap conflicts, interrupted writes, and authorization. The stateful ownership test compares sequences of rule changes, runs, releases, and manual block edits against a reference model. Set `FC_RUNS` to increase the number of cases per property.
+
+A failure reports a seed and shrink path. Use those values with the failing property's test name to replay only that case.
+
+```bash
+FC_SEED=123 FC_PATH='0:1' node --test --test-name-pattern 'stateful block histories' testing/reconcile.property.test.mjs
+```
 
 ## Private dashboard
 

@@ -5,6 +5,7 @@ import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { runCommand } from '../commands.mjs';
 import { createHostedApp } from './app.mjs';
 import { blockScope, hasBlockGrant, loginScope } from './oauth.mjs';
 import { openStore } from './store.mjs';
@@ -45,8 +46,9 @@ function mockOAuth(store) {
       assert.equal(hasBlockGrant(auth, did), true);
       await grants.set(did, auth);
     },
-    async disconnect(did) {
-      await grants.del(did);
+    async revokeGrant(did, credential) {
+      assert.equal(credential.tokenSet.sub, did);
+      assert.equal(await grants.get(did), undefined);
     },
     async hasGrant(did) {
       return !!await grants.get(did);
@@ -93,11 +95,11 @@ function client(port) {
   const cookies = new Map();
   return {
     cookies,
-    async send(path, { body, expected = 200, site = origin, host = 'automod.example' } = {}) {
+    async send(path, { body, expected = 200, site = origin, host = 'automod.example', writeHeader = true } = {}) {
       const raw = body === undefined ? undefined : JSON.stringify(body);
       const headers = { Host: host, Cookie: [...cookies].map(([key, value]) => key + '=' + value).join('; ') };
       if (raw !== undefined) Object.assign(headers, {
-        Origin: site, 'X-Automod-Request': '1', 'Content-Type': 'application/json',
+        Origin: site, ...(writeHeader ? { 'X-Automod-Request': '1' } : {}), 'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(raw),
       });
       return new Promise((resolve, reject) => {
@@ -146,11 +148,12 @@ test('block authorization accepts only the renewable create-and-delete grant for
   assert.equal(hasBlockGrant({ tokenSet: { sub: alice, scope: blockScope } }, alice), false);
 });
 
-test('hosted accounts have isolated rules, browser sessions, jobs, and OAuth grants', async t => {
+async function fixture(t, options = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'automod-hosted-test-'));
   const store = openStore(directory);
   const oauth = mockOAuth(store);
-  const app = createHostedApp({ origin, directory, store, oauth, findAccount: async did => did });
+  options.configureOAuth?.(oauth);
+  const app = createHostedApp({ origin, directory, store, oauth, findAccount: async did => did, run: options.run });
   const server = createServer(app.web);
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
@@ -159,10 +162,14 @@ test('hosted accounts have isolated rules, browser sessions, jobs, and OAuth gra
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  const port = server.address().port;
-  const a = client(port);
-  const b = client(port);
-  const anonymous = client(port);
+  return { app, oauth, directory, newBrowser: () => client(server.address().port) };
+}
+
+test('hosted accounts have isolated rules, browser sessions, jobs, and OAuth grants', async t => {
+  const { app, oauth, newBrowser } = await fixture(t);
+  const a = newBrowser();
+  const b = newBrowser();
+  const anonymous = newBrowser();
   assert.match((await anonymous.send('/')).text, /Sign in with Bluesky/);
   await anonymous.send('/api/history', { expected: 401 });
   await anonymous.send('/auth/login', { body: { account: outsider }, expected: 403 });
@@ -184,6 +191,7 @@ test('hosted accounts have isolated rules, browser sessions, jobs, and OAuth gra
   const aliceRules = (await a.send('/api/rules')).data;
   const draft = { ...aliceRules, rules: [{ name: 'Private Alice rule', subjects: [target] }] };
   await a.send('/api/rules/save', { body: draft, site: 'https://other.example', expected: 403 });
+  await a.send('/api/rules/save', { body: draft, writeHeader: false, expected: 403 });
   await a.send('/api/rules/save', { body: draft });
   assert.deepEqual((await b.send('/api/rules?owner=' + alice)).data.rules, []);
   assert.equal((await b.send('/api/history?did=' + alice)).data.account, bob);
@@ -213,4 +221,96 @@ test('hosted accounts have isolated rules, browser sessions, jobs, and OAuth gra
   assert.equal(oauth.repositories.get(alice).records.size, 1);
   await app.admin({ did: bob, args: ['uninvite'] });
   await b.send('/api/history', { expected: 401 });
+});
+
+test('automation consent is bound to the exact browser session for the same DID', async t => {
+  const { app, newBrowser } = await fixture(t);
+  const a = newBrowser();
+  const another = newBrowser();
+  await app.admin({ did: alice, args: ['invite'] });
+  await signIn(a, alice);
+  await signIn(another, alice);
+
+  const callback = await begin(a, 'grant', alice);
+  another.cookies.set('__Host-automod-flow', a.cookies.get('__Host-automod-flow'));
+  assert.equal((await another.send(callback, { expected: 303 })).headers.location, '/?auth=failed');
+  assert.equal((await a.send('/api/session')).data.authorized, false);
+  assert.equal((await a.send(callback, { expected: 303 })).headers.location, '/?auth=failed');
+  assert.equal((await a.send(await begin(a, 'grant', alice), { expected: 303 })).headers.location, '/?auth=connected');
+  assert.equal((await another.send('/api/session')).data.authorized, true);
+});
+
+test('a command holds only its own account lock for browser, operator, and scheduler work', { timeout: 10_000 }, async t => {
+  const entered = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const { app, newBrowser } = await fixture(t, { async run(args, options) {
+    if (args[2] === 'plan' && options.expectedAccount === alice) {
+      entered.resolve();
+      await finish.promise;
+    }
+    return runCommand(args, options);
+  } });
+  const a = newBrowser();
+  const b = newBrowser();
+  await app.admin({ did: alice, args: ['invite'] });
+  await app.admin({ did: bob, args: ['invite'] });
+  await signIn(a, alice);
+  await signIn(b, bob);
+  await a.send(await begin(a, 'grant', alice), { expected: 303 });
+  await b.send(await begin(b, 'grant', bob), { expected: 303 });
+  const outstanding = a.send('/api/plan', { body: {} });
+  try {
+    await Promise.race([entered.promise, outstanding.then(() => assert.fail('The held command returned early.'))]);
+    await a.send('/api/history', { expected: 409 });
+    await assert.rejects(app.admin({ did: alice, args: ['pause'] }), /Another command/);
+    assert.equal((await b.send('/api/history')).data.account, bob);
+    await app.tick();
+    assert.equal((await b.send('/api/history')).data.lastRun.kind, 'tick');
+    assert.deepEqual(await app.admin({ did: bob, args: ['pause'] }), [{ paused: true }]);
+  } finally {
+    finish.resolve();
+    await outstanding;
+  }
+  assert.equal((await a.send('/api/history')).data.paused, false);
+  assert.equal((await a.send('/api/history')).data.lastRun, undefined);
+  assert.equal((await b.send('/api/history')).data.paused, true);
+});
+
+test('removing an invitation withdraws local authority before a failing remote revocation', { timeout: 10_000 }, async t => {
+  const entered = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const { app, directory, newBrowser } = await fixture(t, {
+    configureOAuth(oauth) {
+      oauth.revokeGrant = async (did, credential) => {
+        entered.resolve({ did, credential });
+        await finish.promise;
+        throw new Error('test provider is unavailable');
+      };
+    },
+  });
+  const browser = newBrowser();
+  await app.admin({ did: alice, args: ['invite'] });
+  await signIn(browser, alice);
+  await browser.send(await begin(browser, 'grant', alice), { expected: 303 });
+  const withdrawal = app.admin({ did: alice, args: ['uninvite'] });
+  try {
+    const detached = await Promise.race([entered.promise, withdrawal.then(() => assert.fail('Revocation returned early.'))]);
+    assert.equal(detached.did, alice);
+    assert.equal(detached.credential.tokenSet.sub, alice);
+    const reopened = openStore(directory);
+    try {
+      assert.equal(reopened.admitted(alice), false);
+      assert.equal(await reopened.values('grants').get(alice), undefined);
+      await app.admin({ did: alice, args: ['invite'] });
+      assert.deepEqual(reopened.enabled(), []);
+      await browser.send('/api/history', { expected: 401 });
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    finish.resolve();
+  }
+  assert.deepEqual(await withdrawal, [{ uninvited: alice, authorized: false, revocationConfirmed: false }]);
+  await signIn(browser, alice);
+  assert.equal((await browser.send('/api/session')).data.authorized, false);
 });

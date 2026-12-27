@@ -120,7 +120,9 @@ test('AT Protocol SDK exchanges a signed-in identity separately from a renewable
   assert.equal(refreshes, 1);
   assert.equal(await oauth.hasGrant(did), true);
 
-  await oauth.disconnect(did);
+  const removed = store.takeGrant(did);
+  assert.equal(await oauth.hasGrant(did), false);
+  await oauth.revokeGrant(did, removed);
   assert.equal(revocations, 1);
   assert.equal(await oauth.hasGrant(did), false);
 });

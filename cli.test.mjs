@@ -41,11 +41,12 @@ function installMock() {
     if (method === 'com.atproto.repo.listRecords') {
       assert.equal(url.searchParams.get('collection'), repo.collection);
       assert.equal(url.searchParams.get('repo'), repo.account);
+      if (repo.failInventory) return respond({ error: 'Unavailable' }, 503);
       return respond({ records: Object.values(repo.records) });
     }
     if (method === 'com.atproto.server.createSession') {
       assert.equal(JSON.parse(options.body).password, 'test-app-password');
-      return respond({ did: repo.account, accessJwt: 'access', refreshJwt: 'refresh' });
+      return respond({ did: repo.sessionDid ?? repo.account, accessJwt: 'access', refreshJwt: 'refresh' });
     }
 
     assert.equal(options.headers.authorization, 'Bearer access');
@@ -127,6 +128,43 @@ test('CLI recovers a lost create response, then prunes only its own record', t =
   assert.deepEqual(plan(run('apply', '--prune')).map(row => row.action ?? row.applied), ['delete', 'delete']);
   const remaining = JSON.parse(readFileSync(repositoryPath, 'utf8'));
   assert.deepEqual(Object.keys(remaining.records), [manualUri]);
+});
+
+test('CLI retains its ownership checkpoint when a repository read fails during pruning', t => {
+  const { repositoryPath, configure, run, manualUri } = fixture(t);
+  configure([{ name: 'Temporary rule', subjects: [automated] }]);
+  plan(run('apply'));
+  const before = plan(run('history'))[0];
+  const repo = JSON.parse(readFileSync(repositoryPath, 'utf8'));
+  repo.failInventory = true;
+  writeFileSync(repositoryPath, JSON.stringify(repo));
+  configure([]);
+  const failure = run('apply', '--prune');
+  assert.equal(failure.status, 1);
+  assert.match(failure.stderr, /listRecords returned HTTP 503/);
+  const failed = plan(run('history'))[0];
+  assert.equal(failed.lastRun.status, 'failed');
+  assert.deepEqual(failed.entries, before.entries);
+  assert.deepEqual(failed.events, before.events);
+  assert.deepEqual(JSON.parse(readFileSync(repositoryPath, 'utf8')), repo);
+
+  delete repo.failInventory;
+  writeFileSync(repositoryPath, JSON.stringify(repo));
+  plan(run('apply', '--prune'));
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(repositoryPath, 'utf8')).records), [manualUri]);
+});
+
+test('CLI refuses a session for another account before staging or creating a block', t => {
+  const { repositoryPath, configure, run, manualUri } = fixture(t, { sessionDid: 'did:plc:other' });
+  configure([{ name: 'Private rule', subjects: [automated] }]);
+  const attempt = run('apply');
+  assert.equal(attempt.status, 1);
+  assert.match(attempt.stderr, /did not return a session for the configured DID/);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(repositoryPath, 'utf8')).records), [manualUri]);
+  const history = plan(run('history'))[0];
+  assert.deepEqual(history.entries, []);
+  assert.deepEqual(history.events, []);
+  assert.equal(history.lastRun.status, 'failed');
 });
 
 test('dashboard and CLI share private rules, scheduled pause, and block history', { timeout: 20_000 }, async t => {

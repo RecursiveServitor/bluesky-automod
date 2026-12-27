@@ -9,12 +9,13 @@ export const blockScope = loginScope + ' ' + blockPermission + '?action=create&a
 
 export function hasBlockGrant(credential, did) {
   const tokens = credential?.tokenSet;
-  if (tokens?.sub !== did || !tokens.refresh_token || typeof tokens.scope !== 'string') return false;
+  if (tokens?.sub !== did || typeof tokens.refresh_token !== 'string' || !tokens.refresh_token ||
+      typeof tokens.scope !== 'string') return false;
   const scopes = new Set(tokens.scope.trim().split(/\s+/));
   if (!scopes.delete(loginScope) || scopes.size !== 1) return false;
   for (const scope of scopes) {
-    const [resource, params] = scope.split('?');
-    if (resource !== blockPermission || !params) return false;
+    const [resource, params, extra] = scope.split('?');
+    if (resource !== blockPermission || !params || extra !== undefined) return false;
     const entries = [...new URLSearchParams(params)];
     return entries.length === 2 && entries.every(([name]) => name === 'action') &&
       new Set(entries.map(([, action]) => action)).size === 2 &&
@@ -129,12 +130,13 @@ export async function createOAuth(origin, store, networkFetch = globalThis.fetch
     async hasGrant(did) {
       return hasBlockGrant(await grants.get(did), did);
     },
-    async disconnect(did) {
-      const oauth = client(temporaryValues(), grants);
+    async revokeGrant(did, credential) {
+      const staged = temporaryValues();
+      await staged.set(did, credential);
+      const oauth = client(temporaryValues(), staged);
       try {
         await oauth.revoke(did);
       } finally {
-        await grants.del(did);
         await oauth[Symbol.asyncDispose]();
       }
     },

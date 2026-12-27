@@ -57,6 +57,7 @@ export function openStore(directory) {
     set: query(`INSERT INTO oauth (space, key, value, expires) VALUES (?, ?, ?, ?)
       ON CONFLICT (space, key) DO UPDATE SET value = excluded.value, expires = excluded.expires`),
     del: query('DELETE FROM oauth WHERE space = ? AND key = ?'),
+    takeGrant: query("DELETE FROM oauth WHERE space = 'grants' AND key = ? RETURNING value"),
     clear: query('DELETE FROM oauth WHERE space = ?'),
     enabled: query("SELECT i.did FROM invites i JOIN oauth o ON o.space = 'grants' AND o.key = i.did ORDER BY i.did"),
     pruneBrowsers: query('DELETE FROM browser_sessions WHERE expires <= ?'),
@@ -71,15 +72,30 @@ export function openStore(directory) {
     statement.pruneOauth.run(time);
   }
 
+  function takeGrant(did) {
+    const row = statement.takeGrant.get(did);
+    return row ? JSON.parse(row.value) : undefined;
+  }
+
   return {
     close: () => db.close(),
     admitted: did => !!statement.admitted.get(did),
     invite: did => statement.invite.run(did),
     uninvite(did) {
-      statement.uninvite.run(did);
-      statement.removeBrowsers.run(did);
-      statement.removeFlows.run(did);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        statement.uninvite.run(did);
+        statement.removeBrowsers.run(did);
+        statement.removeFlows.run(did);
+        const grant = takeGrant(did);
+        db.exec('COMMIT');
+        return grant;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
     },
+    takeGrant,
     enabled: () => statement.enabled.all().map(row => row.did),
     browser: value => statement.browser.get(tokenId(value), now()),
     startBrowser(did) {
