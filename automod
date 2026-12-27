@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+export BSKY_AUTOMOD_STATE_DIR="${BSKY_AUTOMOD_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/bluesky-automod}"
+mkdir -p -m 700 -- "$BSKY_AUTOMOD_STATE_DIR"
+exec flock -n -E 75 "$BSKY_AUTOMOD_STATE_DIR/lock" node "$(dirname -- "$0")/cli.mjs" "$@"

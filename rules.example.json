@@ -1,0 +1,13 @@
+{
+  "accountDid": "did:plc:replace-with-your-did",
+  "handle": "your-handle.bsky.social",
+  "pds": "https://your-account-pds.example",
+  "allow": [],
+  "rules": [
+    {
+      "name": "Personal exclusions",
+      "subjects": [],
+      "likesOf": []
+    }
+  ]
+}
