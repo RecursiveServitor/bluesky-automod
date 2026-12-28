@@ -82,6 +82,7 @@ async function main() {
     });
   } finally {
     await Promise.all([new Promise(resolve => web.close(resolve)), new Promise(resolve => control.close(resolve)), stopScheduler?.()]);
+    await app.drain();
     await oauth.close();
     store.close();
   }

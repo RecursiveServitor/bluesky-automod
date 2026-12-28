@@ -59,6 +59,7 @@ export function mockOAuth(store) {
       if (!await this.hasGrant(did)) throw new Error('Connect Bluesky block automation first.');
       return {
         async fetchHandler(path, init) {
+          await repositories.get(did).beforeWrite?.();
           const body = JSON.parse(init.body);
           assert.equal(body.repo, did);
           const repo = repositories.get(did);

@@ -137,3 +137,59 @@ for (const engine of [chromium, firefox]) {
     assert.deepEqual(errors, []);
   });
 }
+
+for (const engine of [chromium, firefox]) {
+  test(engine.name() + ' tracks background checks across reload, history and unsaved edits', { timeout: 45000 }, async t => {
+    const { origin, repo } = await host(t);
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ ignoreHTTPSErrors: true });
+    page.setDefaultTimeout(9000);
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('response', res => { if (res.status() === 409) errors.push('Conflict on ' + res.url()); });
+    await page.goto(origin);
+    await page.fill('#account', alice);
+    await page.click('#sign-in');
+    await page.click('#connect');
+    await page.locator('#disconnect').waitFor();
+    await page.click('#add-rule');
+    await page.fill('.rule-name', 'Test');
+    await page.fill('.subjects', 'did:plc:a\ndid:plc:b\ndid:plc:c');
+    await page.click('#activate');
+    await page.getByText('Rules saved and activated.').waitFor();
+
+    const second = Promise.withResolvers(), third = Promise.withResolvers();
+    repo.beforeWrite = async () => {
+      if (repo.records.size === 1) await second.promise;
+      if (repo.records.size === 2) await third.promise;
+    };
+    const label = text => page.locator('#last-run').filter({ hasText: text }).waitFor();
+    try {
+      await page.click('#apply');
+      await label('1 of 3 blocked');
+      assert.ok(await page.isDisabled('#apply'));
+      await page.reload();
+      await label('1 of 3 blocked');
+      assert.equal(await page.locator('progress').getAttribute('max'), '3');
+      await page.click('#history-tab');
+      await page.locator('#tracked').getByText('Tool-owned').first().waitFor();
+      second.resolve();
+      await label('2 of 3 blocked');
+      await page.locator('#tracked').getByText('Tool-owned').nth(1).waitFor();
+      assert.equal(await page.locator('progress').getAttribute('value'), '2');
+      await page.click('#rules-tab');
+      await page.fill('.rule-name', 'Unsaved change');
+      third.resolve();
+      await label('complete · 3 blocked');
+      assert.equal(await page.inputValue('.rule-name'), 'Unsaved change');
+      assert.ok(await page.isHidden('#run-progress'));
+      assert.ok(await page.isEnabled('#apply'));
+      assert.equal(repo.records.size, 3);
+      assert.deepEqual(errors, []);
+    } finally {
+      second.resolve();
+      third.resolve();
+    }
+  });
+}

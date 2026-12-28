@@ -48,6 +48,8 @@ const usage = `Usage:
   ./automod serve [--config FILE] [--port PORT]
   ./automod host --origin HTTPS_ORIGIN [--port PORT] [--interval-seconds SECONDS]
   ./automod remote invite|uninvite DID
+  ./automod remote DID progress
+  ./automod remote DID apply --background
   ./automod remote DID extension list
   ./automod remote DID extension pair read|manage LABEL
   ./automod remote DID extension revoke DEVICE_ID
@@ -62,7 +64,7 @@ export async function runCommand(args, {
   expectedAccount,
   accounts,
   signal,
-  workerActive = false,
+  activity,
   submissionRule,
   recoverOnTick = true,
 } = {}) {
@@ -98,7 +100,7 @@ export async function runCommand(args, {
       accounts = accountStore(db);
       await migrateAccount(accounts, stateDir, config);
     }
-    const context = { values, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, workerActive, submissionRule };
+    const context = { values, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, activity, submissionRule };
     if (configPath && (config.lists?.length || accounts.listNames(config.accountDid).length)) {
       const { state, save } = accounts.load(config.accountDid, { includeEntries: false });
       if (!state.activePolicy) {
@@ -142,7 +144,7 @@ function activeConfig(config, state) {
   return state.activePolicy ? readConfig({ ...config, lists: [], ...state.activePolicy }) : config;
 }
 
-async function runAccountCommand({ values, automatic, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, workerActive, submissionRule }) {
+async function runAccountCommand({ values, automatic, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, activity, submissionRule }) {
   const [command, argument, input] = positionals;
   const did = config.accountDid;
   const page = command === 'history' && argument === 'page'
@@ -208,7 +210,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
         emit({ queued: true, runId: run.id, previewId: input, paused: !!state.paused });
         return;
       }
-      await runWithStatus(state, run, save, async () => {
+      await runWithStatus(state, run, save, activity, async () => {
         try {
           const snapshot = await pds.snapshot();
           const plan = reviewedPlan(preview, pds, state, snapshot);
@@ -333,7 +335,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     if (previous) run.id = previous.runId;
     if (key) state.submission = { key, value: { digest, runId: run.id } };
     let receipt;
-    await runWithStatus(state, run, save, async () => {
+    await runWithStatus(state, run, save, activity, async () => {
       const snapshot = await pds.snapshot();
       const plan = submittedPlan(active, dids, pds, state, snapshot, submissionRule);
       if (list) {
@@ -371,9 +373,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
         });
     }
     emit({
-      account: state.account,
-      paused: state.paused ?? false,
-      lastRun: state.lastRun?.status === 'running' && !workerActive ? { ...state.lastRun, status: 'interrupted' } : state.lastRun,
+      ...runStatus(state, activity),
       ...result,
     });
     return;
@@ -449,7 +449,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
   }
 
   const run = startRun(command, activeRevision);
-  await runWithStatus(state, run, save, async () => {
+  await runWithStatus(state, run, save, activity, async () => {
     const { snapshot, plan } = await inspect(active, pds, state, { prune: values.prune, submissions: submissions() });
     // Hosted recovery and policy checks run on separate clocks. Re-read the
     // approved jobs after recovery, including any delays just set by this tick.
@@ -465,13 +465,32 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
   });
 }
 
+// Only a matching live attempt may override the durable running marker.
+export function runStatus(state, activity) {
+  let lastRun = state.lastRun;
+  if (lastRun?.status === 'running') {
+    const current = activity?.run;
+    if (current?.id === lastRun.id && current.startedAt === lastRun.startedAt) {
+      lastRun = structuredClone(current);
+    } else {
+      lastRun = { ...lastRun, status: 'interrupted' };
+      delete lastRun.progress;
+    }
+  }
+  return { account: state.account, paused: state.paused ?? false, lastRun };
+}
+
 function startRun(kind, revision) {
   return { id: randomUUID(), startedAt: new Date().toISOString(), status: 'running', kind, revision };
 }
 
-async function runWithStatus(state, run, save, work) {
+async function runWithStatus(state, run, save, activity, work) {
   state.lastRun = run;
   await save();
+  if (activity) {
+    activity.run = run;
+    activity.started?.({ runId: run.id });
+  }
   try {
     await work();
     run.status = 'complete';
@@ -501,12 +520,20 @@ function validInvocation(args, prune) {
 }
 
 async function applyPlan(pds, state, snapshot, plan, save, emit, run, signal) {
+  if (run) {
+    const total = plan.reduce((n, row) => n + Number(row.action === 'create' || row.action === 'delete'), 0);
+    run.progress = { total, created: 0, removed: 0, includesRemovals: plan.some(row => row.action === 'delete') };
+  }
   for (const item of plan) emit(item);
   await save();
   if (plan.some(({ action }) => action === 'create' || action === 'delete')) {
     signal?.throwIfAborted();
     await pds.login(process.env.BSKY_AUTOMOD_APP_PASSWORD);
-    await execute(pds, state, snapshot, plan, save, emit, run, signal);
+    // execute emits only after the remote operation and its SQLite checkpoint.
+    await execute(pds, state, snapshot, plan, save, event => {
+      if (run) run.progress[event.applied === 'create' ? 'created' : 'removed']++;
+      emit(event);
+    }, run, signal);
   }
 }
 

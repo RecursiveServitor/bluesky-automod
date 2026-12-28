@@ -21,7 +21,9 @@ let profileTimer;
 let tokenConfigured = false;
 let hosted = false;
 let inspected;
-let recoveryTimer;
+let progressTimer;
+let latestRun;
+let polling = false;
 const handles = new Map();
 
 async function request(path, body) {
@@ -60,6 +62,7 @@ async function task(work, message = 'Working…') {
   } finally {
     busy = false;
     for (const button of buttons) button.disabled = false;
+    $('apply').disabled = latestRun?.status === 'running';
     for (const field of fields) field.readOnly = false;
     scheduleProfiles();
   }
@@ -418,42 +421,95 @@ function showBatches(batches) {
     details.append(summary, element('p', error), pages, list, controls);
     return details;
   }));
-  clearTimeout(recoveryTimer);
-  if (hosted && !history.paused && !$('disconnect').hidden && batches.some(batch => !batch.suspended)) {
-    recoveryTimer = setTimeout(pollBatches, 5000);
-  }
 }
 
-async function pollBatches() {
+function showProgress({ paused, lastRun }) {
+  latestRun = lastRun;
+  $('schedule').textContent = paused ? 'Automation paused' : 'Automation unpaused';
+  $('pause').textContent = paused ? 'Unpause automation' : 'Pause automation';
+  const running = lastRun?.status === 'running';
+  $('apply').disabled = busy || running;
+  const bar = $('run-progress');
+  const progress = lastRun?.progress;
+  bar.hidden = !running;
+  const name = { apply: 'Active rules', tick: 'Scheduled check', once: 'One-time batch', submit: 'Submission' }[lastRun?.kind] ?? 'Check';
+  let label = '';
+  if (running) {
+    if (progress?.total) {
+      const { total, created, removed, includesRemovals } = progress;
+      bar.max = total;
+      bar.value = created + removed;
+      label = name + ' · ' + (created + removed) + ' of ' + total +
+        (includesRemovals ? ' changes · ' + created + ' blocked · ' + removed + ' removed' : ' blocked');
+    } else {
+      bar.removeAttribute('value');
+      label = name + ' · Checking accounts…';
+    }
+  } else if (lastRun) {
+    const result = lastRun.status === 'review' ? 'was deferred' : lastRun.status;
+    label = name + ' ' + result;
+    if (progress) {
+      label += ' · ' + progress.created + ' blocked';
+      if (progress.removed) label += ' · ' + progress.removed + ' removed';
+    }
+    label += ' · ' + formatTime(lastRun.finishedAt ?? lastRun.startedAt);
+  }
+  if ($('last-run').textContent !== label) $('last-run').textContent = label;
+  $('run-error').textContent = lastRun?.error ?? '';
+  $('run-error').hidden = !lastRun?.error;
+  $('progress-warning').hidden = true;
+}
+
+function scheduleProgress(immediate = false) {
+  clearTimeout(progressTimer);
+  if (!hosted || !history || polling || document.hidden) return;
+  const pending = history.interruptedBatches.some(batch => !batch.suspended);
+  const delay = latestRun?.status === 'running' ? 1500 : pending ? 5000 : 10000;
+  progressTimer = setTimeout(pollProgress, immediate ? 0 : delay);
+}
+
+document.addEventListener('visibilitychange', () => scheduleProgress(true));
+
+async function pollProgress() {
   const previous = history;
-  if (!busy && !document.hidden) {
-    try {
+  polling = true;
+  try {
+    const status = await api('progress');
+    if (history !== previous || status.account !== previous.account) return;
+    showProgress(status);
+    // Keep filters, pagination, editor input and focused history controls intact.
+    // Avoid reloading the full page of events on every progress update.
+    const running = status.lastRun?.status === 'running';
+    const changed = status.lastRun?.id !== previous.lastRun?.id ||
+      status.lastRun?.status !== previous.lastRun?.status || status.paused !== previous.paused;
+    const pending = previous.interruptedBatches.some(batch => !batch.suspended) && !status.paused;
+    const viewing = !$('history-view').hidden && !$('history-view').contains(document.activeElement);
+    if (!busy && (changed || (running && viewing) || (!running && pending))) {
       const next = await api('history/page', historyQuery());
-      if (history !== previous) return;
-      if (!busy && JSON.stringify(next) !== JSON.stringify(previous)) {
+      if (busy || history !== previous || next.account !== previous.account) return;
+      if (JSON.stringify(next) !== JSON.stringify(previous)) {
         showHistory(next);
         scheduleProfiles();
-        if (!next.interruptedBatches.length && next.lastRun?.kind === 'once' && next.lastRun.status === 'complete') {
+        if (previous.interruptedBatches.length && !next.interruptedBatches.length &&
+            next.lastRun?.kind === 'once' && next.lastRun.status === 'complete') {
           notify('Batch complete. See Block history for details.');
         }
-        return;
       }
-    } catch { /* Leave the last successful view in place during a temporary outage. */ }
+    }
+  } catch {
+    if (history === previous) $('progress-warning').hidden = false;
+  } finally {
+    polling = false;
+    scheduleProgress();
   }
-  if (history === previous) recoveryTimer = setTimeout(pollBatches, 5000);
 }
 
 function showHistory(data) {
   history = data;
   $('account').textContent = data.account;
-  $('schedule').textContent = data.paused ? 'Automation paused' : 'Automation unpaused';
-  $('pause').textContent = data.paused ? 'Unpause automation' : 'Pause automation';
-  const last = data.lastRun;
-  $('last-run').textContent = last ? 'Last check ' + (last.status === 'review' ? 'was deferred' : last.status) +
-    ' · ' + formatTime(last.finishedAt ?? last.startedAt) : '';
-  $('run-error').textContent = last?.error ?? '';
-  $('run-error').hidden = !last?.error;
+  showProgress(data);
   showBatches(data.interruptedBatches);
+  scheduleProgress();
 
   $('history-filter').textContent = data.subject ? 'Showing tracked status and changes for ' + data.subject : '';
   $('history-clear').hidden = !data.subject;
@@ -769,6 +825,12 @@ $('pause').addEventListener('click', () => task(async () => {
   notify(history.paused ? 'Automation paused.' : 'Automation unpaused.');
 }));
 $('apply').addEventListener('click', () => task(async () => {
+  if (hosted) {
+    await api('apply/start', {});
+    await refreshHistory();
+    notify('');
+    return;
+  }
   let result;
   try {
     result = await api('apply', {});

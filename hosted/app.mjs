@@ -1,5 +1,5 @@
 import { api, bodyOf, RequestError, responseHeaders, send, serveAsset } from '../dashboard/http.mjs';
-import { runCommand } from '../commands.mjs';
+import { runCommand, runStatus } from '../commands.mjs';
 import { didPattern, Pds, resolveAccount } from '../pds.mjs';
 import { fileRuleActions, idPattern, validRuleArgs } from '../review.mjs';
 import { SubmissionError } from '../submission.mjs';
@@ -46,19 +46,35 @@ function validRemoteArgs(args, draft) {
   if (command === 'history') return validHistoryArgs(args);
   if (['keep', 'release', 'resume'].includes(command)) return args.length === 2 && didPattern.test(argument);
   if (['plan', 'apply'].includes(command)) return args.length === 1 || (args.length === 2 && argument === '--prune');
-  return ['tick', 'recover', 'pause', 'unpause', 'connection', 'disconnect'].includes(command) && args.length === 1;
+  return ['tick', 'recover', 'progress', 'pause', 'unpause', 'connection', 'disconnect'].includes(command) && args.length === 1;
+}
+
+// These commands only read snapshots. Previews persist approval state and
+// must remain serialized with all other writes.
+function isReadOnly([command, action]) {
+  switch (command) {
+    case 'history': case 'connection': case 'profiles': case 'plan': case 'progress':
+      return true;
+    case 'rules': return ['show', 'active', 'status'].includes(action);
+    case 'lists': return !action || ['why', 'inspect'].includes(action);
+    case 'imports': return !action || ['discover', 'verify', 'inspect', 'exceptions'].includes(action);
+    case 'submission-token': return action === 'status';
+    default: return false;
+  }
 }
 
 export function createHostedApp({ origin, store, oauth, findAccount = resolveAccount, run = runCommand }) {
-  const running = new Set();
+  const running = new Map();
+  const background = new Set();
   const workers = new Map();
   let startingLogins = 0;
 
   async function withAccount(did, work) {
     if (running.has(did)) throw new RequestError(409, 'Another command is running for this account. Try again shortly.');
-    running.add(did);
+    const activity = {};
+    running.set(did, activity);
     try {
-      return await work();
+      return await work(activity);
     } finally {
       running.delete(did);
     }
@@ -90,19 +106,20 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
     await worker.done;
   }
 
-  async function operate(did, args, draft, signal, submissionRule) {
+  async function operate(did, args, draft, { signal, submissionRule, started } = {}) {
     if (['pause', 'disconnect', 'undo'].includes(args[0]) ||
         (args[0] === 'rules' && ['discard', 'activate'].includes(args[1]))) await stopWorker(did);
-    const readingWorker = workers.has(did) && (args[0] === 'history' || args[0] === 'connection' ||
-      args[0] === 'imports' && (args.length === 1 || ['verify', 'inspect', 'exceptions'].includes(args[1])) ||
-      args[0] === 'rules' && ['show', 'active', 'status'].includes(args[1]) ||
-      args[0] === 'submission-token' && args[1] === 'status');
-    const work = async () => {
+    const work = async activity => {
+      if (started) activity.started = started;
       requireInvite(did);
       if (args[0] === 'connection') return [{ authorized: await oauth.hasGrant(did) }];
       if (args[0] === 'disconnect') return [await revokeGrant(did, store.takeGrant(did))];
       if (!store.accounts.config(did)) {
         throw new RequestError(409, 'Sign in with this account once before running commands.');
+      }
+      if (args[0] === 'progress') {
+        const { state } = store.accounts.load(did, { includeEntries: false });
+        return [runStatus(state, activity)];
       }
       if (args[0] === 'submission-token') {
         const list = args[2];
@@ -119,10 +136,10 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
       const result = [];
       try {
         await run(args, {
-          signal, workerActive: readingWorker, recoverOnTick: false, submissionRule,
+          signal, activity, recoverOnTick: false, submissionRule,
           accounts: store.accounts,
           expectedAccount: did,
-          emit: row => result.push(row),
+          emit: started ? () => {} : row => result.push(row),
           inputText: draft === undefined ? undefined : JSON.stringify(draft),
           makePds: config => new Pds(config, {
             readFetch: oauth.safeFetch,
@@ -141,7 +158,18 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
       }
       return result;
     };
-    return readingWorker ? work() : withAccount(did, work);
+    return isReadOnly(args) ? work(running.get(did)) : withAccount(did, work);
+  }
+
+  // Acknowledge only after the run is durably started. Subsequent failures
+  // are reported through lastRun, even if the initiating browser goes away.
+  function startApply(did) {
+    const started = Promise.withResolvers();
+    const done = operate(did, ['apply'], undefined, { started: started.resolve })
+      .catch(started.reject)
+      .finally(() => background.delete(done));
+    background.add(done);
+    return started.promise;
   }
 
   async function startFlow(response, did, mode, browserId, oldFlow) {
@@ -268,6 +296,9 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           if (path === '/style.css' || path === '/login.js' || (browser && path === '/app.js')) {
             return await serveAsset(response, path);
           }
+          if (path === '/api/progress' && browser) {
+            return send(response, 200, (await operate(browser.did, ['progress']))[0]);
+          }
           if (path === '/api/session' && browser) {
             return send(response, 200, { hosted: true, authorized: await oauth.hasGrant(browser.did) });
           }
@@ -288,6 +319,9 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           }
         }
         if (!browser) throw new RequestError(401, 'Sign in with Bluesky first.');
+        if (method === 'POST' && path === '/api/apply/start') {
+          return send(response, 202, await startApply(browser.did));
+        }
         if (method === 'POST' && path === '/api/extension/devices') {
           const args = ['extension', body.action];
           if (body.action === 'pair') args.push(body.scope, body.label);
@@ -335,6 +369,9 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           return [{ uninvited: did, ...await revokeGrant(did, credential) }];
         });
       }
+      if (Array.isArray(args) && args.length === 2 && args[0] === 'apply' && args[1] === '--background') {
+        return [await startApply(did)];
+      }
       if (!validRemoteArgs(args, draft)) throw new RequestError(400, 'Unsupported hosted command.');
       if (args[0] === 'extension') {
         requireInvite(did);
@@ -342,12 +379,13 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
       }
       return operate(did, args, draft);
     },
+    async drain() { await Promise.all(background); },
     async recover() {
       await Promise.all(store.accounts.dueAccounts().map(async did => {
         if (running.has(did) || !store.admitted(did)) return;
         if (!await oauth.hasGrant(did) || running.has(did)) return;
         const controller = new AbortController();
-        const done = operate(did, ['recover'], undefined, controller.signal)
+        const done = operate(did, ['recover'], undefined, { signal: controller.signal })
           .catch(() => console.error('A batch worker failed.'))
           .finally(() => workers.delete(did));
         workers.set(did, { controller, done });

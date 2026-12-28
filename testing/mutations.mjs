@@ -10,6 +10,10 @@ const host = 'hosted/app.test.mjs';
 const recovery = 'testing/recovery.test.mjs';
 const browsers = 'testing/browsers.mjs';
 const cases = [
+  ['locked-history', 'hosted/app.mjs', "case 'history': case 'connection':", "case 'connection':",
+    host, 'a writer excludes competing writes'],
+  ['unconfirmed-progress', 'commands.mjs', 'total, created: 0, removed: 0', 'total, created: 1, removed: 0',
+    host, 'dashboard progress counts only committed writes'],
   ['popup-action', 'extension/popup.js', "'release', 'Release this owned block", "'keep', 'Release this owned block",
     browsers, 'chromium dashboard'],
   ['dashboard-pairing', 'dashboard/app.js', "{ action: 'pair', label:", "{ action: 'disabled', label:",

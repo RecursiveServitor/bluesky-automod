@@ -84,6 +84,7 @@ async function fixture(t, options = {}) {
   const server = createServer(app.web);
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
+    await app.drain();
     store.close();
     await rm(directory, { recursive: true, force: true });
   });
@@ -325,11 +326,11 @@ test('automation consent is bound to the exact browser session for the same DID'
   assert.equal((await another.send('/api/session')).data.authorized, true);
 });
 
-test('a command holds only its own account lock for browser, operator, and scheduler work', { timeout: 10_000 }, async t => {
+test('a writer excludes competing writes but allows reads for its account and other accounts', { timeout: 10_000 }, async t => {
   const entered = Promise.withResolvers();
   const finish = Promise.withResolvers();
   const { app, newBrowser } = await fixture(t, { async run(args, options) {
-    if (args[0] === 'plan' && options.expectedAccount === alice) {
+    if (args[0] === 'apply' && options.expectedAccount === alice) {
       entered.resolve();
       await finish.promise;
     }
@@ -343,10 +344,13 @@ test('a command holds only its own account lock for browser, operator, and sched
   await signIn(b, bob);
   await a.send(await begin(a, 'grant', alice), { expected: 303 });
   await b.send(await begin(b, 'grant', bob), { expected: 303 });
-  const outstanding = a.send('/api/plan', { body: {} });
+  const outstanding = a.send('/api/apply', { body: {} });
   try {
     await Promise.race([entered.promise, outstanding.then(() => assert.fail('The held command returned early.'))]);
-    await a.send('/api/history', { expected: 409 });
+    await a.send('/api/history');
+    await a.send('/api/plan', { body: {} });
+    await a.send('/api/rules/preview', { body: { rules: [] }, expected: 409 });
+    await a.send('/api/apply/start', { body: {}, expected: 409 });
     await assert.rejects(app.admin({ did: alice, args: ['pause'] }), /Another command/);
     assert.equal((await b.send('/api/history')).data.account, bob);
     await app.tick();
@@ -357,7 +361,7 @@ test('a command holds only its own account lock for browser, operator, and sched
     await outstanding;
   }
   assert.equal((await a.send('/api/history')).data.paused, false);
-  assert.equal((await a.send('/api/history')).data.lastRun, undefined);
+  assert.equal((await a.send('/api/history')).data.lastRun.status, 'complete');
   assert.equal((await b.send('/api/history')).data.paused, true);
 });
 
@@ -569,6 +573,8 @@ test('pause waits for a write in flight, then stops the worker before the next w
     });
     assert.equal(status.pending, 1);
     assert.equal(status.lastRun.status, 'running');
+    assert.equal(status.lastRun.progress.total, 2);
+    assert.equal(status.lastRun.progress.created, 0);
     pausing = app.admin({ did: alice, args: ['pause'] });
   } finally {
     finish.resolve();
@@ -1024,3 +1030,66 @@ test('extension review pages enumerate all frozen candidates once without re-fet
   assert.deepEqual(seen.sort(), subjects.sort());
   assert.equal(requests, 1);
 });
+
+for (const mode of ['dashboard', 'operator', 'scheduled', 'submission']) {
+  test(mode + ' progress counts only committed writes while reads stay available', { timeout: 10000 }, async t => {
+    const { app, oauth, newBrowser } = await fixture(t);
+    const a = newBrowser(), b = newBrowser();
+    await newBrowser().send('/api/progress', { expected: 401 });
+    await newBrowser().send('/api/apply/start', { body: {}, expected: 401 });
+    for (const [did, browser] of [[alice, a], [bob, b]]) {
+      await app.admin({ did, args: ['invite'] });
+      await signIn(browser, did);
+    }
+    await a.send(await begin(a, 'grant', alice), { expected: 303 });
+    const subjects = [target, outsider];
+    const policy = { rules: [{ name: 'Two', subjects }], lists: [{ name: 'Test' }] };
+    await a.send('/api/rules/activate', { body: policy });
+    const repo = oauth.repositories.get(alice);
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+    repo.beforeWrite = async () => {
+      if (repo.records.size === 1) {
+        entered.resolve();
+        await resume.promise;
+        if (mode === 'operator') throw new Error('Rejected second write');
+      }
+    };
+    const admin = (...args) => app.admin({ did: alice, args });
+    let working, receipt;
+    try {
+      if (mode === 'dashboard') receipt = (await a.send('/api/apply/start', { body: {}, expected: 202 })).data;
+      if (mode === 'operator') [receipt] = await admin('apply', '--background');
+      if (mode === 'scheduled') working = app.tick();
+      if (mode === 'submission') working = app.admin({ did: alice, args: ['submit', '-'], draft: { dids: subjects } });
+      await entered.promise;
+      const status = (await a.send('/api/progress')).data;
+      assert.deepEqual(status.lastRun.progress, { total: 2, created: 1, removed: 0, includesRemovals: false });
+      assert.equal(status.lastRun.status, 'running');
+      if (receipt) assert.equal(status.lastRun.id, receipt.runId);
+      assert.equal((await b.send('/api/progress')).data.lastRun, undefined);
+      assert.deepEqual((await admin('progress'))[0], status);
+      const page = (await a.send('/api/history/page', { body: {} })).data;
+      assert.equal(page.events.length, 1);
+      assert.deepEqual(page.lastRun, status.lastRun);
+      for (const path of ['rules', 'rules/active', 'rules/status', 'imports', 'lists', 'session', 'history']) {
+        await a.send('/api/' + path);
+      }
+      await a.send('/api/lists/inspect', { body: { name: 'Test' } });
+      await a.send('/api/imports/verify', { body: {} });
+      await a.send('/api/plan', { body: { prune: true } });
+      await a.send('/api/rules/activate', { body: policy, expected: 409 });
+      await a.send('/api/apply', { body: {}, expected: 409 });
+      assert.deepEqual((await admin('progress'))[0], status);
+    } finally {
+      resume.resolve();
+      await working;
+      await app.drain();
+    }
+    const { lastRun } = (await admin('progress'))[0];
+    assert.equal(lastRun.status, mode === 'operator' ? 'failed' : 'complete');
+    if (mode === 'operator') assert.match(lastRun.error, /Rejected second write/);
+    assert.equal(lastRun.progress.created, mode === 'operator' ? 1 : 2);
+    assert.equal(lastRun.progress.created, repo.records.size);
+    assert.ok(lastRun.finishedAt);
+  });
+}

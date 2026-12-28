@@ -17,6 +17,8 @@ Automate individual Bluesky blocks from your own rules or from a batch of accoun
 2. Add rules under **Rules**. Use **Preview** to see proposed blocks, existing blocks, holds, and allowlist exclusions.
 3. Choose **Block once** to queue the new blocks from that preview, or **Save and activate** to make the editor contents the active rules. Saving takes effect for future checks. **Run active rules now** starts an immediate check.
 
+On the hosted dashboard, **Run active rules now** starts a background check. You can close the tab or reload it. The status bar shows when accounts are being checked, then counts confirmed changes for this attempt against the planned total. Already blocked, held and excluded accounts do not count as new blocks. Read-only operations such as browsing history and inspecting lists remain available. Concurrent writes, including saving a preview, still require exclusive access to the account.
+
 You can edit and preview after signing in. **Enable automation** grants permission to create and delete only your individual block records. Signing out ends the browser session. **Disconnect automation** stops scheduled writes and asks Bluesky to revoke the grant.
 
 Rules match explicit accounts or people who liked a specified public post. The editor and CLI rule import accept handles, DIDs, Bluesky post links, and AT post URIs. The allowlist takes priority. Automod reads likes from the public Bluesky AppView without signing in. Cached results can lag.
@@ -39,7 +41,10 @@ In another terminal, with the same service user and `BSKY_AUTOMOD_HOST_DIR`, inv
 ./automod remote invite did:plc:example
 ./automod remote did:plc:example connection
 ./automod remote did:plc:example rules show
+./automod remote did:plc:example progress
 ```
+
+Use `./automod remote DID apply --background` to start the same check and get its run ID. The authenticated dashboard endpoints are `POST /api/apply/start` (202 after the run is recorded) and `GET /api/progress`. The latter returns the same status as `remote DID progress`. Check `lastRun.id`, `lastRun.status` and, once planning finishes, `lastRun.progress` for the total, created and removed counts. Regular `apply` still waits for the full result.
 
 The account must sign in once before you can manage its rules and history. The host checks connected, unpaused accounts every 15 minutes by default. Change the interval with `--interval-seconds`. Use `./automod remote uninvite DID` to withdraw access and disconnect automation. Existing blocks and history are retained.
 

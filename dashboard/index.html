@@ -29,7 +29,9 @@
   <main class="frame">
     <div class="run-strip">
       <span id="schedule">Loading schedule status…</span>
-      <span id="last-run"></span>
+      <span id="last-run" role="status"></span>
+      <span id="progress-warning" hidden>Live updates unavailable. Retrying…</span>
+      <progress id="run-progress" aria-labelledby="last-run" hidden></progress>
       <span id="run-error" hidden></span>
     </div>
     <div id="hosted-controls" class="hosted-controls" hidden>

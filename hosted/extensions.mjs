@@ -39,7 +39,7 @@ export async function extensionRequest({ store, operate, findAccount, token, bod
   };
   const run = async (args, draft) => {
     if (!store.extension(token)) throw new RequestError(401, 'Device access revoked.');
-    return operate(did, args, draft, undefined, 'Browser extension');
+    return operate(did, args, draft, { submissionRule: 'Browser extension' });
   };
   if (action === 'disconnect') return { revoked: store.revokeExtension(did, id) };
   if (action === 'status') {
