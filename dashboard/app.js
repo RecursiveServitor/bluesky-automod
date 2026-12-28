@@ -21,9 +21,7 @@ let profileTimer;
 let tokenConfigured = false;
 let hosted = false;
 let inspected;
-let progressTimer;
 let latestRun;
-let polling = false;
 const handles = new Map();
 
 async function request(path, body) {
@@ -65,6 +63,7 @@ async function task(work, message = 'Working…') {
     $('apply').disabled = latestRun?.status === 'running';
     for (const field of fields) field.readOnly = false;
     scheduleProfiles();
+    updateHistory();
   }
 }
 
@@ -457,59 +456,102 @@ function showProgress({ paused, lastRun }) {
   if ($('last-run').textContent !== label) $('last-run').textContent = label;
   $('run-error').textContent = lastRun?.error ?? '';
   $('run-error').hidden = !lastRun?.error;
-  $('progress-warning').hidden = true;
 }
 
-function scheduleProgress(immediate = false) {
-  clearTimeout(progressTimer);
-  if (!hosted || !history || polling || document.hidden) return;
-  const pending = history.interruptedBatches.some(batch => !batch.suspended);
-  const delay = latestRun?.status === 'running' ? 1500 : pending ? 5000 : 10000;
-  progressTimer = setTimeout(pollProgress, immediate ? 0 : delay);
-}
+let stream;
+let latestStatus;
+let historyPending = false;
+let refreshing = false;
+let historyTimer;
 
-document.addEventListener('visibilitychange', () => scheduleProgress(true));
-
-async function pollProgress() {
-  const previous = history;
-  polling = true;
-  try {
-    const status = await api('progress');
-    if (history !== previous || status.account !== previous.account) return;
+function connectProgress() {
+  if (!hosted || !history || stream || document.hidden) return;
+  const source = stream = new EventSource('/api/events');
+  const warning = $('progress-warning');
+  source.onerror = () => {
+    if (source !== stream) return;
+    warning.textContent = source.readyState === EventSource.CLOSED ?
+      'Live updates stopped. Reload to reconnect or sign in again.' : 'Live updates unavailable. Retrying…';
+    warning.hidden = false;
+  };
+  source.onmessage = event => {
+    if (source !== stream) return;
+    const status = JSON.parse(event.data);
+    if (status.account !== history.account) return location.reload();
+    warning.hidden = true;
+    latestStatus = status;
     showProgress(status);
-    // Keep filters, pagination, editor input and focused history controls intact.
-    // Avoid reloading the full page of events on every progress update.
-    const running = status.lastRun?.status === 'running';
-    const changed = status.lastRun?.id !== previous.lastRun?.id ||
-      status.lastRun?.status !== previous.lastRun?.status || status.paused !== previous.paused;
-    const pending = previous.interruptedBatches.some(batch => !batch.suspended) && !status.paused;
-    const viewing = !$('history-view').hidden && !$('history-view').contains(document.activeElement);
-    if (!busy && (changed || (running && viewing) || (!running && pending))) {
-      const next = await api('history/page', historyQuery());
-      if (busy || history !== previous || next.account !== previous.account) return;
-      if (JSON.stringify(next) !== JSON.stringify(previous)) {
-        showHistory(next);
-        scheduleProfiles();
-        if (previous.interruptedBatches.length && !next.interruptedBatches.length &&
-            next.lastRun?.kind === 'once' && next.lastRun.status === 'complete') {
-          notify('Batch complete. See Block history for details.');
-        }
+    if (history.paused !== status.paused) {
+      history.paused = status.paused;
+      showBatches(history.interruptedBatches);
+    }
+    // Keep the editor intact. Only fetch detailed rows on a boundary or
+    // when the user can see the history changing.
+    historyPending = true;
+    if (status.refresh) {
+      clearTimeout(historyTimer);
+      historyTimer = undefined;
+      updateHistory();
+    } else if (!$('history-view').hidden && !$('history-view').contains(document.activeElement) && !historyTimer) {
+      historyTimer = setTimeout(() => {
+        historyTimer = undefined;
+        updateHistory();
+      }, 1000);
+    }
+  };
+}
+
+function disconnectProgress() {
+  stream?.close();
+  stream = undefined;
+  clearTimeout(historyTimer);
+  historyTimer = undefined;
+}
+window.addEventListener('pagehide', disconnectProgress);
+window.addEventListener('pageshow', connectProgress);
+document.addEventListener('visibilitychange', () => document.hidden ? disconnectProgress() : connectProgress());
+
+async function updateHistory() {
+  if (!historyPending || busy || refreshing || historyTimer || !stream) return;
+  historyPending = false;
+  refreshing = true;
+  const previous = history;
+  const before = latestStatus;
+  try {
+    const next = await api('history/page', historyQuery());
+    if (history !== previous) return;
+    if (busy) {
+      historyPending = true;
+      return;
+    }
+    if (next.account !== previous.account) return location.reload();
+    if (JSON.stringify(next) !== JSON.stringify(previous)) {
+      showHistory(next, before);
+      scheduleProfiles();
+      if (previous.interruptedBatches.length && !next.interruptedBatches.length &&
+          next.lastRun?.kind === 'once' && next.lastRun.status === 'complete') {
+        notify('Batch complete. See Block history for details.');
       }
     }
   } catch {
-    if (history === previous) $('progress-warning').hidden = false;
+    $('progress-warning').textContent = 'Could not refresh block history. Reload to try again.';
+    $('progress-warning').hidden = false;
   } finally {
-    polling = false;
-    scheduleProgress();
+    refreshing = false;
+    updateHistory();
   }
 }
 
-function showHistory(data) {
+function showHistory(data, before) {
+  // A history response can be older than a stream event received in flight.
+  if (latestStatus !== before) {
+    data.paused = latestStatus.paused;
+    data.lastRun = latestStatus.lastRun;
+  }
   history = data;
   $('account').textContent = data.account;
   showProgress(data);
   showBatches(data.interruptedBatches);
-  scheduleProgress();
 
   $('history-filter').textContent = data.subject ? 'Showing tracked status and changes for ' + data.subject : '';
   $('history-clear').hidden = !data.subject;
@@ -582,7 +624,12 @@ function showHistory(data) {
 }
 
 async function refreshHistory(query = historyQuery()) {
-  showHistory(await api('history/page', query));
+  const before = latestStatus;
+  const data = await api('history/page', query);
+  if (history && data.account !== history.account) return location.reload();
+  if (latestStatus === before) historyPending = false;
+  showHistory(data, before);
+  connectProgress();
 }
 
 $('history-search').addEventListener('submit', event => {
@@ -650,6 +697,7 @@ function showPlan(title, rows, id) {
 }
 
 function showTab(name) {
+  if (name === 'history') updateHistory();
   for (const view of ['rules', 'imports', 'history']) {
     $(view + '-view').hidden = view !== name;
     if (view === name) $(view + '-tab').setAttribute('aria-current', 'page');

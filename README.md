@@ -46,6 +46,10 @@ In another terminal, with the same service user and `BSKY_AUTOMOD_HOST_DIR`, inv
 
 Use `./automod remote DID apply --background` to start the same check and get its run ID. The authenticated dashboard endpoints are `POST /api/apply/start` (202 after the run is recorded) and `GET /api/progress`. The latter returns the same status as `remote DID progress`. Check `lastRun.id`, `lastRun.status` and, once planning finishes, `lastRun.progress` for the total, created and removed counts. Regular `apply` still waits for the full result.
 
+The hosted dashboard subscribes to `GET /api/events` using server-sent events. The signed-in browser session selects the account. Each connection starts with the current progress snapshot, so a tab that reconnects after a run finishes immediately sees the outcome. Run boundaries are sent immediately. Rapid writes are combined into at most one progress update every 250 ms. A `refresh` flag tells the dashboard when to refresh detailed history. Hidden tabs close their streams and reconnect when visible.
+
+Configure the reverse proxy to stream `text/event-stream` responses without buffering and allow idle intervals longer than the 15-second heartbeat. The server rechecks the session before each update and heartbeat. The CLI and other clients can continue requesting individual snapshots.
+
 The account must sign in once before you can manage its rules and history. The host checks connected, unpaused accounts every 15 minutes by default. Change the interval with `--interval-seconds`. Use `./automod remote uninvite DID` to withdraw access and disconnect automation. Existing blocks and history are retained.
 
 ## Browser extension
@@ -339,7 +343,7 @@ npm run test:browsers
 npm run test:mutations
 ```
 
-Firefox and Chromium use a temporary HTTPS dashboard and simulated Bluesky sign-in. The tests download the browser-specific package and run its popup in a separate browser context with simulated tab and extension storage APIs. They exercise pairing, cancellation, blocking, release, unpairing, rule editing, history and mobile layout. Native add-on installation and toolbar permissions still need a separate check.
+Firefox and Chromium use a temporary HTTPS dashboard and simulated Bluesky sign-in. The tests download the browser-specific package and run its popup in a separate browser context with simulated tab and extension storage APIs. They exercise pairing, cancellation, blocking, release, unpairing, rule editing, history and mobile layout. They also disconnect the progress stream during an active run and check that reconnecting recovers missed changes while retaining unsaved edits. Native add-on installation and toolbar permissions still need a separate check.
 
 The mutation runner copies tracked files to a temporary directory, verifies each baseline, injects one known regression at a time and requires its designated test to fail. A stale mutation or surviving change fails the run. The count measures detection of those specific regressions.
 

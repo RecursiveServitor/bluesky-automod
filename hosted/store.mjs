@@ -161,6 +161,7 @@ export function openStore(directory) {
     },
     revokeSubmissionToken: (did, list) => list ? statement.setListToken.run(null, did, list) : statement.revokeSubmissionToken.run(did),
     enabled: () => statement.enabled.all().map(row => row.did),
+    browserActive: ({ id, did }) => statement.browser.get(id, now())?.did === did,
     browser: value => statement.browser.get(tokenId(value), now()),
     startBrowser(did) {
       const value = token();

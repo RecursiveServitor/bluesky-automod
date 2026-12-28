@@ -10,6 +10,11 @@ const host = 'hosted/app.test.mjs';
 const recovery = 'testing/recovery.test.mjs';
 const browsers = 'testing/browsers.mjs';
 const cases = [
+  ['stream-isolation', 'hosted/events.mjs', 'broadcast(group, frame(did, refresh));',
+    'for (const target of groups.values()) broadcast(target, frame(did, refresh));',
+    host, 'event streams isolate accounts'],
+  ['session-recheck', 'hosted/events.mjs', '!store.browserActive(browser)', 'false',
+    host, 'event streams isolate accounts'],
   ['locked-history', 'hosted/app.mjs', "case 'history': case 'connection':", "case 'connection':",
     host, 'a writer excludes competing writes'],
   ['unconfirmed-progress', 'commands.mjs', 'total, created: 0, removed: 0', 'total, created: 1, removed: 0',

@@ -1,3 +1,4 @@
+import { accountEvents } from './events.mjs';
 import { api, bodyOf, RequestError, responseHeaders, send, serveAsset } from '../dashboard/http.mjs';
 import { runCommand, runStatus } from '../commands.mjs';
 import { didPattern, Pds, resolveAccount } from '../pds.mjs';
@@ -65,18 +66,28 @@ function isReadOnly([command, action]) {
 
 export function createHostedApp({ origin, store, oauth, findAccount = resolveAccount, run = runCommand }) {
   const running = new Map();
+  function status(did) {
+    const { state } = store.accounts.load(did, { includeEntries: false });
+    return runStatus(state, running.get(did));
+  }
+  const events = accountEvents(store, status);
   const background = new Set();
   const workers = new Map();
   let startingLogins = 0;
 
   async function withAccount(did, work) {
     if (running.has(did)) throw new RequestError(409, 'Another command is running for this account. Try again shortly.');
-    const activity = {};
+    const activity = {
+      publish: () => events.publish(did),
+      progress: () => events.progress(did),
+    };
     running.set(did, activity);
     try {
       return await work(activity);
     } finally {
       running.delete(did);
+      // Run boundaries publish their own snapshots, including between jobs.
+      if (!activity.run) events.publish(did);
     }
   }
 
@@ -117,10 +128,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
       if (!store.accounts.config(did)) {
         throw new RequestError(409, 'Sign in with this account once before running commands.');
       }
-      if (args[0] === 'progress') {
-        const { state } = store.accounts.load(did, { includeEntries: false });
-        return [runStatus(state, activity)];
-      }
+      if (args[0] === 'progress') return [status(did)];
       if (args[0] === 'submission-token') {
         const list = args[2];
         if (list !== undefined && (!validListName(list) || !store.accounts.listId(did, list))) {
@@ -236,6 +244,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           await initialize(did);
           const session = store.startBrowser(did);
           store.endBrowser(requestCookies.get(browserCookie));
+          events.revoke(browser);
           redirect(response, '/', [expiredFlow, cookie(browserCookie, session, sessionSeconds)]);
         }
       });
@@ -296,6 +305,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           if (path === '/style.css' || path === '/login.js' || (browser && path === '/app.js')) {
             return await serveAsset(response, path);
           }
+          if (path === '/api/events' && browser) return events.subscribe(browser, response);
           if (path === '/api/progress' && browser) {
             return send(response, 200, (await operate(browser.did, ['progress']))[0]);
           }
@@ -339,6 +349,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
         }
         if (method === 'POST' && path === '/auth/logout') {
           store.endBrowser(clientCookies.get(browserCookie));
+          events.revoke(browser);
           store.endFlow(clientCookies.get(flowCookie));
           response.setHeader('Set-Cookie', [cookie(browserCookie, '', 0), cookie(flowCookie, '', 0)]);
           return send(response, 200, { signedOut: true });
@@ -379,6 +390,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
       }
       return operate(did, args, draft);
     },
+    closeEvents: events.close,
     async drain() { await Promise.all(background); },
     async recover() {
       await Promise.all(store.accounts.dueAccounts().map(async did => {

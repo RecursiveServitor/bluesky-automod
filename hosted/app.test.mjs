@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { runCommand } from '../commands.mjs';
 import { migrateHostedAccounts } from '../migration.mjs';
@@ -18,6 +19,26 @@ function client(port) {
   const cookies = new Map();
   return {
     cookies,
+    async events(suffix = '') {
+      const headers = { Host: 'automod.example', Cookie: [...cookies].map(pair => pair.join('=')).join('; ') };
+      const req = request({ host: '127.0.0.1', port, path: '/api/events' + suffix, headers });
+      req.end();
+      const [res] = await once(req, 'response');
+      assert.equal(res.statusCode, 200);
+      assert.match(res.headers['content-type'], /^text\/event-stream/);
+      assert.match(res.headers['cache-control'], /no-store/);
+      const lines = createInterface({ input: res })[Symbol.asyncIterator]();
+      return {
+        close: () => res.destroy(),
+        async next() {
+          for (;;) {
+            const { done, value } = await lines.next();
+            if (done) return;
+            if (value.startsWith('data: ')) return JSON.parse(value.slice(6));
+          }
+        },
+      };
+    },
     async send(path, {
       body, expected = 200, site = origin, host = 'automod.example', writeHeader = true, authorization,
     } = {}) {
@@ -83,6 +104,7 @@ async function fixture(t, options = {}) {
   const app = createHostedApp({ origin, store, oauth, findAccount: async did => did, run: options.run });
   const server = createServer(app.web);
   t.after(async () => {
+    app.closeEvents();
     await new Promise(resolve => server.close(resolve));
     await app.drain();
     store.close();
@@ -1031,6 +1053,48 @@ test('extension review pages enumerate all frozen candidates once without re-fet
   assert.equal(requests, 1);
 });
 
+test('event streams isolate accounts and browser sessions across reconnects and revocation', { timeout: 10000 }, async t => {
+  const { app, newBrowser, store } = await fixture(t);
+  const a = newBrowser(), other = newBrowser(), b = newBrowser();
+  await a.send('/api/events', { expected: 401 });
+  for (const [did, browser] of [[alice, a], [bob, b]]) {
+    await app.admin({ did, args: ['invite'] });
+    await signIn(browser, did);
+  }
+  await signIn(other, alice);
+  const first = await a.events('?did=' + bob);
+  const second = await other.events();
+  const third = await b.events();
+  const initial = { account: alice, paused: false, refresh: true };
+  assert.deepEqual(await first.next(), initial);
+  assert.deepEqual(await second.next(), initial);
+  assert.deepEqual(await third.next(), { ...initial, account: bob });
+
+  // Interleave account updates. Unexpected frames fail the next assertion.
+  await b.send('/api/pause', { body: {} });
+  await app.admin({ did: alice, args: ['pause'] });
+  assert.deepEqual(await first.next(), { ...initial, paused: true });
+  assert.deepEqual(await second.next(), { ...initial, paused: true });
+  assert.deepEqual(await third.next(), { ...initial, account: bob, paused: true });
+  first.close();
+  await other.send('/api/unpause', { body: {} });
+  assert.deepEqual(await second.next(), initial);
+  const reconnected = await a.events();
+  assert.deepEqual(await reconnected.next(), initial);
+  await a.send('/auth/logout', { body: {} });
+  assert.equal(await reconnected.next(), undefined);
+  await a.send('/api/events', { expected: 401 });
+  await other.send('/api/pause', { body: {} });
+  assert.deepEqual(await second.next(), { ...initial, paused: true });
+  // Invalidate a session outside the request handler, as with expiry.
+  store.endBrowser(other.cookies.get('__Host-automod'));
+  await app.admin({ did: alice, args: ['unpause'] });
+  assert.equal(await second.next(), undefined);
+  await app.admin({ did: bob, args: ['uninvite'] });
+  assert.equal(await third.next(), undefined);
+  await b.send('/api/events', { expected: 401 });
+});
+
 for (const mode of ['dashboard', 'operator', 'scheduled', 'submission']) {
   test(mode + ' progress counts only committed writes while reads stay available', { timeout: 10000 }, async t => {
     const { app, oauth, newBrowser } = await fixture(t);
@@ -1055,6 +1119,8 @@ for (const mode of ['dashboard', 'operator', 'scheduled', 'submission']) {
       }
     };
     const admin = (...args) => app.admin({ did: alice, args });
+    const events = await a.events();
+    assert.equal((await events.next()).account, alice);
     let working, receipt;
     try {
       if (mode === 'dashboard') receipt = (await a.send('/api/apply/start', { body: {}, expected: 202 })).data;
@@ -1065,6 +1131,11 @@ for (const mode of ['dashboard', 'operator', 'scheduled', 'submission']) {
       const status = (await a.send('/api/progress')).data;
       assert.deepEqual(status.lastRun.progress, { total: 2, created: 1, removed: 0, includesRemovals: false });
       assert.equal(status.lastRun.status, 'running');
+      const start = await events.next();
+      assert.equal(start.lastRun.id, status.lastRun.id);
+      assert.equal(start.lastRun.status, 'running');
+      assert.equal(start.refresh, true);
+      assert.deepEqual(await events.next(), { ...status, refresh: false });
       if (receipt) assert.equal(status.lastRun.id, receipt.runId);
       assert.equal((await b.send('/api/progress')).data.lastRun, undefined);
       assert.deepEqual((await admin('progress'))[0], status);
@@ -1086,6 +1157,7 @@ for (const mode of ['dashboard', 'operator', 'scheduled', 'submission']) {
       await app.drain();
     }
     const { lastRun } = (await admin('progress'))[0];
+    assert.deepEqual(await events.next(), { account: alice, paused: false, lastRun, refresh: true });
     assert.equal(lastRun.status, mode === 'operator' ? 'failed' : 'complete');
     if (mode === 'operator') assert.match(lastRun.error, /Rejected second write/);
     assert.equal(lastRun.progress.created, mode === 'operator' ? 1 : 2);

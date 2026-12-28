@@ -81,6 +81,7 @@ async function main() {
       process.once('SIGTERM', resolve);
     });
   } finally {
+    app.closeEvents();
     await Promise.all([new Promise(resolve => web.close(resolve)), new Promise(resolve => control.close(resolve)), stopScheduler?.()]);
     await app.drain();
     await oauth.close();

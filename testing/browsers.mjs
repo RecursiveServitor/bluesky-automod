@@ -31,13 +31,26 @@ async function host(t) {
   const authorize = oauth.authorize;
   oauth.authorize = async (...args) => new URL('/oauth/callback' + (await authorize(...args)).search, origin);
   const app = createHostedApp({ origin, store, oauth, findAccount: async did => did });
-  server.on('request', app.web);
+  const streams = new Set();
+  let connections = 0;
+  let polls = 0;
+  server.on('request', (request, response) => {
+    if (request.url === '/api/events') {
+      streams.add(response);
+      connections++;
+      response.once('close', () => streams.delete(response));
+    }
+    if (request.url === '/api/progress') polls++;
+    return app.web(request, response);
+  });
+  t.after(() => app.closeEvents());
   await app.admin({ did: alice, args: ['invite'] });
   t.mock.method(globalThis, 'fetch', async url => {
     assert.ok(url.pathname.endsWith('.getProfiles'));
     return Response.json({ profiles: [] });
   });
-  return { origin, repo: oauth.repositories.get(alice) };
+  return { origin, repo: oauth.repositories.get(alice), streams,
+    connections: () => connections, polls: () => polls };
 }
 
 // Run the packaged popup in a separate, cookie-free profile. Supply only the
@@ -139,8 +152,8 @@ for (const engine of [chromium, firefox]) {
 }
 
 for (const engine of [chromium, firefox]) {
-  test(engine.name() + ' tracks background checks across reload, history and unsaved edits', { timeout: 45000 }, async t => {
-    const { origin, repo } = await host(t);
+  test(engine.name() + ' reconnects live progress across reload, missed completion and unsaved edits', { timeout: 45000 }, async t => {
+    const { origin, repo, streams, connections, polls } = await host(t);
     const browser = await engine.launch();
     t.after(() => browser.close());
     const page = await browser.newPage({ ignoreHTTPSErrors: true });
@@ -180,8 +193,15 @@ for (const engine of [chromium, firefox]) {
       assert.equal(await page.locator('progress').getAttribute('value'), '2');
       await page.click('#rules-tab');
       await page.fill('.rule-name', 'Unsaved change');
+      assert.equal(streams.size, 1);
+      const before = connections();
+      for (const stream of streams) stream.end();
+      await page.locator('#progress-warning').waitFor();
       third.resolve();
       await label('complete · 3 blocked');
+      assert.ok(connections() > before);
+      assert.equal(polls(), 0);
+      assert.ok(await page.isHidden('#progress-warning'));
       assert.equal(await page.inputValue('.rule-name'), 'Unsaved change');
       assert.ok(await page.isHidden('#run-progress'));
       assert.ok(await page.isEnabled('#apply'));

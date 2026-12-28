@@ -228,7 +228,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
             }
           }
           const ready = plan.filter(row => row.action !== 'create' || !delays.has(row.did));
-          await applyPlan(pds, state, snapshot, ready, save, emit, run, signal);
+          await applyPlan(pds, state, snapshot, ready, save, emit, { run, signal, activity });
           preview.plan = preview.plan.filter(row => delays.has(row.did));
           if (preview.plan.length) {
             const next = preview.plan.reduce((min, row) => Math.min(min, delays.get(row.did)), Infinity);
@@ -344,7 +344,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
         }
         state.addMembers = { name: input, subjects: plan.map(row => row.did), run: run.id };
       }
-      await applyPlan(pds, state, snapshot, plan, save, () => {}, run);
+      await applyPlan(pds, state, snapshot, plan, save, () => {}, { run, signal, activity });
       receipt = submissionReceipt(run, dids, plan, { history: accounts.runHistory(did, run.id) });
       if (key) state.submission.value.receipt = receipt;
     });
@@ -461,7 +461,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       }
     }
     const ready = plan.filter(row => row.action !== 'create' || !reserved.has(row.did));
-    await applyPlan(pds, state, snapshot, ready, save, emit, run);
+    await applyPlan(pds, state, snapshot, ready, save, emit, { run, signal, activity });
   });
 }
 
@@ -489,6 +489,7 @@ async function runWithStatus(state, run, save, activity, work) {
   await save();
   if (activity) {
     activity.run = run;
+    activity.publish?.();
     activity.started?.({ runId: run.id });
   }
   try {
@@ -500,7 +501,11 @@ async function runWithStatus(state, run, save, activity, work) {
     throw error;
   } finally {
     run.finishedAt = new Date().toISOString();
-    await save();
+    try {
+      await save();
+    } finally {
+      activity?.publish?.();
+    }
   }
 }
 
@@ -519,19 +524,21 @@ function validInvocation(args, prune) {
   return ['plan', 'apply', 'tick', 'recover', 'pause', 'unpause'].includes(command) && count === 1;
 }
 
-async function applyPlan(pds, state, snapshot, plan, save, emit, run, signal) {
+async function applyPlan(pds, state, snapshot, plan, save, emit, { run, signal, activity } = {}) {
   if (run) {
     const total = plan.reduce((n, row) => n + Number(row.action === 'create' || row.action === 'delete'), 0);
     run.progress = { total, created: 0, removed: 0, includesRemovals: plan.some(row => row.action === 'delete') };
   }
   for (const item of plan) emit(item);
   await save();
+  activity?.progress?.();
   if (plan.some(({ action }) => action === 'create' || action === 'delete')) {
     signal?.throwIfAborted();
     await pds.login(process.env.BSKY_AUTOMOD_APP_PASSWORD);
     // execute emits only after the remote operation and its SQLite checkpoint.
     await execute(pds, state, snapshot, plan, save, event => {
       if (run) run.progress[event.applied === 'create' ? 'created' : 'removed']++;
+      activity?.progress?.();
       emit(event);
     }, run, signal);
   }
