@@ -1,3 +1,4 @@
+import { blueskyContext } from './context.js';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -44,23 +45,32 @@ export async function extensionArchive(origin, browser) {
   if (url.protocol !== 'https:' || origin !== url.origin || url.hostname.includes('*') ||
       !['firefox', 'chromium'].includes(browser)) throw new Error('Use an HTTPS origin and firefox or chromium.');
   const manifest = {
-    manifest_version: 3, version: '1.0.0', name: 'Bluesky automod',
+    manifest_version: 3, version: '1.1.0', name: 'Bluesky automod',
     description: 'Inspect blocks and manage Bluesky moderation with your private dashboard.',
     action: { default_popup: 'popup.html', default_title: 'Bluesky automod', default_icon: 'icon.png' },
     icons: { 128: 'icon.png' },
-    permissions: ['activeTab', 'storage'], host_permissions: ['https://' + url.hostname + '/*'],
+    permissions: ['activeTab', 'storage', 'scripting'],
+    optional_host_permissions: ['https://bsky.app/*'],
+    background: browser === 'firefox' ? { scripts: ['background.js'] } : { service_worker: 'background.js' },
+    host_permissions: ['https://' + url.hostname + '/*'],
   };
   if (browser === 'firefox') {
     const key = createHash('sha256').update(origin).digest('hex').slice(0, 20);
     manifest.browser_specific_settings = { gecko: {
       id: 'automod-' + key + '@servitor.eu', strict_min_version: '140.0',
       data_collection_permissions: { required: ['authenticationInfo', 'browsingActivity'] },
-    } };
+    }, gecko_android: { strict_min_version: '142.0' } };
   }
   const files = [['manifest.json', Buffer.from(JSON.stringify(manifest, null, 2))],
     ['config.js', Buffer.from('export const origin = ' + JSON.stringify(origin) + ';\n')]];
   for (const file of ['popup.html', 'popup.css', 'popup.js', 'context.js', 'icon.png']) {
     files.push([file, await readFile(new URL(file, import.meta.url))]);
+  }
+  // Registered content scripts and Firefox event pages run as classic scripts.
+  // Package the same URL parser inside both, without page-accessible resources.
+  for (const file of ['inline.js', 'background.js']) {
+    const script = await readFile(new URL(file, import.meta.url), 'utf8');
+    files.push([file, Buffer.from("(() => {\n'use strict';\n" + blueskyContext.toString() + '\n' + script + '\n})();')]);
   }
   return zip(files);
 }

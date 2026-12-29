@@ -5,6 +5,35 @@ const api = globalThis.browser ?? chrome;
 const $ = id => document.getElementById(id);
 const panel = $('context');
 let device, context, status, busy;
+const launch = new URLSearchParams(location.hash.slice(1));
+let previewOnOpen = launch.get('preview') === '1';
+
+if (launch.has('target')) {
+  document.body.classList.add('panel');
+} else if (api.permissions) {
+  const site = { origins: ['https://bsky.app/*'] };
+  const toggle = $('inline');
+  api.permissions.contains(site).then(enabled => {
+    toggle.checked = enabled;
+    $('inline-setting').hidden = false;
+  });
+  toggle.onchange = async () => {
+    const enable = toggle.checked;
+    toggle.disabled = true;
+    try {
+      if (enable) await api.permissions.request(site);
+      else await api.permissions.remove(site);
+      toggle.checked = await api.permissions.contains(site);
+      if (toggle.checked !== enable) notice('Site access was unchanged.');
+      else notice(enable ? 'Inline controls enabled.' : 'Inline controls disabled.');
+    } catch {
+      toggle.checked = !enable;
+      notice('Could not update site access. Check the browser extension settings.', true);
+    } finally {
+      toggle.disabled = false;
+    }
+  };
+}
 $('server').textContent = new URL(origin).host;
 $('open').href = origin + '/#extension';
 
@@ -142,6 +171,16 @@ function save(label, action, data) {
   });
 }
 
+function privateList(lists, optional = false) {
+  const label = node('label', 'Private list');
+  const select = node('select');
+  if (optional) select.add(new Option('No list', ''));
+  for (const list of lists) select.add(new Option(list, list));
+  label.append(select);
+  panel.append(label);
+  return select;
+}
+
 async function profile() {
   const { subject, entry, events, allowed, lists } = await command('profile', { actor: context.actor });
   const actor = subject;
@@ -185,11 +224,8 @@ async function profile() {
   if (!allowed) actions.append(save('Allowlist', 'allow', () => ({ actor })));
   panel.append(actions);
   if (lists.length) {
-    const label = node('label', 'Private list');
-    const select = node('select');
-    for (const list of lists) select.add(new Option(list, list));
-    label.append(select);
-    panel.append(label, save('Add to list', 'add', () => ({ actor, list: select.value })));
+    const select = privateList(lists);
+    panel.append(save('Add to list', 'add', () => ({ actor, list: select.value })));
   }
 }
 
@@ -197,9 +233,16 @@ async function post() {
   panel.append(node('h1', 'Post likes'), node('small', context.actor + ' · ' + context.key));
   if (status.scope !== 'manage') return panel.append(node('p', 'Pair with moderation access to preview and block likers.'));
   panel.append(node('p', 'Preview current likes before blocking once or creating a recurring rule.'));
-  panel.append(row(button('Preview likers', async () => {
+  panel.append(row(button('Preview likers', preview, true)));
+  if (previewOnOpen) {
+    previewOnOpen = false;
+    await preview();
+  }
+
+  async function preview() {
     const report = await command('preview', { actor: context.actor, key: context.key });
     panel.replaceChildren(node('h1', report.creates + ' proposed blocks'), node('small', report.total + ' matching accounts'));
+    panel.append(node('small', context.actor + ' · ' + context.key));
     if (report.creates) {
       const details = node('details');
       details.append(node('summary', 'Candidates'));
@@ -228,10 +271,13 @@ async function post() {
     const input = node('input');
     input.value = 'Likes on ' + context.key;
     label.append(input);
-    panel.append(label, save('Create recurring rule', 'watch', () => ({
+    panel.append(label);
+    const select = report.lists?.length ? privateList(report.lists, true) : null;
+    panel.append(save('Create recurring rule', 'watch', () => ({
       actor: report.subject, key: context.key, name: input.value.trim(),
+      ...(select?.value && { list: select.value }),
     })));
-  }, true)));
+  }
 }
 
 async function moderationList() {
@@ -265,8 +311,13 @@ async function refresh() {
 }
 
 task(async () => {
-  const [tab] = await api.tabs.query({ active: true, currentWindow: true });
-  context = blueskyContext(tab?.url);
+  if (launch.has('target')) {
+    context = blueskyContext(launch.get('target'));
+    if (!context) throw new Error('Invalid Bluesky target.');
+  } else {
+    const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+    context = blueskyContext(tab?.url);
+  }
   ({ device } = await api.storage.local.get('device'));
   if (device?.origin === origin) await refresh();
   else if (device) await forget();

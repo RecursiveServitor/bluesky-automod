@@ -73,9 +73,13 @@ export async function extensionRequest({ store, operate, findAccount, token, bod
     const [policy] = await run(['rules', 'show']);
     if (action === 'watch') {
       if (!validKey(key) || !validListName(body.name)) invalid();
+      const { list } = body;
+      if (list !== undefined && (!validListName(list) || !policy.lists?.some(item => item.name === list))) {
+        throw new RequestError(409, 'Choose a saved private list.');
+      }
       const post = 'at://' + actor + '/app.bsky.feed.post/' + key;
-      if (policy.rules.some(rule => rule.likesOf?.includes(post) && !rule.list)) return { changed: false };
-      policy.rules.push({ name: body.name, likesOf: [post] });
+      if (policy.rules.some(rule => rule.likesOf?.includes(post) && rule.list === list)) return { changed: false };
+      policy.rules.push({ name: body.name, likesOf: [post], ...(list && { list }) });
     } else {
       const members = action === 'allow' ? policy.allow :
         policy.lists?.find(list => list.name === body.list)?.subjects;
@@ -98,7 +102,7 @@ export async function extensionRequest({ store, operate, findAccount, token, bod
     const creates = matches.filter(row => row.action === 'create');
     store.extensionPreview(id, report.previewId ?? null);
     return { subject, previewId: report.previewId, total: matches.length, creates: creates.length,
-      ...candidatePage(creates, 1) };
+      lists: (policy.lists ?? []).map(list => list.name), ...candidatePage(creates, 1) };
   }
   if (action === 'candidates') {
     if (!device.preview || body.id !== device.preview || !Number.isSafeInteger(body.page) || body.page < 1) invalid();

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +12,7 @@ import { chromium, firefox } from 'playwright';
 import { createHostedApp } from '../hosted/app.mjs';
 import { openStore } from '../hosted/store.mjs';
 import { unpack } from './archive.mjs';
+import { extensionArchive } from '../extension/build.mjs';
 import { alice, target, mockOAuth } from './mock-oauth.mjs';
 
 async function host(t) {
@@ -46,10 +47,14 @@ async function host(t) {
   t.after(() => app.closeEvents());
   await app.admin({ did: alice, args: ['invite'] });
   t.mock.method(globalThis, 'fetch', async url => {
+    if (url.pathname.endsWith('.getLikes')) {
+      assert.equal(url.searchParams.get('uri'), 'at://' + target + '/app.bsky.feed.post/liked');
+      return Response.json({ likes: [{ actor: { did: 'did:plc:liker' } }] });
+    }
     assert.ok(url.pathname.endsWith('.getProfiles'));
     return Response.json({ profiles: [] });
   });
-  return { origin, repo: oauth.repositories.get(alice), streams,
+  return { origin, app, repo: oauth.repositories.get(alice), streams,
     connections: () => connections, polls: () => polls };
 }
 
@@ -74,7 +79,13 @@ async function openPopup(browser, page, origin, name) {
     };
     const tabs = { async query() { return [{ url: 'https://bsky.app/profile/' + target }]; } };
     const api = name === 'firefox' ? (window.browser = {}) : (window.chrome ??= {});
-    Object.assign(api, { storage: { local }, tabs });
+    let granted = false;
+    const permissions = {
+      contains: async () => granted,
+      request: async opts => (granted = opts.origins.join() === 'https://bsky.app/*'),
+      remove: async () => { granted = false; return true; },
+    };
+    Object.assign(api, { storage: { local }, tabs, permissions });
   }, { name, target });
   await popup.goto(origin + '/popup/' + manifest.action.default_popup);
   return popup;
@@ -117,6 +128,12 @@ for (const engine of [chromium, firefox]) {
     const popup = await openPopup(browser, page, origin, name);
     popup.on('pageerror', error => errors.push(error.message));
     popup.setDefaultTimeout(6000);
+    await popup.locator('#inline').waitFor();
+    assert.equal(await popup.isChecked('#inline'), false);
+    await popup.check('#inline');
+    await popup.getByText('Inline controls enabled.').waitFor();
+    await popup.uncheck('#inline');
+    await popup.getByText('Inline controls disabled.').waitFor();
     await popup.fill('#code', await page.textContent('#pair-code'));
     await popup.click('#pair button');
     const action = label => popup.locator('#context').getByRole('button', { name: label, exact: true }).click();
@@ -213,3 +230,149 @@ for (const engine of [chromium, firefox]) {
     }
   });
 }
+
+for (const engine of [chromium, firefox]) {
+  const name = engine.name();
+  test(name + ' inline controls track recycled posts, replies, profiles and list navigation locally', { timeout: 30000 }, async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 375, height: 812 } });
+    page.setDefaultTimeout(5000);
+    const errors = [], requests = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.route('**/*', route => {
+      requests.push(route.request().url());
+      return route.fulfill({ contentType: 'text/html', body: '<!doctype html><body></body>' });
+    });
+    const base = 'https://bsky.app/profile/a-by-b.test';
+    const root = base + '/post/root';
+    await page.goto(root + '?secret=1#private');
+    await page.evaluate(() => {
+      window.sent = [];
+      window.browser = { runtime: {
+        onMessage: { addListener(f) { window.revoke = f; }, removeListener() {} },
+        async sendMessage(message) { window.sent.push(message); return true; },
+      } };
+    });
+    const files = unpack(await extensionArchive('https://automod.example', name));
+    const inject = () => page.addScriptTag({ content: files.get('inline.js').toString() });
+    await inject();
+    await inject();
+    const menu = '<div><button data-testid="postDropdownBtn">More</button></div>';
+    const quote = '<div role="link"><a aria-label="quoted date" href="' + base + '/post/quote">date</a></div>';
+    const stamp = '<a aria-label="date" href="' + base + '/post/reply?q=secret#x">date</a>';
+    await page.locator('body').evaluate((body, html) => { body.innerHTML = html; },
+      '<div data-testid="postThreadScreen"><div data-testid="postThreadItem-by-a-by-b.test">' + quote + menu + '</div>' +
+      '<div role="link" data-testid="postThreadItem-by-a-by-b.test">' + quote + stamp + menu + '</div>' +
+      '<div role="link" data-testid="feedItem-by-a-by-b.test">' + quote + menu + '</div></div>');
+    const shields = page.getByRole('button', { name: 'Post · Bluesky automod' });
+    await shields.nth(1).waitFor();
+    assert.equal(await shields.count(), 2, 'skip a row with only a quote');
+    await page.mouse.wheel(0, 100);
+    await shields.first().evaluate(button => button.click());
+    const sent = () => page.evaluate(() => window.sent);
+    assert.deepEqual(await sent(), []);
+    assert.equal(requests.length, 1);
+    const preview = page.getByRole('button', { name: 'Preview likers' });
+    await shields.first().focus();
+    await page.keyboard.press('Enter');
+    await preview.waitFor();
+    await page.keyboard.press('Escape');
+    await preview.waitFor({ state: 'hidden' });
+    await shields.first().click();
+    await preview.click();
+    await shields.nth(1).click();
+    await preview.click();
+    await shields.nth(1).click();
+    await page.locator('a[aria-label=date]').evaluate(a => { a.href = '/profile/a-by-b.test/post/reused'; });
+    await preview.click();
+    assert.equal((await sent()).length, 2, 'stale open menu cannot target a recycled row');
+    await shields.nth(1).click();
+    await preview.click();
+    await shields.nth(1).click();
+    await page.getByRole('button', { name: 'Manage author' }).click();
+    const navigate = (url, html) => page.evaluate(({ url, html }) => {
+      history.pushState({}, '', url);
+      document.body.innerHTML = html;
+    }, { url, html });
+    await navigate(base, '<div><button data-testid="profileHeaderDropdownBtn">More</button></div>');
+    await page.getByRole('button', { name: 'Profile · Bluesky automod' }).click();
+    await navigate(base + '/lists/key?ignored=1', '<div data-testid="profileListScreen"><div>' +
+      '<button data-testid="moreOptionsBtn">More</button></div></div>');
+    await page.getByRole('button', { name: 'List · Bluesky automod' }).click();
+    const open = (href, preview = false) => ({ type: 'automod-open', href, preview });
+    assert.deepEqual(await sent(), [open(root, true), open(base + '/post/reply', true),
+      open(base + '/post/reused', true), open(base), open(base), open(base + '/lists/key')]);
+    await page.evaluate(() => window.revoke({ type: 'automod-remove' }));
+    assert.equal(await page.locator('[data-automod-control]').count(), 0);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(errors, []);
+  });
+}
+
+test('installed Chromium extension opens a private panel and saves a named rule from the feed', { timeout: 45000 }, async t => {
+  const { origin, app, repo } = await host(t);
+  const dir = await mkdtemp(join(tmpdir(), 'automod-unpacked-'));
+  const files = unpack(await extensionArchive(origin, 'chromium'));
+  // Pre-grant the optional origin only in this temporary profile. Headless
+  // Chromium cannot click its native site-permission prompt.
+  const manifest = JSON.parse(files.get('manifest.json'));
+  manifest.host_permissions.push(...manifest.optional_host_permissions);
+  delete manifest.optional_host_permissions;
+  files.set('manifest.json', JSON.stringify(manifest));
+  for (const [file, contents] of files) await writeFile(join(dir, file), contents);
+  const ctx = await chromium.launchPersistentContext('', {
+    channel: 'chromium', headless: true, ignoreHTTPSErrors: true,
+    args: ['--disable-extensions-except=' + dir, '--load-extension=' + dir],
+  });
+  t.after(async () => { await ctx.close(); await rm(dir, { recursive: true, force: true }); });
+  ctx.setDefaultTimeout(7500);
+  const worker = ctx.serviceWorkers()[0] ?? await ctx.waitForEvent('serviceworker');
+  const dash = await ctx.newPage();
+  await dash.goto(origin);
+  await dash.fill('#account', alice);
+  await dash.click('#sign-in');
+  await dash.click('#connect');
+  await dash.locator('#disconnect').waitFor();
+  const admin = (...args) => app.admin({ did: alice, args });
+  await app.admin({ did: alice, args: ['rules', 'activate', '-'], draft: { lists: [{ name: 'Private group' }], rules: [] } });
+  const [pair] = await admin('extension', 'pair', 'manage', 'Inline browser');
+  const popup = await ctx.newPage();
+  await popup.goto(new URL('popup.html', worker.url()).href);
+  await popup.fill('#code', pair.code);
+  await popup.click('#pair button');
+  await popup.locator('#connected').waitFor();
+  const feed = await ctx.newPage();
+  await feed.route('https://bsky.app/**', route => route.fulfill({ contentType: 'text/html',
+    body: '<div role="link" data-testid="feedItem-by-' + target + '">' +
+      '<a href="/profile/' + target + '/post/liked" aria-label="date">date</a>' +
+      '<div><button data-testid="postDropdownBtn">More</button></div></div>' }));
+  await feed.goto('https://bsky.app/');
+  const shield = feed.getByRole('button', { name: 'Post · Bluesky automod' });
+  await shield.click();
+  const next = ctx.waitForEvent('page');
+  await feed.getByRole('button', { name: 'Preview likers' }).click();
+  const panel = await next;
+  await panel.getByText('1 proposed blocks').waitFor();
+  assert.ok(panel.url().startsWith(new URL('popup.html', worker.url()).href));
+  assert.equal(await feed.evaluate(() => document.body.innerText.includes('Private group')), false);
+  await panel.getByLabel('Private list').selectOption('Private group');
+  await panel.getByLabel('Recurring rule name').fill('From the feed');
+  await panel.getByText('Create recurring rule').click();
+  await panel.click('#yes');
+  await panel.getByText(/Saved. Changes/).waitFor();
+  const [policy] = await admin('rules', 'show');
+  assert.equal(policy.rules[0].list, 'Private group');
+  assert.equal(policy.rules[0].name, 'From the feed');
+  assert.deepEqual(policy.rules[0].likesOf, ['at://' + target + '/app.bsky.feed.post/liked']);
+  assert.equal(repo.records.size, 0);
+  await panel.close();
+  await shield.click();
+  const author = ctx.waitForEvent('page');
+  await feed.getByRole('button', { name: 'Manage author' }).click();
+  const profile = await author;
+  await profile.getByRole('button', { name: 'Add to list' }).click();
+  await profile.click('#yes');
+  await profile.getByText(/Saved. Changes/).waitFor();
+  assert.deepEqual((await admin('rules', 'show'))[0].lists[0].subjects, [target]);
+});

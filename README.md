@@ -59,17 +59,22 @@ The hosted dashboard builds a Firefox or Chromium extension for its own HTTPS or
 1. In Firefox desktop 140 or later, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select the Firefox ZIP. This unsigned development build needs to be loaded again after a restart.
 2. For Chromium, extract the Chromium ZIP, open `chrome://extensions`, enable **Developer mode**, and choose **Load unpacked**. Select the folder containing `manifest.json`. Keep that folder in place.
 3. In the dashboard, give the browser a name and choose **Read only** or **Read and moderate**. Create a pairing code and paste it into the toolbar popup within ten minutes. Each code works once.
+4. Optionally select **Show Automod controls on bsky.app** in the toolbar popup and grant site access. Turn it off there to remove the controls and revoke site access. The toolbar still works without this permission.
+
+Select the shield next to a post’s menu to **Preview likers** or **Manage author**. Use **Block once** for the reviewed accounts, or name a recurring rule, optionally choose a private list, and save it. A profile shield opens that account’s moderation history and controls. A list shield shows coverage or opens the dashboard to review a Snapshot or Mirror.
+
+Actions use the account paired with the extension, even if you switch accounts on Bluesky. Check the account shown in the extension before confirming. The controls work on the Bluesky website. If the site layout changes or a post has no identifiable link, open it and use the toolbar popup.
 
 | Open the popup on | Available actions |
 | --- | --- |
 | Profile | View recorded ownership, matching reasons and recent changes. With moderation access, block an account, release an owned block, keep a block, clear a hold, allowlist the account or add it to a private list. |
-| Post | With moderation access, preview the current likers, page through proposed blocks, queue the preview once or save a recurring rule. |
+| Post | With moderation access, preview the current likers, page through proposed blocks, queue the preview once or save a recurring rule with an optional private list. |
 | Moderation list | Verify saved individual block coverage or open the dashboard with Snapshot or Mirror preselected. Review the membership and exceptions there before importing. |
 | Other pages | View automation status, pending batches and recent errors. Moderators can pause and resume automation. |
 
 Profile status comes from private history. An untracked profile may already have a manual block. Automod checks the repository before writing. Blocking requires the account's existing Bluesky automation grant. Saving an allowlist entry, a private list member or a recurring rule has the same effect as **Save and activate** in the dashboard, including clearing unfinished batches.
 
-The popup reads the current tab on demand. It sends profile and list identifiers to the paired server when opened and sends a post identifier when you ask for a preview. It ignores query strings, fragments and unrelated pages. There are no content scripts, background listeners or analytics. Dashboard links use your regular sign-in. The device token lives in browser-local storage and stays valid across dashboard sign-outs. Unpair in the popup or revoke the device in the dashboard, especially before removing the extension. Revocation stops future requests. It leaves existing blocks, saved rules and queued work intact.
+The toolbar reads the current tab on demand. With site access enabled, a content script adds the buttons locally. Scrolling sends nothing to the dashboard. Choosing a profile, author or list sends its identifier to the paired server. A post identifier is sent when you request a preview. Query strings and fragments are discarded. The background script opens an extension window or tab for private details, pairing and confirmations. These stay outside the Bluesky page. Dashboard links use your regular sign-in. The device token lives in browser-local storage and stays valid across dashboard sign-outs. Unpair in the popup or revoke the device in the dashboard, especially before removing the extension. Revocation stops future requests. It leaves existing blocks, saved rules and queued work intact.
 
 The operator can manage the same pairings from the CLI.
 
@@ -343,7 +348,7 @@ npm run test:browsers
 npm run test:mutations
 ```
 
-Firefox and Chromium use a temporary HTTPS dashboard and simulated Bluesky sign-in. The tests download the browser-specific package and run its popup in a separate browser context with simulated tab and extension storage APIs. They exercise pairing, cancellation, blocking, release, unpairing, rule editing, history and mobile layout. They also disconnect the progress stream during an active run and check that reconnecting recovers missed changes while retaining unsaved edits. Native add-on installation and toolbar permissions still need a separate check.
+Firefox and Chromium use a temporary HTTPS dashboard and simulated Bluesky sign-in. The tests download the browser-specific package and run its popup in a separate browser context with simulated tab and extension storage APIs. They exercise pairing, cancellation, blocking, release, unpairing, rule editing, history and mobile layout. They also disconnect the progress stream during an active run and check that reconnecting recovers missed changes while retaining unsaved edits. Both engines exercise the packaged controls on simulated Bluesky pages, including recycled posts and same-author replies. A separate Chromium test installs the unpacked extension with the optional site pre-granted in a disposable profile and saves a named rule through the real dashboard API. Native permission prompts and Firefox installation need a separate check.
 
 The mutation runner copies tracked files to a temporary directory, verifies each baseline, injects one known regression at a time and requires its designated test to fail. A stale mutation or surviving change fails the run. The count measures detection of those specific regressions.
 

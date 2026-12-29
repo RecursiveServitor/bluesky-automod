@@ -952,6 +952,7 @@ test('extension manages individual blocks, adds to private policy, and queues on
   });
   const preview = await call('preview', post);
   assert.equal(preview.total, 3);
+  assert.deepEqual(preview.lists, ['Saved']);
   assert.deepEqual(preview.candidates, [target]);
   assert.deepEqual((await call('candidates', { id: preview.previewId, page: 1 })).candidates, [target]);
   await call('candidates', { id: pair.id, page: 1 }, 400);
@@ -969,6 +970,16 @@ test('extension manages individual blocks, adds to private policy, and queues on
   assert.deepEqual(policy.lists[0].subjects, [outsider, target]);
   assert.deepEqual(policy.rules.map(row => row.name), ['Existing', 'Watch likes']);
   assert.deepEqual(policy.rules[1].likesOf, ['at://' + alice + '/app.bsky.feed.post/test123']);
+  const named = { ...post, name: 'Named likes', list: 'Saved' };
+  await call('watch', { ...named, list: 'Missing' }, 409);
+  await call('watch', { ...named, list: null }, 409);
+  assert.equal((await call('watch', named)).changed, true);
+  assert.equal((await call('watch', named)).changed, false);
+  assert.equal((await call('watch', { ...post, name: 'Ungrouped' })).changed, false);
+  const updated = (await a.send('/api/rules')).data;
+  assert.equal(updated.rules.length, 3);
+  assert.equal(updated.rules[2].list, 'Saved');
+  assert.deepEqual(updated.rules[2].likesOf, policy.rules[1].likesOf);
   assert.equal((await call('disconnect')).revoked, true);
   await call('status', {}, 401);
 });

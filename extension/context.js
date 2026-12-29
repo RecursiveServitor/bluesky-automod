@@ -1,4 +1,4 @@
-// The only input from a tab is its URL. Keep tracking parameters and fragments local.
+// Accept only Bluesky routes. Keep tracking parameters and fragments local.
 export function blueskyContext(raw) {
   try {
     const url = new URL(raw);

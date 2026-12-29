@@ -28,20 +28,28 @@ test('popup recognizes only Bluesky targets and drops all query and fragment inf
   assert.equal(blueskyContext(), undefined);
 });
 
-test('extension packages contain only the selected host, activeTab and local storage permissions', async () => {
+test('extension packages keep inline controls optional and restrict site access to Bluesky and the paired host', async () => {
   const origin = 'https://automod.example:8443';
   for (const name of ['firefox', 'chromium']) {
     const bytes = await extensionArchive(origin, name);
     const entries = unpack(bytes);
     const manifest = JSON.parse(entries.get('manifest.json'));
-    assert.deepEqual(manifest.permissions, ['activeTab', 'storage']);
+    assert.deepEqual(manifest.permissions, ['activeTab', 'storage', 'scripting']);
     assert.deepEqual(manifest.host_permissions, ['https://automod.example/*']);
     assert.equal(manifest.content_scripts, undefined);
-    assert.equal(manifest.background, undefined);
+    assert.deepEqual(manifest.optional_host_permissions, ['https://bsky.app/*']);
+    assert.equal(manifest.web_accessible_resources, undefined);
+    assert.deepEqual(manifest.background, name === 'firefox' ?
+      { scripts: ['background.js'] } : { service_worker: 'background.js' });
+    for (const file of ['background.js', 'inline.js']) {
+      const code = entries.get(file).toString();
+      assert.doesNotMatch(code, /fetch\(|storage\.|automod.example/);
+      assert.match(code, /function blueskyContext/);
+    }
     assert.equal(!!manifest.browser_specific_settings, name === 'firefox');
     assert.ok(entries.has(manifest.action.default_popup));
     assert.ok(entries.get('config.js').toString().includes(origin));
-    assert.equal(entries.size, 7);
+    assert.equal(entries.size, 9);
   }
   for (const invalid of ['http://example.com', 'https://*.example.com', origin + '/extra', 'https://user@example.com']) {
     await assert.rejects(extensionArchive(invalid, 'firefox'));
@@ -73,4 +81,59 @@ test('pairing expiry, hash-only persistence and device revocation survive restar
   store.close();
   store = openStore(dir);
   assert.equal(store.extension(device.token), undefined);
+});
+
+test('inline registration follows site permission and accepts only local top-frame requests', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const files = unpack(await extensionArchive('https://automod.example', 'firefox'));
+  const listeners = {};
+  const hook = key => ({ addListener(handler) { listeners[key] = handler; } });
+  let granted = false;
+  const scripts = [], injections = [], removals = [], panels = [];
+  const site = 'https://bsky.app/*';
+  const browser = {
+    permissions: {
+      contains: async ({ origins }) => granted && origins.length === 1 && origins[0] === site,
+      onAdded: hook('added'), onRemoved: hook('removed'),
+    },
+    runtime: { id: 'device', getURL: path => 'moz-extension://device/' + path,
+      onMessage: hook('request'), onInstalled: hook('install'), onStartup: hook('startup') },
+    scripting: {
+      getRegisteredContentScripts: async () => scripts,
+      registerContentScripts: async items => scripts.push(...items),
+      unregisterContentScripts: async () => scripts.pop(),
+      executeScript: async opts => injections.push(opts),
+    },
+    tabs: { query: async () => [{ id: 8 }], sendMessage: async (id, msg) => removals.push([id, msg.type]) },
+    windows: { create: async ({ url }) => panels.push(url) },
+  };
+  runInNewContext(files.get('background.js').toString(), { browser, URL, URLSearchParams, console });
+  await listeners.install();
+  assert.equal(scripts.length, 0);
+  assert.equal(injections.length, 0);
+  const sender = { id: 'device', url: 'https://bsky.app/', frameId: 0, tab: { id: 8 } };
+  const msg = { type: 'automod-open', href: 'https://bsky.app/profile/a.example?private=1#x' };
+  const open = (params = {}, from = {}) => new Promise(resolve =>
+    listeners.request({ ...msg, ...params }, { ...sender, ...from }, resolve));
+  assert.equal(await open(), false);
+  granted = true;
+  listeners.added({ origins: [site] });
+  await listeners.startup();
+  assert.equal(scripts.length, 1);
+  assert.equal(scripts[0].matches.join(','), site);
+  assert.equal(injections[0].files[0], 'inline.js');
+  assert.equal(injections[0].target.tabId, 8);
+  assert.equal(await open({}, { frameId: 1 }), false);
+  assert.equal(await open({}, { url: 'https://bsky.app.example/' }), false);
+  assert.equal(await open({ href: 'https://example.com/profile/b.test' }), false);
+  assert.equal(await open({ preview: true }), false);
+  assert.equal(panels.length, 0);
+  assert.equal(await open(), true);
+  assert.equal(panels[0], 'moz-extension://device/popup.html#target=https%3A%2F%2Fbsky.app%2Fprofile%2Fa.example');
+  granted = false;
+  listeners.removed({ origins: [site] });
+  await listeners.startup();
+  assert.equal(scripts.length, 0);
+  assert.deepEqual(removals, [[8, 'automod-remove']]);
+  assert.equal(await open(), false);
 });

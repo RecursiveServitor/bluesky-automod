@@ -10,6 +10,10 @@ const host = 'hosted/app.test.mjs';
 const recovery = 'testing/recovery.test.mjs';
 const browsers = 'testing/browsers.mjs';
 const cases = [
+  ['recycled-post', 'extension/inline.js', 'target(anchor) !== original', 'false',
+    browsers, 'chromium inline controls'],
+  ['list-assignment', 'hosted/extensions.mjs', 'rule.list === list', 'true',
+    host, 'extension manages individual blocks'],
   ['stream-isolation', 'hosted/events.mjs', 'broadcast(group, frame(did, refresh));',
     'for (const target of groups.values()) broadcast(target, frame(did, refresh));',
     host, 'event streams isolate accounts'],
