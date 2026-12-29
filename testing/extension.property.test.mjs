@@ -49,7 +49,9 @@ test('extension packages keep inline controls optional and restrict site access 
     assert.equal(!!manifest.browser_specific_settings, name === 'firefox');
     assert.ok(entries.has(manifest.action.default_popup));
     assert.ok(entries.get('config.js').toString().includes(origin));
-    assert.equal(entries.size, 9);
+    assert.ok(entries.has('badges.js'));
+    assert.ok(entries.has('badges.css'));
+    assert.equal(entries.size, 11);
   }
   for (const invalid of ['http://example.com', 'https://*.example.com', origin + '/extra', 'https://user@example.com']) {
     await assert.rejects(extensionArchive(invalid, 'firefox'));

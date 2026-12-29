@@ -1,7 +1,7 @@
 import { chmodSync, closeSync, lstatSync, openSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { historyReader } from './history.mjs';
+import { historyGroup, historyReader } from './history.mjs';
 
 export function openDatabase(path) {
   try {
@@ -56,6 +56,7 @@ export function accountStore(db) {
     CREATE INDEX IF NOT EXISTS state_events_account ON state_events(account, id);
     CREATE INDEX IF NOT EXISTS state_events_subject ON state_events(account, subject, id);
     CREATE INDEX IF NOT EXISTS state_events_run ON state_events(account, run, id);
+    CREATE INDEX IF NOT EXISTS state_events_group ON state_events(account, ${historyGroup}, json_extract(value,'$.action'), id);
     CREATE TABLE IF NOT EXISTS state_previews (
       account TEXT NOT NULL REFERENCES state_accounts(did), id TEXT NOT NULL, value TEXT NOT NULL,
       PRIMARY KEY (account, id)

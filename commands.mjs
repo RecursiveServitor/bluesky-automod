@@ -8,7 +8,7 @@ import { normalizePolicy, policyOf, revisionOf } from './policy.mjs';
 import { planMutes } from './moderation.mjs';
 import { execute, recordEvent, muteEvent } from './reconcile.mjs';
 import {
-  capture, editorRevision, idPattern, inspect, inspectList, policyRevision, remainingCandidates, releasePlan, retainApprovals, reviewedPlan, undoPlan, validRuleArgs,
+  capture, editorRevision, idPattern, inspect, inspectList, policyRevision, remainingCandidates, releasePlan, retainApprovals, reviewedPlan, singleRuleDraft, undoPlan, validRuleArgs,
 } from './review.mjs';
 import { readSubmission, SubmissionError, submissionReceipt, submittedPlan } from './submission.mjs';
 import { accountStore, openDatabase } from './state.mjs';
@@ -24,7 +24,7 @@ const usage = `Usage:
   ./automod [--config FILE] tick|recover
   ./automod [--config FILE] pause|unpause
   ./automod [--config FILE] history [DID]
-  ./automod [--config FILE] history page [account=HANDLE_OR_DID] [tracked=N] [changes=N] [through=N] [batch=PREVIEW_ID] [candidates=N]
+  ./automod [--config FILE] history page [account=HANDLE_OR_DID] [tracked=N] [changes=N] [through=N] [group=runs|run=RUN_ID] [batch=PREVIEW_ID] [candidates=N]
   ./automod [--config FILE] keep|release|resume DID
   ./automod [--config FILE] undo RUN_ID
   ./automod [--config FILE] submit FILE [LIST]
@@ -45,7 +45,8 @@ const usage = `Usage:
   ./automod [--config FILE] imports remove LIST DID
   ./automod [--config FILE] profiles DID [DID ...]
   ./automod [--config FILE] rules show|active|status
-  ./automod [--config FILE] rules preview|activate FILE
+  ./automod [--config FILE] rules preview FILE [rule=NAME]
+  ./automod [--config FILE] rules activate FILE
   ./automod [--config FILE] rules once|queue|discard PREVIEW_ID
   ./automod serve [--config FILE] [--port PORT]
   ./automod host --origin HTTPS_ORIGIN [--port PORT] [--interval-seconds SECONDS]
@@ -248,9 +249,15 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       throw new Error('Rules have changed. Reload the active rules before editing them.');
     }
     if (draft && draft.lists === undefined && active.lists?.length) draft.lists = active.lists;
-    const updated = await normalizePolicy({ ...config, lists: [] }, draft);
+    const selected = argument === 'preview' && positionals[3]?.slice(5).trim();
+    const updated = await normalizePolicy({ ...config, lists: [] },
+      selected ? singleRuleDraft(draft, selected, active) : draft);
     if (argument === 'preview') {
-      const { plan } = await inspect(updated, pds, structuredClone(state), { excluded: true, submissions: submissions() });
+      const report = await inspect(updated, pds, structuredClone(state), {
+        excluded: true, submissions: selected ? [] : submissions(),
+      });
+      // Reconciliation can also report unrelated ownership changes.
+      const plan = selected ? report.plan.filter(row => row.evidence?.length) : report.plan;
       const candidates = plan.filter(row => row.action === 'create');
       let previewId;
       if (candidates.length) {
@@ -265,7 +272,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
           await save();
         }
       }
-      emit({ policy: policyOf(updated, editRevision), plan, previewId });
+      emit({ policy: policyOf(updated, editRevision), plan, previewId, ...(selected && { rule: selected }) });
     } else {
       await checkConfig();
       const policy = policyOf(updated);

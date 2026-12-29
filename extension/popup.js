@@ -1,3 +1,4 @@
+import { actionNames, actionLabel, badge, muteStates } from './badges.js';
 import { origin } from './config.js';
 import { blueskyContext } from './context.js';
 
@@ -15,7 +16,7 @@ if (launch.has('target')) {
   const toggle = $('inline');
   api.permissions.contains(site).then(enabled => {
     toggle.checked = enabled;
-    $('inline-setting').hidden = false;
+    $('preferences').hidden = $('inline-setting').hidden = false;
   });
   toggle.onchange = async () => {
     const enable = toggle.checked;
@@ -166,7 +167,7 @@ function showStatus() {
   const bar = $('status');
   const line = node('div', '', 'split');
   const mode = status.paused ? 'Paused' : status.authorized ? 'Automation on' : 'Automation disconnected';
-  line.append(node('strong', mode), button('History · ' + status.pending + ' pending', () => dashboard('history')));
+  line.append(node('strong', mode), button(status.pending ? 'History · ' + status.pending + ' pending' : 'History', () => dashboard('history')));
   bar.replaceChildren(line);
   if (status.scope === 'manage') {
     line.append(button(status.paused ? 'Resume' : 'Pause', async () => {
@@ -177,15 +178,12 @@ function showStatus() {
   if (status.lastRun?.error) bar.append(node('p', status.lastRun.error, 'error'));
 }
 
-const actionNames = {
-  block: 'Block', mute: 'Mute', 'mute-reposts': 'Mute reposts', 'mute-quotes': 'Mute quote posts',
-};
 function chooseAction() {
   const label = node('label', 'Action');
   const select = node('select');
   select.setAttribute('aria-label', 'Action');
-  for (const [action, title] of Object.entries(actionNames)) {
-    const option = new Option(title + (action === 'block' ? ' (public)' : ''), action);
+  for (const action of Object.keys(actionNames)) {
+    const option = new Option(actionLabel(action), action);
     option.disabled = action !== 'block' && !status.muteAuthorized;
     select.add(option);
   }
@@ -203,7 +201,7 @@ function save(label, action, data) {
       ' for likes on ' + context.actor + ' / ' + input.key :
       action === 'allow' ? 'Allowlist ' + input.actor : 'Include ' + input.actor + destination;
     const warning = status.pending ? ' Pending batches keep their approvals and skip withdrawn matches.' : '';
-    ask(description + '?' + (input.moderation ? ' Action: ' + actionNames[input.moderation] + '.' : '') + ' This updates active rules.' + warning, 'Save and activate', async () => {
+    ask(description + '?' + (input.moderation ? ' Action: ' + actionLabel(input.moderation) + '.' : '') + ' This updates active rules.' + warning, 'Save and activate', async () => {
       const result = await command(action, input);
       await refresh();
       notice(result.changed ? 'Saved. Changes apply on the next active check.' : 'Already saved.');
@@ -224,15 +222,21 @@ function privateList(lists, optional = false) {
 async function profile() {
   const { subject, entry, events, allowed, lists, defaults } = await command('profile', { actor: context.actor });
   const actor = subject;
-  const names = { held: 'On hold', owned: 'Blocked by automod', external: 'Existing block',
+  const names = { held: 'On hold', owned: 'Managed by Automod', external: 'Existing block',
     creating: 'Create pending', deleting: 'Removal pending' };
-  panel.append(node('h1', context.actor === actor ? 'Profile' : '@' + context.actor), node('small', actor),
-    node('p', names[entry?.kind] ?? 'No tracked block'));
+  panel.append(node('h1', context.actor === actor ? actor : '@' + context.actor, 'profile-name'));
+  if (context.actor !== actor) panel.append(node('small', actor));
+  const blockStatus = node('p', names[entry?.kind] ?? 'No tracked block');
+  if (entry?.kind === 'held') blockStatus.replaceChildren(badge('block', 'Block on hold'));
+  else if (entry?.kind && entry.kind !== 'mute') blockStatus.prepend(badge('block'), ' ');
+  panel.append(blockStatus);
   if (allowed) panel.append(node('p', 'On your allowlist'));
   if (entry?.reason) panel.append(node('small', entry.reason));
   const mute = entry?.mute;
   if (mute) {
-    panel.append(node('p', (actionNames[mute.moderation] ?? 'Mute reposts and quote posts') + ' · ' + mute.kind));
+    const currentMute = node('p', '', 'mute-status');
+    currentMute.append(badge(mute.moderation), ' ', muteStates[mute.kind] ?? mute.kind);
+    panel.append(currentMute);
     if (mute.reason) panel.append(node('small', mute.reason));
     if (mute.rules?.length) panel.append(node('small', mute.rules.join(' · ')));
   }
@@ -247,20 +251,31 @@ async function profile() {
   if (events.length) {
     const changes = node('details');
     changes.append(node('summary', 'Recent changes'));
-    for (const event of events) changes.append(node('p', event.action + ' · ' + new Date(event.at).toLocaleString()));
+    for (const event of events) {
+      const item = node('p');
+      item.append(badge(event.moderation), ' ', event.action.replaceAll('-', ' ') + ' · ' + new Date(event.at).toLocaleString());
+      changes.append(item);
+    }
     panel.append(changes);
   }
   panel.append(row(button('View history', () => dashboard('history', { subject }))));
   if (status.scope !== 'manage' || actor === device.did) return;
   const actions = row();
+  const privateActions = node('div', '', 'private-actions');
+  const publicActions = node('div', '', 'public-actions');
   function action(label, name, question) {
-    actions.append(button(label, () => ask(actor + ' · ' + question, label, async () => {
+    const control = button(label, () => ask(actor + ' · ' + question, label, async () => {
       const result = await command(name, { actor });
       await refresh();
       notice(!actionNames[name] ? 'Account checked. Status updated.' : result.muted ? 'Muted.' :
         result.alreadyMuted ? 'Already muted.' : result.created ? 'Blocked.' :
         result.held ? 'On hold.' : result.excluded ? 'Excluded.' : 'Already blocked.');
-    }), true));
+    }));
+    if (!actionNames[name]) return actions.append(control);
+    control.className = 'action-choice';
+    control.dataset.action = name;
+    control.replaceChildren(badge(name, label));
+    (name === 'block' ? publicActions : privateActions).append(control);
   }
   if ((!entry || ['mute', 'held'].includes(entry.kind)) && !allowed && status.authorized && !status.paused) {
     if (entry?.kind !== 'held') action('Block', 'block', 'Create a public individual block?');
@@ -272,20 +287,26 @@ async function profile() {
     }
   }
   if (mute?.kind === 'owned' && status.muteAuthorized) {
-    action('Release mute', 'release-mute', 'Restore the previous mute setting and put muting on hold?');
+    action('Restore previous mute', 'release-mute', 'Restore the previous mute setting and put muting on hold?');
   }
-  if (['external', 'owned'].includes(mute?.kind)) action('Keep mute', 'keep-mute', 'Keep the mute manually?');
+  if (['external', 'owned'].includes(mute?.kind)) action('Keep mute manually', 'keep-mute', 'Keep the mute manually?');
   if (['held', 'pending'].includes(mute?.kind)) action('Clear mute hold', 'resume-mute', 'Let rules manage this mute again?');
   if (status.authorized && (['owned', 'creating'].includes(entry?.kind) || entry?.deleteMode === 'release')) {
-    action('Release', 'release', 'Release this owned block and put the account on hold?');
+    action('Unblock and hold', 'release', 'Release this owned block and put the account on hold?');
   }
-  if (['external', 'owned'].includes(entry?.kind)) action('Keep', 'keep', 'Keep the block and give up automod ownership?');
+  if (['external', 'owned'].includes(entry?.kind)) action('Keep manually', 'keep', 'Keep the block and give up automod ownership?');
   if (entry?.kind === 'held') action('Clear hold', 'resume', 'Let rules manage this account again?');
   if (!allowed) actions.append(save('Allowlist', 'allow', () => ({ actor })));
-  panel.append(actions);
+  if (privateActions.childElementCount) panel.append(node('h2', 'Private mutes'), privateActions);
+  if (publicActions.childElementCount) panel.append(node('h2', 'Public action'), publicActions);
+  if (actions.childElementCount) panel.append(actions);
   if (lists.length) {
     const select = privateList(lists);
-    panel.append(save('Add to list', 'add', () => ({ actor, list: select.value, moderation: defaults?.[select.value] ?? 'block' })));
+    const outcome = node('div', '', 'list-outcome');
+    const update = () => outcome.replaceChildren(badge(defaults?.[select.value]));
+    select.onchange = update;
+    update();
+    panel.append(outcome, save('Add to list', 'add', () => ({ actor, list: select.value, moderation: defaults?.[select.value] ?? 'block' })));
   }
 }
 
@@ -316,7 +337,7 @@ async function post() {
       throw error;
     } finally { choice.disabled = false; }
     panel.replaceChildren(node('h1', report.creates + (blocking ? ' proposed block' : ' proposed mute') + (report.creates === 1 ? '' : 's')), node('small', report.total + (report.total === 1 ? ' matching account' : ' matching accounts')));
-    panel.append(node('small', context.actor + ' · ' + context.key), choice.parentElement);
+    panel.append(node('small', context.actor + ' · ' + context.key), badge(moderation), choice.parentElement);
     if (!status.muteAuthorized) panel.append(node('small', 'Enable private muting in dashboard Settings.'));
     if (report.creates) {
       const details = node('details');
@@ -344,6 +365,7 @@ async function post() {
           notice('Queued. Follow progress in Moderation history.');
         }), true)));
     }
+    panel.append(node('h2', 'Future checks'));
     const label = node('label', 'Recurring rule name');
     const input = node('input');
     input.value = 'Likes on ' + context.key;
@@ -362,7 +384,7 @@ async function moderationList() {
   const result = await command('list', { actor, key });
   panel.append(node('h1', result.list || 'Moderation list'), node('small', actor + ' · ' + key));
   if (result.list) {
-    panel.append(node('p', result.mode + ' · ' + result.blocked + ' blocked · ' + (result.action ? result.muted + ' muted · ' : '') + result.missing +
+    panel.append(badge(result.action), node('p', result.mode + ' · ' + result.blocked + ' blocked · ' + (result.action ? result.muted + ' muted · ' : '') + result.missing +
       ' missing · ' + result.held + ' held · ' + result.excluded + ' excluded'));
     if (result.error) panel.append(node('p', result.error, 'error'));
     panel.append(row(button('Manage imports', () => dashboard('imports'))));

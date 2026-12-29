@@ -115,12 +115,12 @@ for (const engine of [chromium, firefox]) {
     await page.fill('#account', alice);
     await page.click('#sign-in');
     await page.click('#connect');
-    await page.getByText('Block automation connected', { exact: true }).waitFor();
+    await page.getByText('Blocks enabled', { exact: true }).waitFor();
     await page.click('#add-rule');
     await page.fill('.rule-name', 'Quiet threads');
     await page.fill('.subjects', 'did:plc:newsubject');
     await page.click('#preview');
-    await page.locator('#result-rows').getByText('Would block').waitFor();
+    await page.locator('#result-rows').getByText('Public block').waitFor();
     await page.click('#close-result');
     await page.click('#activate');
     await page.getByText('Rules saved and activated.').waitFor();
@@ -129,7 +129,7 @@ for (const engine of [chromium, firefox]) {
     assert.equal(await page.inputValue('.rule-name'), 'Quiet threads');
     await page.click('#settings-tab');
     await page.click('#enable-mutes');
-    await page.getByText('Block automation connected', { exact: true }).waitFor();
+    await page.getByText('Blocks and mutes enabled', { exact: true }).waitFor();
     await page.click('#settings-tab');
     await page.getByText('Private muting enabled', { exact: true }).waitFor();
     await page.click('#extension summary');
@@ -143,6 +143,7 @@ for (const engine of [chromium, firefox]) {
     const popup = await openPopup(browser, page, origin, name);
     popup.on('pageerror', error => errors.push(error.message));
     popup.setDefaultTimeout(6000);
+    await popup.locator('#preferences summary').click();
     await popup.locator('#inline').waitFor();
     assert.equal(await popup.isChecked('#inline'), false);
     await popup.check('#inline');
@@ -154,15 +155,16 @@ for (const engine of [chromium, firefox]) {
     const action = label => popup.locator('#context').getByRole('button', { name: label, exact: true }).click();
     await action('Mute reposts');
     await popup.click('#yes');
-    await popup.getByText('Mute reposts · owned').waitFor();
+    await popup.locator('.mute-status').filter({ hasText: 'Managed by Automod' }).waitFor();
+    assert.equal(await popup.locator('.mute-status [data-action]').getAttribute('data-action'), 'mute-reposts');
     assert.equal(repo.mutes.get(target), 1);
-    await action('Release mute');
+    await action('Restore previous mute');
     await popup.click('#yes');
-    await popup.getByText('Mute reposts · held').waitFor();
+    await popup.locator('.mute-status').filter({ hasText: 'On hold' }).waitFor();
     assert.equal(repo.mutes.size, 0);
     await action('Clear mute hold');
     await popup.click('#yes');
-    await popup.getByText('Mute reposts · held').waitFor({ state: 'hidden' });
+    await popup.locator('.mute-status').filter({ hasText: 'On hold' }).waitFor({ state: 'hidden' });
     await action('Block');
     assert.ok((await popup.textContent('#acting')).includes(alice));
     assert.ok((await popup.textContent('#question')).includes(target));
@@ -170,23 +172,24 @@ for (const engine of [chromium, firefox]) {
     assert.equal(repo.records.size, 0);
     await action('Block');
     await popup.click('#yes');
-    await popup.getByText('Blocked by automod').waitFor();
+    await popup.getByText('Managed by Automod').waitFor();
     assert.deepEqual([...repo.records.values()].map(row => row.value.subject), [target]);
     await popup.reload();
-    await action('Release');
+    await action('Unblock and hold');
     await popup.click('#yes');
-    await popup.getByText('On hold', { exact: true }).waitFor();
+    await popup.getByText('Block on hold', { exact: true }).waitFor();
     assert.equal(repo.records.size, 0, 'Release must delete the block');
     await popup.click('#disconnect');
     await popup.click('#yes');
     await popup.locator('#pair').waitFor();
     await page.reload();
     await page.click('#history-tab');
-    await page.locator('#tracked').getByText('On hold').waitFor();
+    await page.locator('#tracked').getByText('Block on hold').waitFor();
     await page.locator('#tracked').getByRole('button', { name: 'Clear hold' }).click();
     await page.locator('#notice').getByText('Hold cleared.').waitFor();
     await page.click('#pause');
-    await page.getByText('Automation paused.', { exact: true }).waitFor();
+    await page.locator('#schedule.paused').waitFor();
+    assert.equal(await page.isVisible('#feedback'), false);
     await page.setViewportSize({ width: 375, height: 812 });
     for (const tab of ['history', 'rules']) {
       await page.click('#' + tab + '-tab');
@@ -209,7 +212,7 @@ for (const engine of [chromium, firefox]) {
     await page.click('#sign-in');
     await page.click('#settings-tab');
     await page.click('#enable-mutes');
-    await page.getByText('Block automation connected', { exact: true }).waitFor();
+    await page.getByText('Blocks and mutes enabled', { exact: true }).waitFor();
     await page.fill('#list-name', 'Quiet');
     await page.click('#new-list button');
     await page.selectOption('.list-action', 'mute-reposts');
@@ -220,15 +223,16 @@ for (const engine of [chromium, firefox]) {
     assert.equal(await page.textContent('.rule-moderation'), 'Mute reposts');
     await page.selectOption('.rule-action', 'mute');
     await page.click('#preview');
-    await page.locator('#result-rows').getByText(/Would apply · Mute/).waitFor();
-    assert.match(await page.textContent('#once'), /Mute once · 1 account/);
-    await page.click('#once');
+    await page.locator('#result-rows').getByText('Mute', { exact: true }).waitFor();
+    assert.match(await page.textContent('#once-top'), /Mute once · 1 account/);
+    assert.equal(await page.isVisible('#once'), false);
+    await page.click('#once-top');
     await page.getByText(/Batch queued/).waitFor();
     await admin('recover');
     assert.equal(repo.mutes.get(target), 7);
     await page.click('#history-tab');
     await page.click('#refresh-history');
-    await page.getByRole('button', { name: 'Release mute', exact: true }).click();
+    await page.getByRole('button', { name: 'Restore previous mute', exact: true }).click();
     await page.getByText('Previous mute setting restored.').waitFor();
     assert.equal(repo.mutes.size, 0);
     await page.click('#rules-tab');
@@ -262,7 +266,7 @@ for (const engine of [chromium, firefox]) {
     await page.fill('#account', alice);
     await page.click('#sign-in');
     await page.click('#connect');
-    await page.getByText('Block automation connected', { exact: true }).waitFor();
+    await page.getByText('Blocks enabled', { exact: true }).waitFor();
     await page.click('#add-rule');
     await page.fill('.rule-name', 'Test');
     await page.fill('.subjects', 'did:plc:a\ndid:plc:b\ndid:plc:c');
@@ -283,10 +287,10 @@ for (const engine of [chromium, firefox]) {
       await label('1 of 3 blocked');
       assert.equal(await page.locator('progress').getAttribute('max'), '3');
       await page.click('#history-tab');
-      await page.locator('#tracked').getByText('Tool-owned').first().waitFor();
+      await page.locator('#tracked').getByText('Managed by Automod').first().waitFor();
       second.resolve();
       await label('2 of 3 blocked');
-      await page.locator('#tracked').getByText('Tool-owned').nth(1).waitFor();
+      await page.locator('#tracked').getByText('Managed by Automod').nth(1).waitFor();
       assert.equal(await page.locator('progress').getAttribute('value'), '2');
       await page.click('#rules-tab');
       await page.click('#rules-list summary');
@@ -425,7 +429,7 @@ test('installed Chromium extension opens a private panel and saves a named rule 
   await dash.click('#sign-in');
   await dash.click('#settings-tab');
   await dash.click('#enable-mutes');
-  await dash.getByText('Block automation connected', { exact: true }).waitFor();
+  await dash.getByText('Blocks and mutes enabled', { exact: true }).waitFor();
   const admin = (...args) => app.admin({ did: alice, args });
   await app.admin({ did: alice, args: ['rules', 'activate', '-'], draft: { lists: [{ name: 'Private group' }], rules: [] } });
   const [pair] = await admin('extension', 'pair', 'manage', 'Inline browser');
@@ -543,7 +547,7 @@ for (const engine of [chromium, firefox]) {
     await admin('rules', 'discard', history.interruptedBatches[0].previewId);
     await app.admin({ did: alice, args: ['submit', '-'], draft: { dids: [target] } });
     await page.click('#history-tab');
-    const keep = page.locator('#tracked').getByRole('button', { name: 'Keep', exact: true });
+    const keep = page.locator('#tracked').getByRole('button', { name: 'Keep manually', exact: true });
     await keep.waitFor();
     for (const width of [320, 375, 420]) {
       await page.setViewportSize({ width, height: 812 });
@@ -677,7 +681,7 @@ for (const engine of [chromium, firefox]) {
     await page.fill('#account', alice);
     await page.click('#sign-in');
     await page.click('#connect');
-    await page.getByText('Block automation connected', { exact: true }).waitFor();
+    await page.getByText('Blocks enabled', { exact: true }).waitFor();
     const rules = [
       { name: 'Thread', list: 'Personal', likesOf: ['at://' + target + '/app.bsky.feed.post/liked'] },
       { name: 'Quiet', subjects: [target] },
@@ -736,6 +740,88 @@ for (const engine of [chromium, firefox]) {
       const main = await page.locator('.rule-editor').boundingBox();
       assert.equal(side.x >= main.x + main.width, width >= 1024);
     }
+    assert.deepEqual(errors, []);
+  });
+}
+
+for (const engine of [chromium, firefox]) {
+  test(engine.name() + ' previews exactly one filtered rule and groups large mixed runs across pages', async t => {
+    const { origin, repo, app } = await host(t);
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 844 } });
+    page.setDefaultTimeout(7500);
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    const admin = (...args) => app.admin({ did: alice, args });
+    const accounts = Array.from({ length: 28 }, (_, i) => 'did:plc:other' + i);
+    await page.goto(origin);
+    await page.fill('#account', alice);
+    await page.click('#sign-in');
+    await page.click('#settings-tab');
+    await app.admin({ did: alice, args: ['rules', 'activate', '-'], draft: {
+      allow: [accounts[0]], lists: [{ name: 'Quiet', subjects: [accounts[1]], action: 'mute-quotes' }],
+      rules: [
+        { name: 'Selected', list: 'Quiet', subjects: [target, accounts[0]] },
+        { name: 'Unrelated', subjects: accounts.slice(1) },
+        { name: 'Partial', action: 'mute-reposts', subjects: ['did:plc:extra'] },
+      ],
+    } });
+    await page.click('#enable-mutes');
+    await page.getByText('Blocks and mutes enabled').waitFor();
+    await page.locator('#feedback').waitFor({ state: 'hidden' });
+    await page.fill('#rule-search', 'Selected');
+    await page.locator('#rules-list summary:visible').click();
+    assert.equal(await page.textContent('#preview'), 'Preview all 3 rules');
+    const card = page.locator('#rules-list details:visible');
+    assert.equal(await card.locator('.action-badge').getAttribute('data-action'), 'mute-quotes');
+    await page.click('#preview');
+    await page.getByText('All 3 rules and list members').waitFor();
+    assert.match(await page.textContent('#result-summary'), /27 public blocks.*2 private mutes.*1 excluded/);
+    await page.locator('#result-rows .precedence').getByText(/Public block overrides mutes.*Unrelated/).waitFor();
+    assert.equal(await page.textContent('#bottom-summary'), await page.textContent('#result-summary'));
+    await page.click('#close-result');
+    await card.locator('.preview-rule').click();
+    await page.getByText('Only “Selected”').waitFor();
+    assert.match(await page.textContent('#result-summary'), /1 private mute.*1 excluded/);
+    assert.equal(await page.locator('#result-view [data-action=block]').count(), 0);
+    assert.equal(await page.locator('#result-rows [data-action=mute-quotes]').count(), 1);
+    assert.equal(await page.locator('#result-rows tr').count(), 2);
+    assert.equal(await page.isVisible('#once'), false);
+    await page.click('#close-result');
+    assert.ok(await card.locator('.preview-rule').evaluate(node => document.activeElement === node));
+    await card.locator('.preview-rule').click();
+    await page.getByText('Only “Selected”').waitFor();
+    await page.click('#once-top');
+    await page.getByText(/Batch queued/).waitFor();
+    await admin('recover');
+    assert.deepEqual([...repo.mutes], [[target, 2]]);
+    assert.equal(repo.records.size, 0);
+    assert.equal((await admin('rules', 'show'))[0].rules.length, 3);
+
+    await admin('apply');
+    await page.click('#history-tab');
+    await page.click('#refresh-history');
+    const summaries = page.locator('#events summary');
+    await summaries.nth(1).waitFor();
+    assert.equal(await summaries.count(), 2);
+    assert.match(await summaries.first().textContent(), /27 blocked.*1 muted/);
+    await summaries.first().click();
+    const group = page.locator('#events details[open]');
+    await group.locator('.run-pages').getByText('1–25 of 28').waitFor();
+    assert.equal(await group.locator('.event-row').count(), 25);
+    await group.getByText('Next', { exact: true }).click();
+    await group.getByText('26–28 of 28').waitFor();
+    assert.equal(await group.locator('.event-row').count(), 3);
+    await page.click('#refresh-history');
+    await group.getByText('26–28 of 28').waitFor();
+    assert.equal(await group.getByRole('button', { name: 'Undo entire run' }).count(), 1);
+    await page.fill('#history-account', target);
+    await page.click('#history-search button[type=submit]');
+    await page.locator('#events summary').getByText('For this account').waitFor();
+    assert.equal(await summaries.count(), 1);
+    await summaries.first().click();
+    await page.locator('#events .event-row [data-action=mute-quotes]').waitFor();
     assert.deepEqual(errors, []);
   });
 }

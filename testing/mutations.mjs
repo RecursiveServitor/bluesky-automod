@@ -11,6 +11,12 @@ const recovery = 'testing/recovery.test.mjs';
 const browsers = 'testing/browsers.mjs';
 const moderation = 'testing/moderation.test.mjs';
 const cases = [
+  ['single-rule-scope', 'commands.mjs', 'submissions: selected ? [] : submissions()', 'submissions: submissions()',
+    moderation, 'scoped approvals exclude saved daemon'],
+  ['single-rule-candidates', 'review.mjs', 'rules,\n    lists: (draft.lists', 'rules: draft.rules,\n    lists: (draft.lists',
+    moderation, 'rule= previews and applies'],
+  ['group-history', 'history.mjs', "IN ('blocked','muted')", "IN ('blocked','muted','released')",
+    'testing/state.property.test.mjs', 'run summaries and details'],
   ['mute-baseline', 'moderation.mjs', 'entry?.baseline ?? now.mask', 'entry?.baseline ?? 0',
     moderation, 'release and undo restore manual scopes'],
   ['mute-race', 'reconcile.mjs', 'current.mask !== before', 'false',

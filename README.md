@@ -29,16 +29,20 @@ An explicit rule action overrides its private list's default. Without a list, an
 ## Hosted dashboard
 
 1. Ask the operator to invite your Bluesky account, then open the dashboard and sign in with Bluesky.
-2. Add rules under **Rules**. Use **Preview** to see proposed changes, existing settings, holds, and allowlist exclusions.
-3. Choose **Block once**, **Mute once** or **Apply once** (mixed actions) to queue the changes from that preview, or **Save and activate** to make the editor contents the active rules. Saving takes effect for future checks. **Run active rules now** starts an immediate check.
+2. Open a rule and choose **Preview this rule** to inspect its matches in isolation. Use the footer **Preview** to check the entire editor, including manual list members, imports, and daemon memberships. Public blocks, private mutes, holds and exclusions are counted separately.
+3. Choose **Block once**, **Mute once** or **Apply once** (mixed actions) to queue the changes from that preview, or **Save and activate** to make the editor contents the active rules. Saving takes effect for future checks. **Run saved rules** starts an immediate check.
 
-On the hosted dashboard, **Run active rules now** starts a background check. You can close the tab or reload it. The status bar shows when accounts are being checked, then counts confirmed changes for this attempt against the planned total. Already blocked, held and excluded accounts do not count as new blocks. Read-only operations such as browsing history and inspecting lists remain available. Concurrent writes, including saving a preview, still require exclusive access to the account.
+On the hosted dashboard, **Run saved rules** starts a background check. You can close the tab or reload it. The status bar shows when accounts are being checked, then counts confirmed changes for this attempt against the planned total. Already blocked, held and excluded accounts do not count as new blocks. Read-only operations such as browsing history and inspecting lists remain available. Concurrent writes, including saving a preview, still require exclusive access to the account.
 
 **Enable automation** requests only block creation and deletion. Existing grants keep working. To use mutes, select **Settings → Enable muting** and approve the additional Bluesky permissions to read viewer settings and mute or unmute accounts. This grant also supports blocks. Check it with `./automod remote DID connection` (`muteAuthorized: true`). The interactive grant stays in the browser. Signing out ends the browser session. **Disconnect automation** stops scheduled writes and asks Bluesky to revoke the grant.
 
 Saved rules start collapsed. Select a rule heading to edit it, or use **Expand all** and **Collapse all** for multiple rules. Collapsing a rule leaves it included in previews and saves.
 
-Search the editor by rule name, list, account or post key. Pasting a Bluesky post link searches by its post key. Select a private list to narrow the results. These filters only change what you see. **Preview** and **Save and activate** still cover the entire editor, including hidden rules. A disabled list is marked beside each affected rule.
+Search the editor by rule name, list, account or post key. Pasting a Bluesky post link searches by its post key. Select a private list to narrow the results. These filters only change what you see. The footer shows **Preview all … rules** while filtered. **Save and activate** always covers the entire editor, including hidden rules. A disabled list is marked beside each affected rule.
+
+**Preview this rule** uses the rule's own subjects and posts, its list default, the list's enabled state, and the editor's allowlist. It ignores other sources even if they match the same DID. A one-time batch from that preview is limited to its proposed changes. A later check of saved rules will still use all enabled sources. To see which rule wins when actions overlap, use the full preview.
+
+For a single-rule preview from the CLI, run `./automod rules preview edited-rules.json 'rule=Quiet feed'`. The name must identify exactly one rule. Pass the returned `previewId` to `./automod rules once PREVIEW_ID` to apply those changes once. The same selector works with `./automod remote DID rules preview FILE 'rule=Quiet feed'`.
 
 Use **From post** to start a rule from a Bluesky post link. Large previews show 25 accounts per page. One-time actions apply to all proposed changes across the preview. If you enable automation while editing, return in the same tab to recover the unsaved fields. If the saved rules changed during authorization, the dashboard shows the earlier edits separately for comparison.
 
@@ -80,7 +84,7 @@ The hosted dashboard builds a Firefox or Chromium extension for its own HTTPS or
 1. In Firefox desktop 140 or later, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select the Firefox ZIP. This unsigned development build needs to be loaded again after a restart.
 2. For Chromium, extract the Chromium ZIP, open `chrome://extensions`, enable **Developer mode**, and choose **Load unpacked**. Select the folder containing `manifest.json`. Keep that folder in place.
 3. In the dashboard, give the browser a name and choose **Read only** or **Read and moderate**. Create a pairing code and paste it into the toolbar popup within ten minutes. Each code works once.
-4. Optionally select **Show Automod controls on bsky.app** in the toolbar popup and grant site access. Turn it off there to remove the controls and revoke site access. The toolbar still works without this permission.
+4. Optionally open **Extension settings** in the toolbar popup, select **Show Automod controls on bsky.app** and grant site access. Turn it off there to remove the controls and revoke site access. The toolbar still works without this permission.
 
 Select the shield next to a post’s menu to **Preview likers** or **Manage author**. Choose the action and use **Block once** or **Mute once** for the reviewed accounts, or name a recurring rule, optionally choose a private list, and save it. A profile shield opens that account’s moderation history and controls. A list shield shows coverage or opens the dashboard to review a Snapshot or Mirror.
 
@@ -157,7 +161,7 @@ ssh -N -L 8787:127.0.0.1:8787 your-server
 2. Select **Preview** to check matches. **Save and activate** saves lists, rule assignments and the allowlist together. To stop a list contributing to automation, clear **Enable automation** and save. This also stops it feeding parent lists and accepting new submissions.
 3. Open a list and choose **Inspect saved members** for the current matches, including disabled sources. In **Moderation history**, **Check membership** shows current sources alongside the original reason for a tracked block.
 
-Several lists can share a block or mute. **Release exclusive actions** rechecks the preview and releases only list-managed actions with no other active source. Released accounts go on hold. Individual **Release** explicitly overrides all lists. Removing a list and saving removes its assigned rules, daemon memberships and token. Existing blocks remain until you release or prune them.
+Several lists can share a block or mute. **Release exclusive actions** rechecks the preview and releases only list-managed actions with no other active source. Released accounts go on hold. An individual **Unblock and hold** or **Restore previous mute** overrides all lists. Removing a list and saving removes its assigned rules, daemon memberships and token. Existing blocks remain until you release or prune them.
 
 For the CLI, start with `./automod rules show > edited-rules.json`. Keep the exported revision and edit the policy. For example, this list combines a manual member and a rule.
 
@@ -233,7 +237,7 @@ Automod reads your own moderation lists from your repository. For other creators
 
 ## Mute ownership and recovery
 
-Automod checks private viewer settings before writing. A sufficient manual mute remains yours. When extending a narrower manual mute, automod saves the original scope so **Release mute** can restore it. **Keep mute** gives up ownership and leaves the setting in place. **Clear mute hold** lets future checks manage the account again. Undo restores an earlier managed scope when the run extended it. Pruning can narrow a managed mute to the remaining matches plus its manual baseline.
+Automod checks private viewer settings before writing. A sufficient manual mute remains yours. When extending a narrower manual mute, automod saves the original scope so **Restore previous mute** can restore it. **Keep mute manually** gives up ownership and leaves the setting in place. **Clear mute hold** lets future checks manage the account again. Undo restores an earlier managed scope when the run extended it. Pruning can narrow a managed mute to the remaining matches plus its manual baseline.
 
 Bluesky replaces the mute setting for an account and provides no per-write record ID. Automod checks again immediately before changing it. An observed outside edit or uncertain write puts the mute on hold for review. A mute hidden by a Bluesky list is skipped. Identical manual re-mutes and changes in the interval between the last read and write cannot be distinguished reliably.
 
@@ -243,11 +247,11 @@ Scheduled checks add missing blocks. Removing a rule or adding someone to the al
 
 | Action | Effect |
 | --- | --- |
-| **Release** | Removes one exact block owned by automod and puts the account on hold. |
-| **Undo this run** | Cancels pending work and releases surviving owned blocks, preserving those shared with other active lists. |
-| **Keep** | Leaves the block in Bluesky and gives up automod ownership. |
+| **Unblock and hold** | Removes one exact block owned by automod and puts the account on hold. |
+| **Undo entire run** | Cancels pending work and releases surviving owned blocks, preserving those shared with other active lists. |
+| **Keep manually** | Leaves the block in Bluesky and gives up automod ownership. |
 | **Clear hold** | Lets automod manage the account again. |
-| **Preview pruning** | Shows which rule-created blocks no longer match. Use `apply --prune` to carry out that removal. |
+| **Review obsolete actions** | Shows which rule-created blocks no longer match. Use `apply --prune` to carry out that removal. |
 
 Automod leaves existing manual blocks under your control. If you remove a block that automod is managing, it puts the account on hold. Moderation history records the rule or daemon submission behind owned blocks, along with releases, pruning, and holds.
 
@@ -257,14 +261,20 @@ Before writing to Bluesky, automod records its intent. If a response is lost, it
 
 ### Find a block
 
-Open **Moderation history** and search for a handle or DID. A handle resolves to its current DID through Bluesky. Use the original DID if the handle has changed hands. **Show all** clears the search. Tracked accounts are sorted by DID and changes are newest first, with 25 rows per page. **Undo this run** still covers the entire run, including accounts outside the search results.
+Open **Moderation history** and search for a handle or DID. A handle resolves to its current DID through Bluesky. Use the original DID if the handle has changed hands. **Show all** clears the search. Tracked accounts are sorted by DID and changes are newest first, with 25 rows per page. **Undo entire run** still covers the entire run, including accounts outside the search results.
 
 ```bash
 ./automod history page account=@example.bsky.social
 ./automod history page tracked=2
 ./automod history page changes=2 through=150
+./automod history page group=runs
+./automod history page run=RUN_ID changes=2
 ./automod history page batch=PREVIEW_ID candidates=2
 ```
+
+The dashboard groups successful blocks and mutes by run, including retries. Expand a run to browse its accounts in pages of 25. Later releases and manual overrides appear separately. A search limits the displayed counts and details to one account.
+
+Use `group=runs` for the same summaries and `run=RUN_ID` for the underlying writes. When paging through groups, use `changes.through` from the first response as `through` to keep the groups stable while new events arrive.
 
 For stable event paging, pass the first response's `changes.total` as `through` on subsequent requests with the same filter. The `newer` count shows how many events arrived since then. Omit `through` to see the latest changes. Tracked accounts and pending candidates always reflect current state. Use `./automod history` for the complete export.
 
@@ -276,7 +286,7 @@ Open **Moderation history → Pending batches** to see remaining accounts and re
 
 Scheduled rule checks leave pending accounts to their approved batches. Overlapping batches respect an existing retry deadline for the same account and can still process other candidates. An explicit retry with `rules once` runs immediately.
 
-Pausing stops automatic retries after any write in progress. **Discard remaining** leaves existing blocks alone. **Undo this run** covers all attempts. Changing rules or lists expires unapproved previews. Queued and interrupted batches keep their original approvals, including after rule renames. Allowlisting an account, removing a matching source or disabling a list can narrow pending work. Edits never add accounts to an approved batch. Preview alone never queues work.
+Pausing stops automatic retries after any write in progress. **Discard remaining** leaves existing blocks alone. **Undo entire run** covers all attempts. Changing rules or lists expires unapproved previews. Queued and interrupted batches keep their original approvals, including after rule renames. Allowlisting an account, removing a matching source or disabling a list can narrow pending work. Edits never add accounts to an approved batch. Preview alone never queues work.
 
 From the CLI, find the `previewId` in `./automod history page` under `interruptedBatches`. Use `./automod history page batch=PREVIEW_ID` to inspect the remaining candidates. Run `./automod rules once PREVIEW_ID` again to resume, or `./automod rules discard PREVIEW_ID` to stop.
 
@@ -287,7 +297,7 @@ In standalone mode the examples use the default `rules.json`. To select another 
 | Operation | Command |
 | --- | --- |
 | Export active rules | `./automod rules show` |
-| Preview a rules file | `./automod rules preview edited-rules.json` |
+| Preview a rules file or one named rule | `./automod rules preview edited-rules.json [rule=NAME]` |
 | Apply once or resume an interrupted batch | `./automod rules once PREVIEW_ID` |
 | Queue the approved batch for background execution | `./automod rules queue PREVIEW_ID` |
 | Run due jobs without evaluating active rules | `./automod recover` |
@@ -302,7 +312,7 @@ In standalone mode the examples use the default `rules.json`. To select another 
 | Run active rules now | `./automod apply` |
 | Preview or apply pruning | `./automod plan --prune` or `./automod apply --prune` |
 | View history | `./automod history [DID]` |
-| [Search or page through history](#find-a-block) | `./automod history page [account=HANDLE_OR_DID] [tracked=N] [changes=N] [through=N] [batch=PREVIEW_ID] [candidates=N]` |
+| [Search or page through history](#find-a-block) | `./automod history page [account=HANDLE_OR_DID] [tracked=N] [changes=N] [through=N] [group=runs or run=RUN_ID] [batch=PREVIEW_ID] [candidates=N]` |
 | Keep, release, or clear a hold | `./automod keep DID`, `./automod release DID`, or `./automod resume DID` |
 | Keep, release or clear a mute hold | `./automod keep-mute DID`, `./automod release-mute DID` or `./automod resume-mute DID` |
 | Undo a run | `./automod undo RUN_ID` |

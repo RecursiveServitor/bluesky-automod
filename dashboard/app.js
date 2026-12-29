@@ -1,24 +1,19 @@
+import { actionNames, actionLabel, actionName, badge, muteStates } from './badges.js';
+
 const $ = id => document.getElementById(id);
 const ruleList = $('rules-list');
 const singleDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-const moderationNames = {
-  block: 'Block', mute: 'Mute', 'mute-reposts': 'Mute reposts', 'mute-quotes': 'Mute quote posts',
-};
-function actionName(value) {
-  return value === 'mute-reposts-quotes' ? 'Mute reposts and quote posts' : moderationNames[value ?? 'block'];
-}
 function fillActions(field, value, inherit = false) {
   if (inherit) field.add(new Option('Use list default', ''));
-  for (const [action, label] of Object.entries(moderationNames)) {
-    field.add(new Option(label + (action === 'block' ? ' (public)' : ''), action));
+  for (const action of Object.keys(actionNames)) {
+    field.add(new Option(actionLabel(action), action));
   }
   field.value = value ?? (inherit ? '' : 'block');
 }
 fillActions($('import-action'));
-const muteStates = { external: 'Existing mute', owned: 'Tool-owned', pending: 'Unconfirmed', held: 'On hold' };
 const stateNames = {
-  owned: 'Tool-owned', external: 'Existing block', held: 'On hold',
-  creating: 'Create pending', deleting: 'Removal pending',
+  owned: 'Managed by Automod', external: 'Existing block', held: 'On hold',
+  creating: 'Block pending', deleting: 'Removal pending',
 };
 const eventNames = {
   muted: 'Muted', unmuted: 'Unmuted', 'mute-held': 'Mute on hold', 'mute-restored': 'Previous mute restored',
@@ -28,12 +23,13 @@ const eventNames = {
 };
 const planNames = {
   create: 'Would block', delete: 'Would remove', existing: 'Already blocked',
-  owned: 'Tool-owned', hold: 'On hold', retain: 'Keep existing block', allowed: 'Excluded',
+  owned: 'Managed by Automod', hold: 'On hold', retain: 'Keep existing block', allowed: 'Excluded',
 };
 let baseline;
 let history;
 let busy = false;
 let previewId;
+let previewTrigger;
 let profileTimer;
 let tokenConfigured = false;
 let hosted = false;
@@ -142,7 +138,7 @@ function renderLists(lists, open) {
     const update = () => {
       const active = enabled.firstChild.checked;
       card.classList.toggle('inactive', !active);
-      title.replaceChildren(element('span', list.name), element('span', actionName(select.value), 'detail'), element('span', active ? 'Enabled' : 'Disabled', 'list-state'));
+      title.replaceChildren(element('span', list.name), badge(select.value), element('span', active ? 'Enabled' : 'Disabled', 'list-state'));
     };
     enabled.addEventListener('change', update);
     select.addEventListener('change', update);
@@ -210,7 +206,7 @@ async function inspectMembers(name) {
     const row = element('tr');
     const who = element('td');
     who.append(profile(member.did), element('span', stateNames[member.status] ?? 'No block', 'detail'));
-    if (member.mute) who.append(element('span', actionName(member.mute.moderation) + ' · ' + muteStates[member.mute.kind], 'detail'));
+    if (member.mute) who.append(badge(member.mute.moderation), element('span', muteStates[member.mute.kind], 'detail'));
     const why = element('td');
     why.append(ruleEvidence(member));
     if (member.evidence.some(item => item.source === name && item.kind === 'daemon')) {
@@ -292,15 +288,16 @@ function updateRuleSummary(card) {
   card.querySelector('.rule-title').textContent = card.querySelector('.rule-name').value.trim() || 'Unnamed rule';
   const list = card.querySelector('.rule-list-name').value;
   const field = card.querySelector('.rule-action');
-  field.options[0].text = (list ? 'List default · ' : 'Default · ') + actionName(defaults.get(list));
+  field.options[0].text = (list ? 'List default · ' : 'Default · ') + actionLabel(defaults.get(list));
   const action = field.value || defaults.get(list);
-  card.querySelector('.rule-moderation').textContent = actionName(action);
+  const marker = card.querySelector('.rule-moderation');
+  if (marker.firstChild?.dataset.action !== (action ?? 'block')) marker.replaceChildren(badge(action));
   card.querySelector('.rule-info').textContent = [
     card.querySelector('.rule-list-name').value || 'No list', count('.subjects', 'account'), count('.posts', 'post'),
   ].filter(Boolean).join(' · ');
 }
 
-// Filters change visibility only. Preview, save and validation always use the full editor.
+// Filters change visibility only. The footer always acts on the entire editor.
 function filterRules() {
   const search = $('rule-search').value.trim().toLowerCase();
   // Saved posts use AT URIs. A pasted web link can use a handle instead of the DID.
@@ -320,6 +317,8 @@ function filterRules() {
   }
   const total = ruleList.childElementCount;
   $('rule-count').textContent = total;
+  $('preview').textContent = filtering && total
+    ? 'Preview all ' + total + (total === 1 ? ' rule' : ' rules') : 'Preview';
   $('rule-tools').hidden = !total && !filtering;
   $('rule-results').hidden = $('scope-note').hidden = !filtering;
   $('rule-matches').textContent = visible ? visible + ' of ' + total + (total === 1 ? ' rule' : ' rules') : 'No matching rules';
@@ -360,6 +359,7 @@ function addRule(rule = {}, { open = true, postFirst = !!rule.likesOf?.length } 
   card.querySelector('.subjects').value = (rule.subjects ?? []).join('\n');
   card.querySelector('.posts').value = (rule.likesOf ?? []).join('\n');
   if (postFirst) card.querySelector('.rule-fields').prepend(card.querySelector('.posts').parentElement);
+  card.querySelector('.preview-rule').onclick = () => previewRules(card);
   card.querySelector('.remove-rule').addEventListener('click', () => {
     card.remove();
     filterRules();
@@ -461,11 +461,25 @@ function scheduleProfiles() {
   }, 250);
 }
 
-function ruleEvidence(row) {
+function precedence(row) {
+  const sources = row.evidence ?? row.provenance?.evidence ?? [];
+  const actions = new Set(sources.map(item => item.moderation ?? 'block'));
+  if (actions.size < 2) return '';
+  const winner = sources.find(item => (item.moderation ?? 'block') === 'block') ??
+    sources.find(item => item.moderation === 'mute');
+  if (!winner) return 'Repost and quote post mutes combine.';
+  const source = [winner.source ?? winner.list, winner.rule].filter(Boolean).join(' · ');
+  return (winner.moderation === 'mute' ? 'Full mute overrides partial mutes' : 'Public block overrides mutes') +
+    ' because of “' + source + '”.';
+}
+
+function ruleEvidence(row, explain = false) {
   const evidence = element('div', undefined, 'detail');
+  const reason = explain && precedence(row);
+  if (reason) evidence.append(element('strong', reason, 'precedence'));
   for (const item of row.evidence ?? row.provenance?.evidence ?? []) {
     const route = item.list ? item.list + (item.source && item.source !== item.list ? ' via ' + item.source : '') + ' · ' : '';
-    const line = element('div', route + item.rule + (item.moderation ? ' · ' + actionName(item.moderation) : ''));
+    const line = element('div', route + item.rule + ' · ' + actionName(item.moderation));
     if (item.post) {
       const [, author, key] = item.post.match(/^at:\/\/([^/]+)\/app\.bsky\.feed\.post\/([^/]+)$/) ?? [];
       if (author && key) {
@@ -506,7 +520,7 @@ function historyQuery() {
   if (history?.tracked.page > 1) query.tracked = history.tracked.page;
   if (history?.changes.page > 1) {
     query.changes = history.changes.page;
-    query.through = history.changes.total;
+    query.through = history.changes.through;
   }
   const batch = history?.interruptedBatches.find(item => item.remaining);
   if (batch) {
@@ -527,7 +541,7 @@ function navigateHistory(query, focus) {
 function pageControls(container, key, range) {
   showPager(container, range, number => {
     const query = { ...historyQuery(), [key]: number };
-    if (key === 'changes') query.through = range.total;
+    if (key === 'changes') query.through = range.through;
     navigateHistory(query, container.id);
   });
 }
@@ -562,7 +576,7 @@ function showBatches(batches) {
       navigateHistory({ ...historyQuery(), batch: previewId, candidates: 1 }, pages.id)));
     for (const candidate of remaining ?? []) {
       const item = element('li');
-      item.append(profile(candidate.did), ' · ' + actionName(candidate.moderation), ruleEvidence(candidate));
+      item.append(profile(candidate.did), ' ', badge(candidate.moderation), ruleEvidence(candidate));
       list.append(item);
     }
     const controls = element('div', undefined, 'button-row');
@@ -575,7 +589,7 @@ function showBatches(batches) {
     })));
     const status = running ? 'Running' : history.paused ? 'Automation paused' : suspended === 'authorization' ? 'Reconnect automation to retry' :
       suspended ? 'Manual retry needed' : retryAt ? 'Next retry after ' + formatTime(retryAt) :
-      hosted && $('connection').textContent.endsWith('disconnected') ? 'Enable automation to start' :
+      hosted && !$('connection').classList.contains('connected') ? 'Enable automation to start' :
       hosted ? 'Queued' : 'Waiting for the next scheduled check';
     summary.append(element('span', status, 'detail'));
     details.append(summary, element('p', error), pages, list, controls);
@@ -588,7 +602,9 @@ function showProgress({ paused, lastRun }) {
   $('schedule').textContent = paused ? 'Automation paused' : 'Automation unpaused';
   $('schedule').hidden = hosted && !paused;
   $('schedule').classList.toggle('paused', paused);
-  $('pause').textContent = paused ? 'Unpause automation' : 'Pause automation';
+  $('pause-label').textContent = paused ? 'Resume' : 'Pause';
+  $('pause').ariaLabel = $('pause').title = paused ? 'Resume automation' : 'Pause automation';
+  $('pause-icon').setAttribute('d', paused ? 'M6 4v16l13-8z' : 'M8 5v14M16 5v14');
   const running = lastRun?.status === 'running';
   $('apply').disabled = busy || running;
   const bar = $('run-progress');
@@ -686,7 +702,7 @@ async function updateHistory() {
   const previous = history;
   const before = latestStatus;
   try {
-    const next = await api('history/page', historyQuery());
+    const next = await api('history/page', { group: 'runs', ...historyQuery() });
     if (history !== previous) return;
     if (busy) {
       historyPending = true;
@@ -768,23 +784,26 @@ function showHistory(data, before) {
     row.signature = key;
     const who = element('td');
     who.append(profile(entry.did));
-    const status = element('td', stateNames[entry.kind]);
+    const status = element('td');
+    if (entry.kind !== 'mute') status.append(
+      badge('block', entry.kind === 'held' ? 'Block on hold' : undefined),
+      entry.kind === 'held' ? '' : element('div', stateNames[entry.kind]));
     if (entry.reason) status.append(element('span', entry.reason, 'detail'));
     const controls = element('td');
-    if (['external', 'owned'].includes(entry.kind)) controls.append(button('Keep', () => changeBlock('keep', entry)));
+    if (['external', 'owned'].includes(entry.kind)) controls.append(button('Keep manually', () => changeBlock('keep', entry)));
     if (['owned', 'creating'].includes(entry.kind) || entry.deleteMode === 'release') {
-      controls.append(button('Release', () => changeBlock('release', entry)));
+      controls.append(button('Unblock and hold', () => changeBlock('release', entry)));
     }
     if (entry.kind === 'held') controls.append(button('Clear hold', () => changeBlock('resume', entry)));
     const why = element('td');
-    if (entry.kind !== 'mute') why.append(ruleEvidence(entry));
+    if (entry.kind !== 'mute') why.append(ruleEvidence(entry, true));
     if (entry.mute) {
       const mute = entry.mute;
-      status.append(element('div', actionName(mute.moderation) + ' · ' + muteStates[mute.kind]));
+      status.append(badge(mute.moderation), element('div', muteStates[mute.kind]));
       if (mute.reason) status.append(element('span', mute.reason, 'detail'));
-      why.append(ruleEvidence(mute));
-      if (['external', 'owned'].includes(mute.kind)) controls.append(button('Keep mute', () => changeBlock('keep-mute', entry)));
-      if (mute.kind === 'owned') controls.append(button('Release mute', () => changeBlock('release-mute', entry)));
+      why.append(ruleEvidence(mute, true));
+      if (['external', 'owned'].includes(mute.kind)) controls.append(button('Keep mute manually', () => changeBlock('keep-mute', entry)));
+      if (mute.kind === 'owned') controls.append(button('Restore previous mute', () => changeBlock('release-mute', entry)));
       if (['held', 'pending'].includes(mute.kind)) controls.append(button('Clear mute hold', () => changeBlock('resume-mute', entry)));
     }
     if (baseline?.lists?.length) {
@@ -808,36 +827,100 @@ function showHistory(data, before) {
   while (table.childElementCount > rows.length) table.lastElementChild.remove();
 
   $('events-empty').hidden = data.events.length > 0;
-  const displayedRuns = new Set();
-  $('events').replaceChildren(...data.events.map(event => {
-    const row = element('li');
-    row.dataset.key = JSON.stringify([event.provenance?.run, event.did, event.at, event.action]);
-    const time = element('time', formatTime(event.at));
-    time.dateTime = event.at;
-    const detail = element('div');
-    detail.append(element('strong', (eventNames[event.action] ?? event.action) + (event.moderation ? ' · ' + actionName(event.moderation) : '')), profile(event.did));
-    if (event.rules?.length) detail.append(ruleEvidence(event));
-    if (event.reason) detail.append(element('p', event.reason));
-    const provenance = event.provenance;
-    if (provenance && ['blocked', 'muted'].includes(event.action)) {
-      const ruleRevision = provenance.kind === 'submit' ? '' : ' · Rules ' + provenance.revision.slice(0, 8);
-      const info = element('p', 'Run ' + provenance.run.slice(0, 8) + ruleRevision);
-      info.title = 'Run ' + provenance.run + (ruleRevision ? ' · Rules ' + provenance.revision : '');
-      detail.append(info);
-      if (!displayedRuns.has(provenance.run) && data.undoableRuns.includes(provenance.run)) {
-        displayedRuns.add(provenance.run);
-        detail.append(button('Undo this run', () => undo(provenance.run)));
-      }
-    }
-    row.append(time, detail);
-    return row;
-  }));
+  renderChanges(data);
   restoreFocus();
+}
+
+function eventDetail(event) {
+  const row = element('div', undefined, 'event-row');
+  const time = element('time', formatTime(event.at));
+  time.dateTime = event.at;
+  const detail = element('div');
+  const title = element('div', undefined, 'event-title');
+  if (['blocked', 'muted'].includes(event.action)) title.append(badge(event.moderation));
+  else title.append(element('strong', eventNames[event.action] ?? event.action));
+  title.append(profile(event.did));
+  detail.append(title);
+  if (event.rules?.length) detail.append(ruleEvidence(event, true));
+  if (event.reason) detail.append(element('p', event.reason));
+  row.append(time, detail);
+  return row;
+}
+
+// Keep long runs together in the timeline. Fetch the account rows only
+// when expanded, pinned to the number of writes shown in the summary.
+function runDetails({ subject, account, undoableRuns }, event, expanded, page) {
+  const { run, kind, revision } = event.provenance;
+  const { blocked, muted } = event.group;
+  const total = blocked + muted;
+  const label = { submit: 'Daemon submission', apply: 'Saved rules', tick: 'Scheduled check', once: 'One-time batch' }[kind] ?? 'Run';
+  const details = element('details');
+  const summary = element('summary', label + ' · ' + formatTime(event.at));
+  const counts = element('span', undefined, 'outcomes');
+  if (blocked) counts.append(badge('block', blocked + ' blocked'));
+  if (muted) counts.append(badge('mute', muted + ' muted'));
+  if (subject) counts.append(element('span', 'For this account'));
+  summary.append(counts);
+  const version = revision && kind !== 'submit';
+  const info = element('p', 'Run ' + run.slice(0, 8) + (version ? ' · Rules ' + revision.slice(0, 8) : ''));
+  info.title = 'Run ' + run + (version ? ' · Rules ' + revision : '');
+  const pages = element('div', undefined, 'button-row run-pages');
+  pages.tabIndex = -1;
+  const content = element('div');
+  details.append(summary, info, pages, content);
+  if (undoableRuns.includes(run)) details.append(button('Undo entire run', () => undo(run)));
+
+  async function load(number, focus = false) {
+    content.textContent = 'Loading changes…';
+    pages.replaceChildren();
+    try {
+      const result = await api('history/page', {
+        run, changes: number, through: total, ...(subject && { account: subject }),
+      });
+      if (!details.isConnected) return;
+      if (result.account !== account) return location.reload();
+      details.dataset.page = result.changes.page;
+      content.replaceChildren(...result.events.map(eventDetail));
+      if (result.changes.pages > 1) showPager(pages, result.changes, n => load(n, true));
+      if (focus) pages.focus();
+      scheduleProfiles();
+    } catch (error) {
+      content.replaceChildren(element('p', error.message, 'field-error'), button('Try again', () => load(number, true)));
+    }
+  }
+  if (total === 1) content.append(eventDetail(event));
+  else details.ontoggle = () => {
+    if (details.open && !content.hasChildNodes()) load(page);
+  };
+  details.open = expanded;
+  return details;
+}
+
+function renderChanges(data) {
+  const previous = new Map([...$('events').children].map(node => [node.dataset.key, node]));
+  const rows = data.events.map(event => {
+    const run = event.group && event.provenance.run;
+    const key = run || JSON.stringify([event.did, event.at, event.action]);
+    const old = previous.get(key);
+    const signature = JSON.stringify([event, data.subject, data.undoableRuns.includes(run)]);
+    if (run && old?.signature === signature) return old;
+    const row = element('li');
+    row.dataset.key = key;
+    row.signature = signature;
+    const details = old?.querySelector('details');
+    row.append(run ? runDetails(data, event, !!details?.open, Number(details?.dataset.page ?? 1)) : eventDetail(event));
+    return row;
+  });
+  // Reuse unchanged runs so expanding or paging one survives live updates.
+  rows.forEach((row, i) => {
+    if ($('events').children[i] !== row) $('events').insertBefore(row, $('events').children[i] ?? null);
+  });
+  while ($('events').childElementCount > rows.length) $('events').lastElementChild.remove();
 }
 
 async function refreshHistory(query = historyQuery()) {
   const before = latestStatus;
-  const data = await api('history/page', query);
+  const data = await api('history/page', { group: 'runs', ...query });
   if (history && data.account !== history.account) return location.reload();
   if (latestStatus === before) historyPending = false;
   showHistory(data, before);
@@ -856,6 +939,8 @@ $('history-clear').addEventListener('click', () => {
 
 function closeResult() {
   previewId = undefined;
+  previewTrigger = undefined;
+  $('activate').classList.replace('secondary', 'primary');
   $('result-view').hidden = true;
 }
 
@@ -868,7 +953,8 @@ async function refreshConnection() {
   $('hosted-controls').hidden = false;
   $('extension').hidden = false;
   $('submission-settings').hidden = false;
-  $('connection').textContent = session.authorized ? 'Block automation connected' : 'Block automation disconnected';
+  $('connection').textContent = !session.authorized ? 'Automation disconnected' :
+    session.muteAuthorized ? 'Blocks and mutes enabled' : 'Blocks enabled';
   $('enable-mutes').hidden = !!session.muteAuthorized;
   $('mute-access').textContent = session.muteAuthorized ? 'Private muting enabled' :
     'Enable muting to read and update private account, repost and quote post mutes on Bluesky.';
@@ -888,22 +974,47 @@ function showSubmissionToken({ configured, token }) {
   $('submission-secret').hidden = !token;
 }
 
-function showPlan(title, rows, id) {
+function outcomeSummary(rows, reviewOnly) {
+  if (!rows.length) return ['No matching accounts.'];
+  if (reviewOnly) return [rows.length + (rows.length === 1 ? ' obsolete setting' : ' obsolete settings')];
+  let blocks = 0, mutes = 0, excluded = 0, held = 0;
+  for (const row of rows) {
+    if (row.action === 'allowed') excluded++;
+    else if (row.action === 'hold') held++;
+    else if (row.action === 'create') {
+      if (row.moderation) mutes++;
+      else blocks++;
+    }
+  }
+  const unchanged = rows.length - blocks - mutes - excluded - held;
+  const counts = [];
+  if (blocks) counts.push(badge('block', blocks + (blocks === 1 ? ' public block' : ' public blocks')));
+  if (mutes) counts.push(badge('mute', mutes + (mutes === 1 ? ' private mute' : ' private mutes')));
+  if (excluded) counts.push(element('span', excluded + ' excluded'));
+  if (held) counts.push(element('span', held + ' on hold'));
+  if (unchanged) counts.push(element('span', unchanged + ' unchanged'));
+  return counts;
+}
+
+function showPlan(title, rows, id, scope) {
   previewId = id;
   const creates = rows.filter(row => row.action === 'create').length;
   $('once-top').hidden = !id;
-  $('preview-actions').hidden = !id;
+  $('preview-actions').hidden = !id || rows.length < 4;
   const mutes = rows.filter(row => row.action === 'create' && row.moderation).length;
   const operation = mutes === creates && rows.some(row => row.moderation) ? 'Mute' : mutes ? 'Apply' : 'Block';
   const label = operation + ' once · ' + creates + (creates === 1 ? ' account' : ' accounts');
   $('once-top').textContent = $('once').textContent = label;
   $('result-title').textContent = title;
-  const removals = rows.filter(row => row.action === 'delete').length;
-  const summary = !id && rows.some(row => row.narrowing) ? rows.length + ' settings eligible for pruning' :
-    removals ? removals + ' settings eligible for release' :
-    (creates - mutes) + ' new blocks · ' + (mutes ? mutes + ' mute changes · ' : '') + (rows.length - creates) + ' other results';
-  $('result-summary').textContent = rows.length === 0 ? 'No matching accounts.' :
-    summary;
+  $('result-scope').textContent = scope ?? 'Review only. Your existing settings stay in place.';
+  const summary = $('result-summary');
+  summary.replaceChildren(...outcomeSummary(rows, !scope));
+  if (rows.some(row => row.needsMuteGrant)) {
+    summary.append(element('strong', 'Mutes skipped. Enable muting in Settings.', 'grant-warning'));
+  }
+  $('bottom-summary').replaceChildren(...Array.from(summary.children, node => node.cloneNode(true)));
+  $('activate').classList.toggle('primary', !id);
+  $('activate').classList.toggle('secondary', !!id);
   $('result-table').hidden = rows.length === 0;
   function page(number) {
     const start = (number - 1) * 25;
@@ -918,13 +1029,20 @@ function showPlan(title, rows, id) {
       const row = element('tr');
       const who = element('td');
       who.append(profile(item.did));
-      const decision = { create: 'Would apply', existing: 'Already covered', retain: 'Keep', delete: 'Restore previous setting' };
-      const description = element('td', item.moderation
-        ? (decision[item.action] ?? planNames[item.action]) + ' · ' + actionName(item.effective ?? item.moderation)
-        : planNames[item.action] ?? item.action);
+      const description = element('td');
+      if (item.action === 'create') {
+        if (item.narrowing) description.append('Narrow to ');
+        description.append(badge(item.effective ?? item.moderation));
+      } else {
+        const labels = item.moderation
+          ? { existing: 'Already covered', retain: 'Keep', delete: 'Restore previous mute' }
+          : { delete: 'Unblock' };
+        description.append(labels[item.action] ?? planNames[item.action] ?? item.action);
+        if (item.action !== 'allowed') description.append(' ', badge(item.effective ?? item.moderation));
+      }
       if (item.reason) description.append(element('span', item.reason, 'detail'));
       const why = element('td');
-      why.append(ruleEvidence(item));
+      why.append(ruleEvidence(item, item.action !== 'allowed' && item.action !== 'delete'));
       row.append(who, description, why);
       return row;
     }));
@@ -966,7 +1084,7 @@ async function changeBlock(action, entry) {
     const held = result.find(item => item.action === 'hold');
     if (held) notify(held.reason);
     else notify({ 'keep-mute': 'Mute kept manually.', 'release-mute': 'Previous mute setting restored.',
-      'resume-mute': 'Mute hold cleared.', keep: 'Block kept manually.', release: 'Tool-owned block released.', resume: 'Hold cleared.' }[action]);
+      'resume-mute': 'Mute hold cleared.', keep: 'Block kept manually.', release: 'Unblocked and put on hold.', resume: 'Hold cleared.' }[action]);
   });
 }
 
@@ -1085,11 +1203,12 @@ function clearRuleError() {
   invalid?.removeAttribute('aria-describedby');
   $('rule-error')?.remove();
 }
-function validatedRules() {
+function validatedRules(only) {
   clearRuleError();
   const policy = editedRules();
   const names = new Set();
   for (const [i, rule] of policy.rules.entries()) {
+    if (only && ruleList.children[i] !== only) continue;
     if (rule.name && !names.has(rule.name)) {
       names.add(rule.name);
       continue;
@@ -1107,13 +1226,23 @@ function validatedRules() {
     field.scrollIntoView({ block: 'center' });
     throw new Error(message);
   }
+  if (only) {
+    policy.rules = [policy.rules[[...ruleList.children].indexOf(only)]];
+    policy.lists = policy.lists.map(list => ({ ...list, subjects: [] }));
+  }
   return policy;
 }
 $('rules-view').addEventListener('input', event => {
   if (event.target.matches('.rule-name')) clearRuleError();
   if (event.target.id !== 'list-name' && !event.target.closest('#rule-tools')) markDirty();
 });
-$('close-result').addEventListener('click', closeResult);
+$('close-result').onclick = () => {
+  const trigger = previewTrigger;
+  closeResult();
+  const target = trigger?.getClientRects().length ? trigger : $('preview');
+  target.focus({ preventScroll: true });
+  target.scrollIntoView({ block: 'center' });
+};
 $('add-rule').addEventListener('click', () => {
   clearFilters();
   const card = addRule();
@@ -1121,11 +1250,26 @@ $('add-rule').addEventListener('click', () => {
   card.scrollIntoView({ block: 'center' });
   markDirty();
 });
-$('preview').addEventListener('click', () => task(async () => {
-  const result = await api('rules/preview', validatedRules());
-  showPlan('Rule preview', result.plan.filter(row => row.rules.length > 0), result.previewId);
-  notify(result.plan.some(row => row.needsMuteGrant) ? 'Mutes skipped. Enable muting in Settings.' : '');
-}));
+function previewRules(only) {
+  task(async () => {
+    closeResult();
+    const policy = validatedRules(only);
+    const result = only
+      ? await api('rules/preview-one', { rule: policy.rules[0].name, policy })
+      : await api('rules/preview', policy);
+    const count = policy.rules.length;
+    const title = only ? 'Only “' + result.rule + '”' :
+      count === 1 ? 'One rule and all list members' : count ? 'All ' + count + ' rules and list members' : 'All list members';
+    const scope = only ? (disabledLists.has(policy.rules[0].list)
+      ? 'This rule belongs to a disabled list.'
+      : 'Only this rule supplies matches. Your allowlist still applies.') :
+      'Includes every enabled source, even when filtered.';
+    previewTrigger = only ? only.querySelector('.preview-rule') : $('preview');
+    showPlan(title, result.plan.filter(row => row.rules.length > 0), result.previewId, scope);
+    notify('');
+  }, only ? 'Checking this rule…' : 'Checking all rules and list members…');
+}
+$('preview').onclick = () => previewRules();
 $('activate').addEventListener('click', () => task(async () => {
   loadRules(await api('rules/activate', validatedRules()), { expanded: openRules() });
   await refreshHistory();
@@ -1163,14 +1307,15 @@ $('refresh-history').addEventListener('click', () => task(async () => {
 }));
 $('preview-prune').addEventListener('click', () => task(async () => {
   const plan = await api('plan', { prune: true });
-  showPlan('Pruning preview', plan.filter(row => row.action === 'delete' || row.narrowing));
+  previewTrigger = $('preview-prune');
+  showPlan('Review obsolete actions', plan.filter(row => row.action === 'delete' || row.narrowing));
   notify('');
 }));
 $('pause').addEventListener('click', () => task(async () => {
   if (!history) return;
   await api(history.paused ? 'unpause' : 'pause', {});
   await refreshHistory();
-  notify(history.paused ? 'Automation paused.' : 'Automation unpaused.');
+  notify('');
 }));
 $('apply').addEventListener('click', () => task(async () => {
   if (hosted) {
@@ -1241,8 +1386,8 @@ for (const id of ['connect', 'enable-mutes']) $(id).addEventListener('click', ()
 $('disconnect').addEventListener('click', () => task(async () => {
   const result = await request('/auth/disconnect', {});
   await refreshConnection();
-  notify(result.revocationConfirmed ? 'Block automation disconnected.' :
-    'Block automation disconnected here. Bluesky could not confirm revocation.');
+  notify(result.revocationConfirmed ? '' : 'Automation disconnected here. Bluesky could not confirm revocation.',
+    !result.revocationConfirmed);
 }));
 $('sign-out').addEventListener('click', () => task(async () => {
   try { sessionStorage.removeItem(handoffKey); } catch { /* Storage is optional. */ }
@@ -1293,8 +1438,7 @@ task(async () => {
     }
   }
   if (status) window.history.replaceState(null, '', '/');
-  const message = status === 'failed' ? 'Bluesky authorization could not be completed. Try again.' :
-    status === 'connected' ? 'Block automation connected.' : '';
+  const message = status === 'failed' ? 'Bluesky authorization could not be completed. Try again.' : '';
   notify([message, restored].filter(Boolean).join(' '), status === 'failed');
 }, 'Loading dashboard…');
 
@@ -1321,8 +1465,8 @@ function updateEstimate() {
   if (!importReview) return;
   const count = $('import-enable').checked
     ? importReview.creates - [...importSkips.values()].filter(action => action === 'create').length : 0;
-  $('import-estimate').textContent = actionName(importReview.action) + ' · ' + count + ' estimated changes' +
-    ' · ' + importSkips.size + ' skipped';
+  $('import-estimate').replaceChildren(badge(importReview.action), ' ' + count +
+    (count === 1 ? ' estimated change' : ' estimated changes') + ' · ' + importSkips.size + ' skipped');
 }
 
 function showSkips() {
@@ -1359,7 +1503,8 @@ function showImportPage(result) {
       showSkips();
     });
     const row = importPerson(did, toggle);
-    row.firstChild.append(' · ' + importActions[action] + (action === 'create' ? ' · ' + actionName(member.moderation) : ''), element('span', lists.join(' · '), 'detail'));
+    row.firstChild.append(' ', action === 'create' ? badge(member.moderation) : importActions[action],
+      element('span', lists.join(' · '), 'detail'));
     if (reason) row.firstChild.append(element('span', reason, 'detail'));
     update();
     return row;
@@ -1467,7 +1612,8 @@ async function refreshImports() {
     const row = element('article');
     row.dataset.list = item.list;
     const mirror = item.mode === 'mirror';
-    const title = element('strong', item.list + ' · ' + (mirror ? 'Mirror' : 'Snapshot') + ' · ' + actionName(item.action) + ' · ' + item.count + ' members');
+    const title = element('strong', item.list + ' · ' + (mirror ? 'Mirror' : 'Snapshot') + ' ');
+    title.append(badge(item.action), ' · ' + item.count + (item.count === 1 ? ' member' : ' members'));
     const info = element('p', 'Source ');
     info.append(sourceLink(item), ' · Last copied ' + formatTime(item.syncedAt));
     row.append(title, info);
@@ -1534,7 +1680,7 @@ $('preview-import').addEventListener('click', () => task(async () => {
   importReview = report;
   $('import-names').replaceChildren(...report.lists.map(item => {
     const row = element('p');
-    row.append(sourceLink(item), ' → ' + item.list + ' · ' + item.count + ' members');
+    row.append(sourceLink(item), ' → ' + item.list + ' · ' + item.count + (item.count === 1 ? ' member' : ' members'));
     return row;
   }), ...report.skipped.map(item => element('p', item.list + ' · Already imported')));
   $('import-counts').textContent = report.previewId ? report.unique + ' unique accounts · ' + report.overlapping +

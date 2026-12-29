@@ -2,6 +2,9 @@ import { didPattern, validAccount } from './pds.mjs';
 import { idPattern } from './review.mjs';
 
 const size = 25;
+const writes = "json_extract(value, '$.action') IN ('blocked','muted')";
+// Use the identical expression for SQLite's covering index and GROUP BY.
+export const historyGroup = 'CASE WHEN run IS NOT NULL AND ' + writes + ' THEN run ELSE id END';
 
 export function validHistoryArgs(args) {
   if (args.length === 1) return true;
@@ -13,12 +16,14 @@ export function validHistoryArgs(args) {
     seen.add(key);
     if (key === 'account') {
       if (!validAccount(value)) return false;
-    } else if (key === 'batch') {
+    } else if (key === 'group') {
+      if (value !== 'runs') return false;
+    } else if (key === 'batch' || key === 'run') {
       if (!idPattern.test(value)) return false;
     } else if (!['tracked', 'changes', 'through', 'candidates'].includes(key) ||
       !/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) return false;
   }
-  return !seen.has('candidates') || seen.has('batch');
+  return !(seen.has('group') && seen.has('run')) && (!seen.has('candidates') || seen.has('batch'));
 }
 
 export function pageRange(total, requested = 1) {
@@ -32,10 +37,26 @@ export function historyReader(db) {
   const countEntries = db.prepare('SELECT count(*) AS n FROM state_entries WHERE account = ?');
   const entries = db.prepare('SELECT subject, value FROM state_entries WHERE account = ? ORDER BY subject LIMIT ? OFFSET ?');
   const entry = db.prepare('SELECT subject, value FROM state_entries WHERE account = ? AND subject = ?');
-  const count = db.prepare('SELECT count(*) AS n FROM state_events WHERE account = ?');
-  const countForDid = db.prepare('SELECT count(*) AS n FROM state_events WHERE account = ? AND subject = ?');
-  const events = db.prepare('SELECT value FROM state_events WHERE account = ? ORDER BY id DESC LIMIT ? OFFSET ?');
-  const eventsForDid = db.prepare('SELECT value FROM state_events WHERE account = ? AND subject = ? ORDER BY id DESC LIMIT ? OFFSET ?');
+  // A release can carry the original write's run ID as provenance. Only
+  // group the successful writes. Keep later manual overrides chronological.
+  function reader(subject, run) {
+    const where = 'account = ?' + (subject ? ' AND subject = ?' : '') + (run ? ' AND run = ? AND ' + writes : '');
+    return {
+      count: db.prepare('SELECT count(*) AS n FROM state_events WHERE ' + where),
+      rows: db.prepare('SELECT value FROM state_events WHERE ' + where + ' ORDER BY id DESC LIMIT ? OFFSET ?'),
+      groups: !run && db.prepare(`WITH groups AS (
+          SELECT max(id) AS latest, count(*) AS n, sum(json_extract(value,'$.action') = 'blocked') AS blocked
+          FROM state_events WHERE ${where}
+            AND id <= (SELECT id FROM state_events WHERE ${where} ORDER BY id DESC LIMIT 1 OFFSET ?)
+          GROUP BY ${historyGroup}
+        ), page AS (
+          SELECT *, count(*) OVER () AS total FROM groups ORDER BY latest DESC LIMIT ? OFFSET ?
+        )
+        SELECT value, n, blocked, total FROM page JOIN state_events ON id = latest ORDER BY latest DESC`),
+    };
+  }
+  const allEvents = { all: reader(false, false), account: reader(true, false) };
+  const runEvents = { all: reader(false, true), account: reader(true, true) };
   const owned = db.prepare(`SELECT 1 FROM state_entries WHERE account = ? AND json_extract(value, '$.provenance.run') = ?
     AND json_extract(value, '$.kind') IN ('owned','creating','deleting')
     UNION ALL SELECT 1 FROM state_entries WHERE account = ? AND json_extract(value, '$.mute.provenance.run') = ?
@@ -47,13 +68,32 @@ export function historyReader(db) {
     const tracked = pageRange(one ? one.length : countEntries.get(did).n, options.tracked);
     const rows = one || entries.all(did, size, tracked.start);
     const args = subject ? [did, subject] : [did];
-    const total = (subject ? countForDid : count).get(...args).n;
+    if (options.run) args.push(options.run);
+    const feed = (options.run ? runEvents : allEvents)[subject ? 'account' : 'all'];
+    const total = feed.count.get(...args).n;
     // Events are append-only. Pin the newest ordinal within this account/filter
     // so incoming blocks cannot move changes between pages or reveal global IDs.
     const through = Math.min(total, Number(options.through ?? total));
-    const changes = pageRange(through, options.changes);
-    const offset = total - through + changes.start;
-    const values = (subject ? eventsForDid : events).all(...args, size, offset).map(row => JSON.parse(row.value));
+    let changes = pageRange(through, options.changes);
+    let values;
+    if (options.group === 'runs') {
+      const read = start => feed.groups.all(...args, ...args, total - through, size, start);
+      let groups = read(changes.start);
+      if (!groups.length && changes.start) groups = read(0);
+      const range = pageRange(groups[0]?.total ?? 0, options.changes);
+      if (range.start !== changes.start && range.start) groups = read(range.start);
+      changes = { ...range, through };
+      values = groups.map(({ value, n, blocked }) => {
+        const event = JSON.parse(value);
+        if (event.provenance?.run && ['blocked', 'muted'].includes(event.action)) {
+          event.group = { blocked, muted: n - blocked };
+        }
+        return event;
+      });
+    } else {
+      const offset = total - through + changes.start;
+      values = feed.rows.all(...args, size, offset).map(row => JSON.parse(row.value));
+    }
     const runs = new Set(values.filter(event => ['blocked', 'muted'].includes(event.action)).map(event => event.provenance?.run));
     return {
       ...(subject ? { subject } : {}), tracked, changes, newer: total - through,

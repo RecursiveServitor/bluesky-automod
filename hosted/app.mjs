@@ -308,7 +308,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           if (path === '/oauth/jwks.json') return send(response, 200, oauth.jwks);
           if (path === '/oauth/callback') return await finishFlow(clientCookies, browser, url.searchParams, response);
           if (path === '/') return await serveAsset(response, browser ? '/' : '/login.html');
-          if (path === '/style.css' || path === '/login.js' || (browser && path === '/app.js')) {
+          if (path === '/style.css' || path === '/login.js' || (browser && ['/app.js', '/badges.js', '/badges.css'].includes(path))) {
             return await serveAsset(response, path);
           }
           if (path === '/api/events' && browser) return events.subscribe(browser, response);

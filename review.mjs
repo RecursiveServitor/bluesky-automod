@@ -12,9 +12,22 @@ export const plainRuleActions = ['show', 'active', 'status'];
 
 export function validRuleArgs(args) {
   const [, action, argument] = args;
-  return (args.length === 2 && plainRuleActions.includes(action)) ||
+  return (args.length === 4 && action === 'preview' && typeof args[3] === 'string' &&
+    args[3].startsWith('rule=') && !!args[3].slice(5).trim()) ||
+    (args.length === 2 && plainRuleActions.includes(action)) ||
     (args.length === 3 && (fileRuleActions.includes(action) ||
       (['once', 'queue', 'discard'].includes(action) && idPattern.test(argument))));
+}
+
+// Resolve only the chosen rule. Lists still supply defaults and routing, but
+// neither manual membership nor external submissions belong in this batch.
+export function singleRuleDraft(draft, name, active) {
+  const rules = Array.isArray(draft?.rules) && draft.rules.filter(rule =>
+    typeof rule?.name === 'string' && rule.name.trim() === name);
+  if (!rules || rules.length !== 1) throw new Error('Choose exactly one rule with that name.');
+  if (draft.lists !== undefined && !Array.isArray(draft.lists)) throw new Error('Expected an array of lists.');
+  return { ...draft, allow: draft.allow === undefined ? active.allow : draft.allow, rules,
+    lists: (draft.lists ?? []).map(list => ({ ...list, subjects: [] })) };
 }
 
 export function policyRevision(policy) {

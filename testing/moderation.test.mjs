@@ -190,7 +190,7 @@ test('late retries cannot overwrite a newer daemon action on the same membership
 
 for (const mode of ['snapshot', 'mirror']) {
   test(mode + ' keeps the reviewed mute scope through queueing, verification and sync', async t => {
-    const { run, repo, settings } = setup(t);
+    const { run, repo, settings, command } = setup(t);
     const uri = 'at://' + other + '/app.bsky.graph.list/test';
     const list = { name: 'Imported', creator: { did: other }, uri, purpose: 'app.bsky.graph.defs#modlist', cid: 'v1' };
     const people = [target];
@@ -200,6 +200,10 @@ for (const mode of ['snapshot', 'mirror']) {
     const report = await run('imports', 'preview', 'mute-quotes', uri);
     assert.equal(report.accounts.members[0].moderation, 'mute-quotes');
     assert.equal((await run('imports', mode, report.previewId)).queued, 1);
+    const saved = await run('rules', 'show');
+    const separate = await command(['rules', 'preview', '-', 'rule=Only'], { ...saved,
+      rules: [{ name: 'Only', list: saved.lists[0].name, subjects: [third] }] });
+    assert.deepEqual(separate.plan.map(row => row.did), [third]);
     await run('recover');
     assert.equal(settings.get(target), 2);
     people.push(third);
@@ -257,3 +261,51 @@ test('generated sequences always preserve the initial manual mute when managed a
         }
       } finally { close(); }
     }), 60));
+
+test('rule= previews and applies only one rule even inside lists with competing sources', async t => {
+  const { command, run, repo, settings } = setup(t);
+  const scope = ['rules', 'preview', '-', 'rule=Selected'];
+  const policy = { allow: [third], rules: [
+    { name: 'Selected', list: 'Feed', subjects: [target, third, owner] },
+    { name: 'Other', subjects: [target, other] },
+  ], lists: [{ name: 'Feed', action: 'mute-reposts', subjects: [other] },
+    { name: 'Parent', includes: ['Feed'], subjects: [target] }] };
+  await command(activate, policy);
+  const saved = await run('rules', 'show');
+  const draft = { ...saved, rules: [saved.rules[0], { name: 'Unfinished', likesOf: ['not a link'] }] };
+  const report = await command(scope, draft);
+  assert.equal(report.rule, 'Selected');
+  assert.deepEqual(report.plan.filter(row => row.action === 'allowed').map(row => row.did), [third, owner]);
+  const creates = report.plan.filter(row => row.action === 'create');
+  assert.equal(creates.length, 1);
+  assert.equal(creates[0].did, target);
+  assert.equal(creates[0].moderation, 'mute-reposts');
+  assert.deepEqual(creates[0].evidence.map(ref => ref.list).sort(), ['Feed', 'Parent']);
+  assert.ok(creates[0].evidence.every(ref => ref.rule === 'Selected'));
+  const all = await command(['rules', 'preview', '-'], saved);
+  assert.equal(all.plan.filter(row => row.action === 'create' && !row.moderation).length, 2);
+  assert.notEqual(all.previewId, report.previewId);
+  await run('rules', 'once', report.previewId);
+  assert.deepEqual(settings, new Map([[target, 1]]));
+  assert.equal(repo.records.size, 0);
+  assert.deepEqual(await run('rules', 'show'), saved);
+  const disabled = structuredClone(draft);
+  disabled.lists[0].enabled = false;
+  assert.deepEqual((await command(scope, disabled)).plan, []);
+  await assert.rejects(command(scope, { rules: [] }), /exactly one rule/);
+  await assert.rejects(command(scope, { rules: [saved.rules[0], saved.rules[0]] }), /exactly one rule/);
+  await assert.rejects(command([...scope.slice(0, -1), 'rule= '], draft));
+  await assert.rejects(command([...scope, 'rule=Other'], draft));
+  await assert.rejects(command(['rules', 'activate', '-', 'rule=Selected'], draft));
+});
+
+test('scoped approvals exclude saved daemon members even on the selected list', async t => {
+  const { accounts, run, command, repo } = setup(t);
+  await command(activate, { rules: [{ name: 'Only', list: 'L', subjects: [target] }], lists: [{ name: 'L' }] });
+  await command(['submit', '-', 'L'], { dids: [other] });
+  const saved = await run('rules', 'show');
+  assert.ok(accounts.members(owner).some(row => row.did === other));
+  const result = await command(['rules', 'preview', '-', 'rule=Only'], saved);
+  assert.deepEqual(result.plan.map(row => row.did), [target]);
+  assert.equal(repo.records.size, 1);
+});

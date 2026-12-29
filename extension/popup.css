@@ -41,7 +41,34 @@ ul { padding-left: 18px; margin-bottom: 0; max-height: 145px; overflow-y: auto; 
 li + li { margin-top: 6px; }
 #confirm { border-color: var(--accent); }
 #question { margin: 0; }
-#inline-setting { margin: 0 0 12px; }
+#inline-setting { margin: 10px 0 0; }
+#preferences { padding: .5rem .3rem; }
+#preferences summary { color: var(--accent); }
+.split { flex-wrap: wrap; }
+h2 { color: #526179; font-size: .9rem; margin: 1rem 0 .45rem; border-top: 1px solid var(--border); padding-top: .75rem; }
+.profile-name { font-size: 1.4rem; overflow-wrap: anywhere; }
+.private-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .45rem; }
+.private-actions > :first-child { grid-column: 1 / -1; }
+.action-choice { padding: .55rem .1rem; width: 100%; background: var(--tint); border-color: transparent; }
+.action-choice .action-badge { font-size: .94rem; padding: 0; background: transparent; }
+.action-choice:hover { background: var(--tint); border-color: var(--tone); }
+.list-outcome { display: inline-block; margin-right: .55rem; }
+#context > .action-badge { margin-top: .6rem; }
+@media (max-width: 355px) {
+  .private-actions { grid-template-columns: 1fr; }
+  .split { row-gap: 6px; }
+}
+@media (prefers-color-scheme: dark) {
+  :root { color-scheme: dark; --accent: #a6c1ff; --border: #354765; color: #e7eefb; background: #0e1624; }
+  #pair, article, #confirm { background: #172235; }
+  button, select, input { background: #101b2c; border-color: #4b617e; }
+  button:hover { background: #213758; }
+  .primary { color: #0e1624; }
+  .primary:hover { background: #c1d5ff; }
+  small, .muted, h2 { color: #acbdd7; }
+  .error { color: #ffafb7; }
+  #notice:not(:empty) { background: #0e1624; }
+}
 #inline-setting label { display: flex; gap: 7px; align-items: center; margin: 0 0 4px; cursor: pointer; }
 #inline { margin: 0; width: 16px; height: 16px; accent-color: var(--accent); }
 body.panel { width: auto; max-width: 480px; margin: auto; }
@@ -50,4 +77,4 @@ body.panel { width: auto; max-width: 480px; margin: auto; }
 #acting, #owner { overflow-wrap: anywhere; }
 #acting { display: block; color: var(--accent); margin-bottom: .75rem; }
 #source-post { font-size: .9rem; display: inline-block; margin-top: .5rem; }
-#notice:not(:empty) { position: sticky; top: 0; background: #f3f5f9; padding: 6px 0; }
+#notice:not(:empty) { padding: 6px 0; }

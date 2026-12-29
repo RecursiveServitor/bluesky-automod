@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Bluesky automod</title>
   <link rel="stylesheet" href="popup.css">
+  <link rel="stylesheet" href="badges.css">
   <script type="module" src="popup.js"></script>
 </head>
 <body>
@@ -13,10 +14,6 @@
     <a id="open" target="_blank" rel="noreferrer">Dashboard ↗</a>
   </header>
   <main>
-    <div id="inline-setting" hidden>
-      <label><input id="inline" type="checkbox"> Show Automod controls on bsky.app</label>
-      <small>Only your selections are sent to the dashboard. Scrolling stays local.</small>
-    </div>
     <p id="notice" role="status">Connecting…</p>
     <form id="pair" hidden>
       <h1>Pair this browser</h1>
@@ -33,6 +30,13 @@
         <p id="question"></p><a id="source-post" target="_blank" rel="noreferrer" hidden>Open original post ↗</a><div class="row"><button id="yes" class="primary">Confirm</button><button id="no">Cancel</button></div>
       </dialog>
     </section>
+    <details id="preferences" hidden>
+      <summary>Extension settings</summary>
+      <div id="inline-setting" hidden>
+        <label><input id="inline" type="checkbox"> Show Automod controls on bsky.app</label>
+        <small>Only your selections are sent to the dashboard. Scrolling stays local.</small>
+      </div>
+    </details>
   </main>
   <footer id="device" hidden>
     <div><strong id="access"></strong></div>

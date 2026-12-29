@@ -203,3 +203,40 @@ test('paged history keeps Undo for off-page blocks and bounds large batch eviden
     db.close();
   }
 });
+
+test('run summaries and details page independently across retries, releases, filters and tenants', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const store = accountStore(db);
+  const second = 'did:plc:second';
+  const run = '01234567-aaaa-4444-9999-0123456789ab';
+  const event = (did, action) => ({ did, action, provenance: { run } });
+  const append = (did, events) => {
+    const { state, save } = store.load(did);
+    state.history = events;
+    save();
+  };
+  for (const did of [owner, second]) {
+    store.importAccount(did, JSON.stringify({ accountDid: did, pds: 'https://test.example', rules: [] }));
+  }
+  const writes = Array.from({ length: 60 }, (_, i) => event(subjects[i % 3], i % 2 ? 'blocked' : 'muted'));
+  append(second, [event(subjects[1], 'blocked')]);
+  append(owner, [...writes.slice(0, 30), ...Array.from({ length: 25 }, () => event(subjects[0], 'released')), ...writes.slice(30)]);
+  const groups = store.historyPage(owner, { group: 'runs' });
+  assert.equal(groups.changes.total, 26);
+  assert.equal(groups.changes.through, 85);
+  assert.deepEqual(groups.events[0].group, { blocked: 30, muted: 30 });
+  assert.ok(groups.events.slice(1).every(row => !row.group));
+  append(owner, [event(subjects[0], 'blocked'), { did: subjects[1], action: 'resumed' }]);
+  const next = store.historyPage(owner, { group: 'runs', changes: 2, through: 85 });
+  assert.equal(next.newer, 2);
+  assert.equal(next.events.length, 1);
+  assert.equal(next.events[0].action, 'released');
+  assert.deepEqual(store.historyPage(owner, { group: 'runs', account: subjects[1] }).events[1].group,
+    { blocked: 10, muted: 10 });
+  const page = changes => store.historyPage(owner, { run, changes, through: 60 }).events;
+  assert.deepEqual([...page(1), ...page(2), ...page(3)], writes.reverse());
+  assert.equal(store.historyPage(owner, { run, account: subjects[2] }).events.length, 20);
+  assert.equal(store.historyPage(second, { run }).events.length, 1);
+  assert.equal(store.historyPage(owner, { group: 'runs', changes: 9999 }).changes.page, 2);
+});

@@ -8,6 +8,8 @@ import { validHistoryArgs } from '../history.mjs';
 
 const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
+  '/badges.js': ['badges.js', 'text/javascript; charset=utf-8'],
+  '/badges.css': ['badges.css', 'text/css; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
   '/login.js': ['login.js', 'text/javascript; charset=utf-8'],
@@ -120,6 +122,12 @@ export async function api(run, method, url, body) {
       if (!args.every(item => typeof item === 'string') || !validListArgs(args)) throw new RequestError(400, 'Invalid list request.');
       const result = await run(args);
       return action === 'release' ? result : result[0];
+    }
+    if (path === '/api/rules/preview-one') {
+      if (typeof body.rule !== 'string' || !body.rule.trim() || !body.policy || typeof body.policy !== 'object') {
+        throw new RequestError(400, 'Choose a rule to preview.');
+      }
+      return (await run(['rules', 'preview', '-', 'rule=' + body.rule], body.policy))[0];
     }
     if (path === '/api/rules/preview') return (await run(['rules', 'preview', '-'], body))[0];
     if (path === '/api/rules/activate') return (await run(['rules', 'activate', '-'], body))[0];

@@ -5,7 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Bluesky automod</title>
   <link rel="stylesheet" href="/style.css">
-  <script defer src="/app.js"></script>
+  <link rel="stylesheet" href="/badges.css">
+  <script type="module" src="/app.js"></script>
 </head>
 <body>
   <header class="masthead">
@@ -19,9 +20,11 @@
         <div><h1>Bluesky automod</h1>
         <p id="account">Loading account…</p></div>
       </div>
-      <div class="run-controls">
-        <button id="pause" type="button" class="button quiet" data-busy>Pause automation</button>
-        <button id="apply" type="button" class="button light" data-busy><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16l13-8z"/></svg>Run active rules now</button>
+      <div class="run-controls" role="group" aria-label="Automation controls">
+        <button id="pause" type="button" class="button quiet" data-busy aria-label="Pause automation" title="Pause automation">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path id="pause-icon" d="M8 5v14M16 5v14"/></svg><span id="pause-label">Pause</span>
+        </button>
+        <button id="apply" title="Run saved rules now" type="button" class="button light" data-busy><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16l13-8z"/></svg><span>Run saved<span class="long-label"> rules</span></span></button>
       </div>
     </div>
     <nav class="tabs frame" aria-label="Dashboard">
@@ -62,7 +65,7 @@
       <details id="extension" class="panel allow-panel" hidden>
         <summary>Browser extension</summary>
         <p>Download for <a href="/api/extension/firefox.zip" download>Firefox</a> or
-          <a href="/api/extension/chromium.zip" download>Chromium</a>. These builds connect only to this dashboard. Enable <b>Show Automod controls on bsky.app</b> in the toolbar popup to add shield buttons to posts, profiles and lists.</p>
+          <a href="/api/extension/chromium.zip" download>Chromium</a>. These builds connect only to this dashboard. Enable <b>Show Automod controls on bsky.app</b> under Extension settings in the toolbar popup to add shield buttons to posts, profiles and lists.</p>
         <p>In Firefox, open <code>about:debugging#/runtime/this-firefox</code> and load the ZIP as a temporary add-on.
           For Chromium, unzip it and choose Developer mode → Load unpacked in <code>chrome://extensions</code>.</p>
         <form class="button-row" id="pair-browser">
@@ -172,7 +175,7 @@
         <button id="release-list" type="button" class="button secondary" data-busy>Release exclusive actions</button>
       </section>
       <div class="editor-footer">
-        <div><span id="dirty" role="status"></span><span id="scope-note" hidden>Preview and save include all rules.</span>
+        <div><span id="dirty" role="status"></span><span id="scope-note" hidden>Saving includes hidden rules.</span>
           <p id="batch-impact" hidden></p>
         </div>
         <div class="button-row">
@@ -266,7 +269,7 @@
         </div>
         <div class="button-row">
           <button id="refresh-history" type="button" class="button secondary" data-busy>Refresh</button>
-          <button id="preview-prune" type="button" class="button secondary" data-busy>Preview pruning</button>
+          <button id="preview-prune" type="button" class="button secondary" data-busy>Review obsolete actions</button>
         </div>
       </div>
 
@@ -291,7 +294,7 @@
           <h3>Tracked accounts</h3>
           <div class="button-row" id="tracked-pages" tabindex="-1" aria-live="polite"></div>
         </div>
-        <p id="action-help">Keep leaves the setting in your hands. Release removes a managed block or restores the previous mute setting and puts that action on hold.</p>
+        <p id="action-help">Keeping a setting leaves it under your control. Unblocking or restoring a previous mute puts that action on hold.</p>
         <p id="tracked-empty" class="empty" hidden>Tracked accounts will appear after a run.</p>
         <div id="tracked-table" class="table-wrap">
           <table>
@@ -315,7 +318,8 @@
       <div class="section-head">
         <div>
           <h3 id="result-title"></h3>
-          <p id="result-summary"></p>
+          <p id="result-scope"></p>
+          <div id="result-summary" class="outcomes"></div>
         </div>
         <button id="close-result" type="button" class="button secondary">Close</button>
       </div>
@@ -330,6 +334,7 @@
         </table>
       </div>
       <div id="preview-actions" class="button-row" hidden>
+        <div id="bottom-summary" class="outcomes"></div>
         <button id="once" type="button" class="button primary" data-busy>Block once</button>
       </div>
     </section>
@@ -337,7 +342,7 @@
 
   <template id="rule-template">
     <details class="panel rule-card">
-      <summary><span class="rule-title"></span><span class="rule-meta"><span class="rule-info"></span><span class="rule-moderation"></span><span class="disabled-list" hidden>List disabled</span></span></summary>
+      <summary><span class="rule-title"></span><span class="rule-meta"><span class="rule-info"></span><span class="disabled-list" hidden>List disabled</span></span><span class="rule-moderation"></span></summary>
       <div class="rule-head">
         <label>Rule name <input class="rule-name" type="text" placeholder="Personal exclusions"></label>
         <label>Private list <select class="rule-list-name" data-busy></select></label>
@@ -347,7 +352,10 @@
         <label>Accounts <textarea class="subjects" rows="3" placeholder="One handle or DID per line"></textarea></label>
         <label>People who liked these posts <textarea class="posts" rows="3" placeholder="One Bluesky post link per line"></textarea></label>
       </div>
-      <button type="button" class="button subtle remove-rule" data-busy>Remove rule</button>
+      <div class="button-row rule-buttons">
+        <button type="button" class="button secondary preview-rule" data-busy>Preview this rule</button>
+        <button type="button" class="button subtle remove-rule" data-busy>Remove rule</button>
+      </div>
     </details>
   </template>
 </body>

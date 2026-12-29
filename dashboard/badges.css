@@ -1,0 +1,23 @@
+[data-action="block"] { --tone: #9c2435; --tint: #ffeaed; }
+[data-action="mute"], [data-action="mute-reposts-quotes"] { --tone: #6a35a4; --tint: #f2eaff; }
+[data-action="mute-reposts"] { --tone: #1d50a6; --tint: #e6efff; }
+[data-action="mute-quotes"] { --tone: #096960; --tint: #dff6f1; }
+@media (prefers-color-scheme: dark) {
+  [data-action="block"] { --tone: #ffb1ba; --tint: #48232f; }
+  [data-action="mute"], [data-action="mute-reposts-quotes"] { --tone: #d8baff; --tint: #382753; }
+  [data-action="mute-reposts"] { --tone: #aecbff; --tint: #1b385f; }
+  [data-action="mute-quotes"] { --tone: #84e2d6; --tint: #123f40; }
+}
+.action-badge {
+  display: inline-flex; gap: .38em; align-items: center; vertical-align: middle;
+  font: 650 .81rem/1.35 system-ui, sans-serif; font-variant-numeric: tabular-nums;
+  background: var(--tint); color: var(--tone); border-radius: .45rem;
+  padding: .3em .56em; max-width: 100%; overflow-wrap: anywhere;
+}
+.action-badge svg {
+  width: 1.16em; height: 1.16em; flex: none; fill: none; stroke: currentColor;
+  stroke-linecap: round; stroke-linejoin: round; stroke-width: 2;
+}
+@media (forced-colors: active) {
+  .action-badge { border: 1px solid currentColor; }
+}
