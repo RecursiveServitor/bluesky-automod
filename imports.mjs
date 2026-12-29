@@ -4,7 +4,8 @@ import { didPattern, eligibleTargets, matches, resolveAccount, validAccount } fr
 import { pageRange } from './history.mjs';
 import { policyOf } from './policy.mjs';
 import { canonicalList, ownLists, sourceReader } from './public-lists.mjs';
-import { reconcile } from './reconcile.mjs';
+import { planActions } from './moderation.mjs';
+import { actions, masks, selection } from './actions.mjs';
 import { capture, editorRevision, idPattern, policyRevision } from './review.mjs';
 
 const filters = ['all', 'create', 'blocked', 'held', 'excluded', 'overlap'];
@@ -25,6 +26,10 @@ export function validImportArgs(args) {
   if (['remove', 'skip', 'restore'].includes(action)) return inputs.length === 2 && validListName(inputs[0]) && didPattern.test(inputs[1]);
   if (!['preview', 'snapshot', 'mirror'].includes(action)) return false;
   if (action !== 'preview' && inputs[0] === 'disabled') inputs.shift();
+  if (actions.includes(inputs[0])) {
+    inputs.shift();
+    if (idPattern.test(inputs[0])) return false;
+  }
   if (action !== 'preview' && idPattern.test(inputs[0])) return inputs.length === 1 ||
     inputs.length >= 3 && inputs[1] === 'except' && inputs.slice(2).every(did => didPattern.test(did));
   return inputs.length === 1 && inputs[0] === 'all' ||
@@ -75,20 +80,27 @@ async function prepare(inputs, active, pds, previous, editRevision) {
   return { id: randomUUID(), editRevision, sources, skipped };
 }
 
-function coverage(sources, active, state, snapshot) {
+async function coverage(sources, active, state, snapshot, pds) {
+  const actionOf = source => active.lists?.find(list => list.name === source.list)?.action ?? 'block';
+  const need = new Set(sources.filter(source => actionOf(source) !== 'block').flatMap(included));
+  for (const did of [active.accountDid, ...active.allow, ...snapshot.subjects]) need.delete(did);
+  const settings = need.size ? await pds.muteStates([...need]) : new Map();
   const allowed = new Set([active.accountDid, ...active.allow]);
   return sources.map(source => {
     const missing = [];
     const held = [];
     const excluded = [];
-    let blocked = 0;
+    const action = actionOf(source);
+    const required = masks[action];
+    let blocked = 0, muted = 0;
     for (const did of included(source)) {
       if (allowed.has(did)) excluded.push(did);
       else if (snapshot.subjects.has(did)) blocked++;
-      else if (state.entries[did]?.kind === 'held') held.push(did);
+      else if (required && !settings.get(did)?.byList && (settings.get(did)?.mask & required) === required) muted++;
+      else if ((required ? state.mutes : state.entries)[did]?.kind === 'held') held.push(did);
       else missing.push(did);
     }
-    return { ...summary(source), blocked, excluded, held, missing,
+    return { ...summary(source), ...(required && { action, muted }), blocked, excluded, held, missing,
       verified: !source.error && !missing.length && !held.length };
   });
 }
@@ -132,8 +144,8 @@ function previewRows(active, sources, evidence, plan) {
     const row = decisions.get(did);
     const action = !row ? 'excluded' : row.action === 'hold' ? 'held' : row.action === 'create' ? 'create' : 'blocked';
     const reason = !row ? (did === active.accountDid ? 'Your account' : 'On the allowlist') :
-      row.action === 'owned' ? 'Managed by automod' : row.action === 'existing' ? 'Existing individual block' : row.reason;
-    return { did, action, reason, sources: refs.map(ref => indexes.get(ref.uri)) };
+      row.action === 'owned' ? 'Managed by automod' : row.action === 'existing' ? row.reason ?? (row.moderation ? 'Existing mute' : 'Existing individual block') : row.reason;
+    return { did, action, ...(row?.moderation && { moderation: row.moderation }), reason, sources: refs.map(ref => indexes.get(ref.uri)) };
   });
 }
 
@@ -161,7 +173,7 @@ export async function runImports({ args, active, accounts, state, save, pds, rev
   const name = inputs[0];
   if (action === 'inspect') return inspectPreview(savedReview(accounts, did, name, editRevision), inputs[1], inputs[2]);
   const sources = accounts.imports(did);
-  if (!action) return sources.map(summary);
+  if (!action) return sources.map(source => ({ ...summary(source), ...selection(active.lists?.find(list => list.name === source.list)?.action) }));
   if (action === 'discover') {
     const own = await ownLists(pds, false);
     return [...own.values()].map(({ uri, name }) => ({ uri, name, imported: sources.find(row => row.uri === uri)?.list }));
@@ -170,7 +182,7 @@ export async function runImports({ args, active, accounts, state, save, pds, rev
   if (action === 'verify') {
     const selected = sources.filter(item => !name || item.list === name);
     if (name && !selected.length) throw new Error('Unknown import.');
-    return coverage(selected, active, state, await pds.snapshot());
+    return coverage(selected, active, state, await pds.snapshot(), pds);
   }
   if (['disconnect', 'remove', 'skip', 'restore', 'exceptions'].includes(action)) {
     const item = sources.find(item => item.list === name);
@@ -213,8 +225,10 @@ export async function runImports({ args, active, accounts, state, save, pds, rev
 
   const enabled = name !== 'disabled';
   if (!enabled) inputs.shift();
+  const requested = actions.includes(inputs[0]) ? inputs.shift() : undefined;
   const review = idPattern.test(inputs[0]) ? savedReview(accounts, did, inputs[0], editRevision) :
     await prepare(inputs, active, pds, sources, editRevision);
+  if (requested) review.moderation = requested;
   const exceptions = new Set(inputs[1] === 'except' ? inputs.slice(2) : []);
   const unknown = new Set(exceptions);
   const additions = review.sources.map(source => {
@@ -225,7 +239,7 @@ export async function runImports({ args, active, accounts, state, save, pds, rev
       exceptions: action === 'mirror' ? [...exceptions] : skipped };
   });
   if (unknown.size) throw new Error('Only accounts in this preview can be skipped.');
-  const report = { lists: (action === 'preview' ? review.sources : additions).map(summary),
+  const report = { ...selection(review.moderation), lists: (action === 'preview' ? review.sources : additions).map(summary),
     skipped: review.skipped, exceptions: exceptions.size };
   if (!review.sources.length) {
     if (action === 'preview') {
@@ -234,15 +248,14 @@ export async function runImports({ args, active, accounts, state, save, pds, rev
     }
     return report;
   }
-  const lists = additions.map(({ list }) => ({ name: list, enabled, subjects: [], includes: [] }));
+  const lists = additions.map(({ list }) => ({ name: list, ...selection(review.moderation), enabled, subjects: [], includes: [] }));
   const policy = policyOf({ ...active, lists: [...(active.lists ?? []), ...lists] });
   const evidence = await matches({ lists, rules: [] }, undefined,
     { submissions: importedMemberships(additions), includeDisabled: true });
   const desired = eligibleTargets(active, evidence);
   const snapshot = await pds.snapshot();
   const ledger = action === 'preview' || !enabled ? structuredClone(state) : state;
-  const plan = reconcile(pds, ledger, snapshot, desired, false, undefined, [...desired.keys()])
-    .map(row => ({ ...row, evidence: evidence.get(row.did) }));
+  const plan = await planActions(pds, ledger, snapshot, desired, evidence, { only: true });
   const creates = plan.filter(row => row.action === 'create');
   const existing = plan.filter(row => row.action === 'existing' || row.action === 'owned').length;
   Object.assign(report, { unique: evidence.size, overlapping: [...evidence.values()].filter(refs => refs.length > 1).length,

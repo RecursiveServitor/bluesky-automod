@@ -1,3 +1,4 @@
+import { selection } from './actions.mjs';
 import { createHash } from 'node:crypto';
 import { readConfig, resolveAccount } from './pds.mjs';
 
@@ -46,21 +47,21 @@ export async function normalizePolicy(config, draft, resolve = resolveAccount) {
   if (draft.lists !== undefined && !Array.isArray(draft.lists)) throw new Error('Expected an array of lists.');
   for (const list of draft.lists ?? []) {
     if (typeof list?.name !== 'string' ||
-        !Object.keys(list).every(key => ['name', 'enabled', 'subjects', 'includes'].includes(key))) {
-      throw new Error('Each list needs a name and can contain enabled, subjects and includes.');
+        !Object.keys(list).every(key => ['name', 'enabled', 'subjects', 'includes', 'action'].includes(key))) {
+      throw new Error('Each list needs a name and can contain action, enabled, subjects and includes.');
     }
-    lists.push({ name: list.name.trim(), enabled: list.enabled === undefined ? true : list.enabled,
+    lists.push({ name: list.name.trim(), ...selection(list.action), enabled: list.enabled === undefined ? true : list.enabled,
       subjects: await normalize(list.subjects ?? [], account),
       includes: [...new Set(inputs(list.includes ?? []))] });
   }
   const rules = [];
   for (const rule of draft.rules) {
     if (!rule || typeof rule.name !== 'string' ||
-        !Object.keys(rule).every(key => ['name', 'subjects', 'likesOf', 'list'].includes(key))) {
-      throw new Error('Each rule needs a name and can contain subjects, likesOf and list.');
+        !Object.keys(rule).every(key => ['name', 'subjects', 'likesOf', 'list', 'action'].includes(key))) {
+      throw new Error('Each rule needs a name and can contain action, subjects, likesOf and list.');
     }
     rules.push({
-      name: rule.name.trim(),
+      name: rule.name.trim(), ...selection(rule.action),
       ...(rule.list !== undefined && { list: rule.list }),
       subjects: await normalize(rule.subjects ?? [], account),
       likesOf: await normalize(rule.likesOf ?? [], post),

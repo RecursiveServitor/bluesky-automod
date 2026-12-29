@@ -1,3 +1,4 @@
+import { muteName } from './actions.mjs';
 import { randomInt } from 'node:crypto';
 
 const alphabet = '234567abcdefghijklmnopqrstuvwxyz';
@@ -128,8 +129,13 @@ export function reconcile(pds, state, snapshot, desired, prune, releaseDid, only
 
 export async function execute(pds, state, snapshot, plan, save, emit = value => console.log(JSON.stringify(value)), run, signal) {
   let commit = snapshot.commit;
-  for (const { action, did, rules, mode, evidence } of plan) {
+  for (const row of plan) {
+    const { action, did, rules, mode, evidence } = row;
     signal?.throwIfAborted();
+    if (row.moderation && row.moderation !== 'block') {
+      if (action === 'create' || action === 'delete') await writeMute(pds, state, row, save, emit, run, signal);
+      continue;
+    }
     if (action === 'create') {
       const previous = state.entries[did];
       const provenance = run && { run: run.id, kind: run.kind, revision: run.revision, evidence };
@@ -182,4 +188,61 @@ export async function execute(pds, state, snapshot, plan, save, emit = value => 
       emit({ applied: mode === 'release' ? 'release' : 'delete', did });
     }
   }
+}
+
+export function muteEvent(state, action, did, entry) {
+  recordEvent(state, action, did, entry);
+  state.history.at(-1).moderation = entry.moderation;
+}
+
+export function holdMute(state, did, entry, reason) {
+  const held = { kind: 'held', moderation: entry.moderation, rules: entry.rules, reason };
+  state.mutes[did] = held;
+  muteEvent(state, 'mute-held', did, held);
+  return reason;
+}
+
+async function writeMute(pds, state, row, save, emit, run, signal) {
+  const { did, before, after, rules, evidence, moderation, mode } = row;
+  const old = state.mutes[did];
+  const provenance = run && { run: run.id, kind: run.kind, revision: run.revision, evidence };
+  const entry = row.action === 'create'
+    ? { kind: 'owned', mask: after, baseline: row.baseline, moderation: muteName(after), rules, provenance,
+        ...(old?.kind === 'owned' && { previous: old }) }
+    : old;
+  // Recheck immediately before replacement. Unlike a record, a mute has no
+  // conditional write, so even this cannot detect an identical manual re-mute.
+  const current = (await pds.muteStates([did])).get(did);
+  if (!current || current.byList || current.mask !== before) {
+    const reason = holdMute(state, did, old ?? entry, 'Mute changed during this run');
+    await save(did);
+    emit({ action: 'hold', did, moderation, reason });
+    return;
+  }
+  signal?.throwIfAborted();
+  state.mutes[did] = { ...entry, kind: 'pending', before, after };
+  await save(did);
+  try {
+    await pds.setMute(did, after);
+  } catch (error) {
+    if ([400, 401, 403, 429].includes(error.httpStatus)) {
+      if (old) state.mutes[did] = old;
+      else delete state.mutes[did];
+    } else {
+      holdMute(state, did, entry, 'Unconfirmed mute change. Review the current setting before clearing the hold.');
+    }
+    await save(did);
+    throw error;
+  }
+  if (row.action === 'create') {
+    state.mutes[did] = entry;
+    muteEvent(state, 'muted', did, entry);
+  } else {
+    if (row.previous) state.mutes[did] = row.previous;
+    else if (mode === 'release') state.mutes[did] = { kind: 'held', moderation, rules, reason: 'Mute released by the user' };
+    else delete state.mutes[did];
+    muteEvent(state, after ? 'mute-restored' : 'unmuted', did, { ...entry, moderation: muteName(after) ?? moderation });
+  }
+  await save(did);
+  emit({ applied: mode === 'release' ? 'release' : row.action, did, moderation: entry.moderation });
 }

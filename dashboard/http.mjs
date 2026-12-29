@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { didPattern, profiles } from '../pds.mjs';
 import { idPattern } from '../review.mjs';
 import { validListArgs } from '../lists.mjs';
+import { validAction } from '../actions.mjs';
 import { validImportArgs } from '../imports.mjs';
 import { validHistoryArgs } from '../history.mjs';
 
@@ -89,8 +90,11 @@ export async function api(run, method, url, body) {
     if (path.startsWith('/api/imports/')) {
       const action = path.slice('/api/imports/'.length);
       let args = ['imports', action];
-      if (action === 'preview' && Array.isArray(body.sources)) args = args.concat(body.sources);
-      else if (action === 'inspect' || action === 'exceptions') {
+      if (action === 'preview' && Array.isArray(body.sources)) {
+        if (!validAction(body.action)) throw new RequestError(400, 'Unknown import action.');
+        if (body.action) args.push(body.action);
+        args = args.concat(body.sources);
+      } else if (action === 'inspect' || action === 'exceptions') {
         if (action === 'inspect') args.push(body.id, body.filter ?? 'all');
         else args.push(body.name);
         if (body.page !== undefined) args.push(Number.isSafeInteger(body.page) ? String(body.page) : undefined);
@@ -134,7 +138,7 @@ export async function api(run, method, url, body) {
     if (path === '/api/apply') return run(['apply']);
     if (path === '/api/pause') return (await run(['pause']))[0];
     if (path === '/api/unpause') return (await run(['unpause']))[0];
-    if (['/api/keep', '/api/release', '/api/resume'].includes(path)) {
+    if (['/api/keep', '/api/release', '/api/resume', '/api/keep-mute', '/api/release-mute', '/api/resume-mute'].includes(path)) {
       if (typeof body.did !== 'string' || !didPattern.test(body.did)) throw new RequestError(400, 'Enter a valid account DID.');
       return run([path.slice('/api/'.length), body.did]);
     }

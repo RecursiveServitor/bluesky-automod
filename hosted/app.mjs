@@ -45,7 +45,7 @@ function validRemoteArgs(args, draft) {
   if (command === 'profiles') return args.length >= 2 && args.length <= 26 &&
     args.slice(1).every(did => did.length <= 2048 && didPattern.test(did));
   if (command === 'history') return validHistoryArgs(args);
-  if (['keep', 'release', 'resume'].includes(command)) return args.length === 2 && didPattern.test(argument);
+  if (['keep', 'release', 'resume', 'keep-mute', 'resume-mute', 'release-mute'].includes(command)) return args.length === 2 && didPattern.test(argument);
   if (['plan', 'apply'].includes(command)) return args.length === 1 || (args.length === 2 && argument === '--prune');
   return ['tick', 'recover', 'progress', 'pause', 'unpause', 'connection', 'disconnect'].includes(command) && args.length === 1;
 }
@@ -117,13 +117,17 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
     await worker.done;
   }
 
+  async function muteAccess(did) {
+    return await oauth.hasMutes?.(did) ? { muteAuthorized: true } : {};
+  }
+
   async function operate(did, args, draft, { signal, submissionRule, started } = {}) {
     if (['pause', 'disconnect', 'undo'].includes(args[0]) ||
         (args[0] === 'rules' && ['discard', 'activate'].includes(args[1]))) await stopWorker(did);
     const work = async activity => {
       if (started) activity.started = started;
       requireInvite(did);
-      if (args[0] === 'connection') return [{ authorized: await oauth.hasGrant(did) }];
+      if (args[0] === 'connection') return [{ authorized: await oauth.hasGrant(did), ...await muteAccess(did) }];
       if (args[0] === 'disconnect') return [await revokeGrant(did, store.takeGrant(did))];
       if (!store.accounts.config(did)) {
         throw new RequestError(409, 'Sign in with this account once before running commands.');
@@ -142,6 +146,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
         throw new RequestError(403, 'Connect Bluesky block automation first.');
       }
       const result = [];
+      let muteGrant;
       try {
         await run(args, {
           signal, activity, recoverOnTick: false, submissionRule,
@@ -151,6 +156,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           inputText: draft === undefined ? undefined : JSON.stringify(draft),
           makePds: config => new Pds(config, {
             readFetch: oauth.safeFetch,
+            canMute: () => muteGrant ??= oauth.hasMutes(did),
             resolveOrigin: () => oauth.resolvePds(did),
             openOAuthSession: async pdsOrigin => {
               if (!await oauth.hasGrant(did)) {
@@ -223,13 +229,13 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
     try {
       await withAccount(flow.did, async () => {
         requireInvite(flow.did);
-        if (flow.mode === 'grant' && (browser?.id !== flow.browser_id || browser.did !== flow.did)) {
+        if (flow.mode !== 'login' && (browser?.id !== flow.browser_id || browser.did !== flow.did)) {
           throw new Error('The browser session changed during authorization.');
         }
         const { did, credential } = await oauth.callback(flow.id, params);
         if (did !== flow.did) throw new Error('The OAuth account did not match the invited account.');
-        if (flow.mode === 'grant') {
-          await oauth.acceptGrant(did, credential);
+        if (flow.mode !== 'login') {
+          await oauth.acceptGrant(did, credential, flow.mode);
           const { state, save } = store.accounts.load(did, { includePreviews: true, includeEntries: false });
           for (const preview of Object.values(state.previews)) {
             if (preview.suspended === 'authorization') {
@@ -310,7 +316,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
             return send(response, 200, (await operate(browser.did, ['progress']))[0]);
           }
           if (path === '/api/session' && browser) {
-            return send(response, 200, { hosted: true, authorized: await oauth.hasGrant(browser.did) });
+            return send(response, 200, { hosted: true, authorized: await oauth.hasGrant(browser.did), ...await muteAccess(browser.did) });
           }
           if (path === '/api/submission-token' && browser) {
             const list = url.searchParams.get('list');
@@ -345,7 +351,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           return send(response, 200, (await operate(browser.did, args))[0]);
         }
         if (method === 'POST' && path === '/auth/grant') {
-          return send(response, 200, await startFlow(response, browser.did, 'grant', browser.id, clientCookies.get(flowCookie)));
+          return send(response, 200, await startFlow(response, browser.did, body.mutes === true ? 'moderate' : 'grant', browser.id, clientCookies.get(flowCookie)));
         }
         if (method === 'POST' && path === '/auth/logout') {
           store.endBrowser(clientCookies.get(browserCookie));

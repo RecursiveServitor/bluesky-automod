@@ -62,6 +62,25 @@ function installMock() {
     }
 
     assert.equal(options.headers.authorization, 'Bearer access');
+    if (method.startsWith('app.bsky.')) {
+      assert.equal(options.headers['atproto-proxy'], 'did:web:api.bsky.app#bsky_appview');
+      repo.mutes ??= {};
+      if (method === 'app.bsky.actor.getProfiles') {
+        const actors = url.searchParams.getAll('actors');
+        assert.ok(actors.length > 0 && actors.length <= 25);
+        return respond({ profiles: actors.map(did => ({ did, viewer: repo.mutes[did] ??
+          { muted: false, mutedOnlyReposts: false, mutedOnlyQuoteposts: false } })) });
+      }
+      const { actor, onlyReposts, onlyQuoteposts } = JSON.parse(options.body);
+      if (method === 'app.bsky.graph.unmuteActor') delete repo.mutes[actor];
+      else {
+        assert.equal(method, 'app.bsky.graph.muteActor');
+        repo.mutes[actor] = { muted: !onlyReposts && !onlyQuoteposts,
+          mutedOnlyReposts: !!onlyReposts, mutedOnlyQuoteposts: !!onlyQuoteposts };
+      }
+      writeFileSync(path, JSON.stringify(repo));
+      return new Response(null, { status: 204 });
+    }
     const body = JSON.parse(options.body);
     assert.equal(body.repo, repo.account);
     assert.equal(body.collection, repo.collection);
@@ -129,6 +148,35 @@ function stored(stateDir, sql) {
     db.close();
   }
 }
+
+test('standalone CLI uses private viewer scopes across restarts and leaves manual and list mutes untouched', t => {
+  const prior = { muted: false, mutedOnlyReposts: true, mutedOnlyQuoteposts: false };
+  const hidden = { muted: true, mutedByList: { name: 'External' } };
+  const { run, configure, repositoryPath } = fixture(t, { mutes: { [automated]: prior, 'did:plc:hidden': hidden } });
+  const read = () => JSON.parse(readFileSync(repositoryPath, 'utf8'));
+  const subjects = [automated, 'did:plc:hidden', manual, ...Array.from({ length: 26 }, (_, i) => 'did:plc:t' + i)];
+  configure([{ name: 'Quiet', subjects, action: 'mute-quotes' }]);
+  assert.equal(plan(run('plan')).filter(row => row.action === 'create').length, 27);
+  assert.deepEqual(read().mutes[automated], prior);
+  plan(run('apply'));
+  assert.deepEqual(read().mutes[automated], { ...prior, mutedOnlyQuoteposts: true });
+  assert.equal(read().mutes[manual], undefined);
+  assert.deepEqual(read().mutes['did:plc:hidden'], hidden);
+  assert.equal(Object.keys(read().records).length, 1);
+  assert.equal(plan(run('history', automated))[0].entries[0].mute.kind, 'owned');
+  plan(run('release-mute', automated));
+  assert.deepEqual(read().mutes[automated], prior);
+  configure([]);
+  plan(run('apply', '--prune'));
+  assert.deepEqual(read().mutes, { [automated]: prior, 'did:plc:hidden': hidden });
+});
+
+test('missing private scope fields cannot be mistaken for an unmuted account', t => {
+  const { run, configure } = fixture(t, { mutes: { [automated]: { muted: false } } });
+  configure([{ name: 'Quiet', subjects: [automated], action: 'mute' }]);
+  assert.match(run('apply').stderr, /did not return scoped mute settings/);
+  assert.equal(plan(run('history'))[0].entries.length, 0);
+});
 
 test('import inspection is frozen, paged, searchable and skips accounts across selected mirrors', t => {
   const people = Array.from({ length: 52 }, (_, i) => 'did:plc:user' + String(i).padStart(2, '0'));

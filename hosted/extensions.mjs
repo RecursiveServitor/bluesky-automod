@@ -2,6 +2,7 @@ import { RequestError } from '../dashboard/http.mjs';
 import { didPattern, validAccount } from '../pds.mjs';
 import { validListName } from '../lists.mjs';
 import { idPattern } from '../review.mjs';
+import { actions, selection, validAction } from '../actions.mjs';
 import { pageRange } from '../history.mjs';
 
 export function validDeviceArgs([, action, arg, label, ...rest]) {
@@ -28,7 +29,8 @@ export async function extensionRequest({ store, operate, findAccount, token, bod
   const device = store.extension(token);
   if (!device) throw new RequestError(401, 'Pair this browser with the dashboard again.');
   const { did, scope, id } = device;
-  const { action, actor, key } = body;
+  const { action, actor, key, moderation } = body;
+  if (!validAction(moderation) || (moderation !== undefined && !['preview', 'queue', 'watch', 'add'].includes(action))) invalid();
   const resolveSubject = async () => {
     if (typeof actor !== 'string' || !validAccount(actor)) invalid();
     try {
@@ -45,7 +47,7 @@ export async function extensionRequest({ store, operate, findAccount, token, bod
   if (action === 'status') {
     const [page] = await run(['history', 'page']);
     const [connection] = await run(['connection']);
-    return { did, scope, authorized: connection.authorized, paused: page.paused,
+    return { did, scope, authorized: connection.authorized, ...(connection.muteAuthorized && { muteAuthorized: true }), paused: page.paused,
       pending: page.interruptedBatches.length, lastRun: page.lastRun };
   }
   if (action === 'profile' || action === 'list') {
@@ -58,12 +60,13 @@ export async function extensionRequest({ store, operate, findAccount, token, bod
       if (!saved) return { subject };
       const [[report]] = await run(['imports', 'verify', saved.list]);
       return { subject, list: saved.list, mode: saved.mode, verified: report.verified,
-        blocked: report.blocked, missing: report.missing.length, held: report.held.length,
+        blocked: report.blocked, ...(report.action && { action: report.action, muted: report.muted }), missing: report.missing.length, held: report.held.length,
         excluded: report.excluded.length, error: report.error };
     }
     const [history] = await run(['history', 'page', 'account=' + subject]);
     const [rules] = await run(['rules', 'show']);
     return { subject, entry: history.entries[0], events: history.events.slice(0, 5),
+      ...(rules.lists?.some(list => list.action) && { defaults: Object.fromEntries(rules.lists.map(list => [list.name, list.action ?? 'block'])) }),
       allowed: rules.allow.includes(subject), lists: (rules.lists ?? []).map(list => list.name) };
   }
   if (scope !== 'manage') throw new RequestError(403, 'This browser has read-only access.');
@@ -78,12 +81,17 @@ export async function extensionRequest({ store, operate, findAccount, token, bod
         throw new RequestError(409, 'Choose a saved private list.');
       }
       const post = 'at://' + actor + '/app.bsky.feed.post/' + key;
-      if (policy.rules.some(rule => rule.likesOf?.includes(post) && rule.list === list)) return { changed: false };
-      policy.rules.push({ name: body.name, likesOf: [post], ...(list && { list }) });
+      const fallback = policy.lists?.find(item => item.name === list)?.action ?? 'block';
+      if (policy.rules.some(rule => rule.likesOf?.includes(post) && rule.list === list &&
+          (rule.action ?? fallback) === (moderation ?? fallback))) return { changed: false };
+      policy.rules.push({ name: body.name, likesOf: [post], ...selection(moderation), ...(list && { list }) });
     } else {
       const members = action === 'allow' ? policy.allow :
         policy.lists?.find(list => list.name === body.list)?.subjects;
       if (!members) throw new RequestError(409, 'Choose a saved private list.');
+      if (action === 'add' && (policy.lists.find(list => list.name === body.list)?.action ?? 'block') !== (moderation ?? 'block')) {
+        throw new RequestError(409, 'List action changed. Reopen this profile.');
+      }
       if (members.includes(actor)) return { changed: false };
       members.push(actor);
     }
@@ -97,11 +105,11 @@ export async function extensionRequest({ store, operate, findAccount, token, bod
     const post = 'at://' + subject + '/app.bsky.feed.post/' + key;
     const [policy] = await run(['rules', 'show']);
     const [report] = await run(['rules', 'preview', '-'], { revision: policy.revision,
-      allow: policy.allow, lists: [], rules: [{ name: 'Likes on ' + key, likesOf: [post] }] });
+      allow: policy.allow, lists: [], rules: [{ name: 'Likes on ' + key, likesOf: [post], ...selection(moderation) }] });
     const matches = report.plan.filter(row => row.evidence?.some(item => item.post === post));
     const creates = matches.filter(row => row.action === 'create');
     if (report.previewId) store.extensionPreview(id, report.previewId);
-    return { subject, previewId: report.previewId, total: matches.length, creates: creates.length,
+    return { subject, ...(moderation && { moderation }), previewId: report.previewId, total: matches.length, creates: creates.length,
       lists: (policy.lists ?? []).map(list => list.name), ...candidatePage(creates, 1) };
   }
   if (action === 'candidates' || action === 'queue') {
@@ -113,13 +121,14 @@ export async function extensionRequest({ store, operate, findAccount, token, bod
       if (!Number.isSafeInteger(body.page) || body.page < 1) invalid();
       return candidatePage(preview.plan, body.page);
     }
+    if (preview.plan.some(row => (row.moderation ?? 'block') !== (moderation ?? 'block'))) invalid();
     const [result] = await run(['rules', 'queue', body.id]);
     store.consumePreview(did, body.id);
     return result;
   }
-  if (!['block', 'release', 'keep', 'resume'].includes(action) ||
+  if (![...actions, 'release', 'keep', 'resume', 'release-mute', 'keep-mute', 'resume-mute'].includes(action) ||
       typeof actor !== 'string' || !didPattern.test(actor) || actor.length > 2048 || actor === did) invalid();
-  if (action === 'block') return (await run(['submit', '-'], { dids: [actor] }))[0];
+  if (actions.includes(action)) return (await run(['submit', '-'], { dids: [actor], action }))[0];
   return { results: await run([action, actor]) };
 }
 

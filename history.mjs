@@ -37,7 +37,9 @@ export function historyReader(db) {
   const events = db.prepare('SELECT value FROM state_events WHERE account = ? ORDER BY id DESC LIMIT ? OFFSET ?');
   const eventsForDid = db.prepare('SELECT value FROM state_events WHERE account = ? AND subject = ? ORDER BY id DESC LIMIT ? OFFSET ?');
   const owned = db.prepare(`SELECT 1 FROM state_entries WHERE account = ? AND json_extract(value, '$.provenance.run') = ?
-    AND json_extract(value, '$.kind') IN ('owned','creating','deleting') LIMIT 1`);
+    AND json_extract(value, '$.kind') IN ('owned','creating','deleting')
+    UNION ALL SELECT 1 FROM state_entries WHERE account = ? AND json_extract(value, '$.mute.provenance.run') = ?
+    AND json_extract(value, '$.mute.kind') = 'owned' LIMIT 1`);
 
   return (did, options) => {
     const subject = options.account;
@@ -52,11 +54,11 @@ export function historyReader(db) {
     const changes = pageRange(through, options.changes);
     const offset = total - through + changes.start;
     const values = (subject ? eventsForDid : events).all(...args, size, offset).map(row => JSON.parse(row.value));
-    const runs = new Set(values.filter(event => event.action === 'blocked').map(event => event.provenance?.run));
+    const runs = new Set(values.filter(event => ['blocked', 'muted'].includes(event.action)).map(event => event.provenance?.run));
     return {
       ...(subject ? { subject } : {}), tracked, changes, newer: total - through,
       entries: rows.map(row => ({ did: row.subject, ...JSON.parse(row.value) })),
-      events: values, undoableRuns: [...runs].filter(run => run && owned.get(did, run)),
+      events: values, undoableRuns: [...runs].filter(run => run && owned.get(did, run, did, run)),
     };
   };
 }

@@ -29,6 +29,8 @@ async function host(t) {
   t.after(() => { server.close(); server.closeAllConnections(); });
   const origin = 'https://127.0.0.1:' + server.address().port;
   const oauth = mockOAuth(store);
+  const safeFetch = oauth.safeFetch;
+  oauth.safeFetch = url => url.pathname.endsWith('.getList') ? fetch(url) : safeFetch(url);
   const authorize = oauth.authorize;
   oauth.authorize = async (...args) => new URL('/oauth/callback' + (await authorize(...args)).search, origin);
   const app = createHostedApp({ origin, store, oauth, findAccount: async did => did });
@@ -47,6 +49,14 @@ async function host(t) {
   t.after(() => app.closeEvents());
   await app.admin({ did: alice, args: ['invite'] });
   t.mock.method(globalThis, 'fetch', async url => {
+    if (url.pathname.endsWith('.getList')) {
+      const uri = 'at://' + target + '/app.bsky.graph.list/source';
+      assert.equal(url.searchParams.get('list'), uri);
+      return Response.json({ list: { name: 'Source', uri, creator: { did: target }, cid: 'v1',
+        purpose: 'app.bsky.graph.defs#modlist' }, items: [
+        { uri: 'at://' + target + '/app.bsky.graph.listitem/1', subject: { did: 'did:plc:imported' } },
+      ] });
+    }
     if (url.pathname.endsWith('.getLikes')) {
       assert.equal(url.searchParams.get('uri'), 'at://' + target + '/app.bsky.feed.post/liked');
       return Response.json({ likes: [{ actor: { did: 'did:plc:liker' } }] });
@@ -118,6 +128,10 @@ for (const engine of [chromium, firefox]) {
     await page.locator('#rules-list summary').waitFor();
     assert.equal(await page.inputValue('.rule-name'), 'Quiet threads');
     await page.click('#settings-tab');
+    await page.click('#enable-mutes');
+    await page.getByText('Block automation connected', { exact: true }).waitFor();
+    await page.click('#settings-tab');
+    await page.getByText('Private muting enabled', { exact: true }).waitFor();
     await page.click('#extension summary');
     await page.fill('#device-label', 'Test browser');
     await page.selectOption('#device-scope', 'manage');
@@ -138,6 +152,17 @@ for (const engine of [chromium, firefox]) {
     await popup.fill('#code', await page.textContent('#pair-code'));
     await popup.click('#pair button');
     const action = label => popup.locator('#context').getByRole('button', { name: label, exact: true }).click();
+    await action('Mute reposts');
+    await popup.click('#yes');
+    await popup.getByText('Mute reposts · owned').waitFor();
+    assert.equal(repo.mutes.get(target), 1);
+    await action('Release mute');
+    await popup.click('#yes');
+    await popup.getByText('Mute reposts · held').waitFor();
+    assert.equal(repo.mutes.size, 0);
+    await action('Clear mute hold');
+    await popup.click('#yes');
+    await popup.getByText('Mute reposts · held').waitFor({ state: 'hidden' });
     await action('Block');
     assert.ok((await popup.textContent('#acting')).includes(alice));
     assert.ok((await popup.textContent('#question')).includes(target));
@@ -172,6 +197,58 @@ for (const engine of [chromium, firefox]) {
 }
 
 for (const engine of [chromium, firefox]) {
+  test(engine.name() + ' reviews a private list, runs a mute once, releases it and imports quote mutes', async t => {
+    const { origin, repo, app } = await host(t);
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ ignoreHTTPSErrors: true });
+    page.setDefaultTimeout(5000);
+    const admin = (...args) => app.admin({ did: alice, args });
+    await page.goto(origin);
+    await page.fill('#account', alice);
+    await page.click('#sign-in');
+    await page.click('#settings-tab');
+    await page.click('#enable-mutes');
+    await page.getByText('Block automation connected', { exact: true }).waitFor();
+    await page.fill('#list-name', 'Quiet');
+    await page.click('#new-list button');
+    await page.selectOption('.list-action', 'mute-reposts');
+    await page.click('#add-rule');
+    await page.fill('.rule-name', 'Only originals');
+    await page.fill('.subjects', target);
+    await page.selectOption('.rule-list-name', 'Quiet');
+    assert.equal(await page.textContent('.rule-moderation'), 'Mute reposts');
+    await page.selectOption('.rule-action', 'mute');
+    await page.click('#preview');
+    await page.locator('#result-rows').getByText(/Would apply · Mute/).waitFor();
+    assert.match(await page.textContent('#once'), /Mute once · 1 account/);
+    await page.click('#once');
+    await page.getByText(/Batch queued/).waitFor();
+    await admin('recover');
+    assert.equal(repo.mutes.get(target), 7);
+    await page.click('#history-tab');
+    await page.click('#refresh-history');
+    await page.getByRole('button', { name: 'Release mute', exact: true }).click();
+    await page.getByText('Previous mute setting restored.').waitFor();
+    assert.equal(repo.mutes.size, 0);
+    await page.click('#rules-tab');
+    await page.selectOption('.rule-action', '');
+    await page.click('#activate');
+    await page.getByText('Rules saved and activated.').waitFor();
+    assert.equal((await admin('rules', 'show'))[0].lists[0].action, 'mute-reposts');
+    await page.click('#imports-tab');
+    await page.fill('#import-links', 'at://' + target + '/app.bsky.graph.list/source');
+    await page.selectOption('#import-action', 'mute-quotes');
+    await page.click('#preview-import');
+    await page.waitForFunction(() => document.getElementById('import-estimate').textContent.includes('Mute quote posts'));
+    await page.selectOption('#import-mode', 'mirror');
+    await page.click('#commit-import');
+    await page.getByText(/Imported 1 list/).waitFor();
+    await admin('recover');
+    assert.equal(repo.mutes.get('did:plc:imported'), 2);
+    assert.equal(repo.records.size, 0);
+  });
+
   test(engine.name() + ' reconnects live progress across reload, missed completion and unsaved edits', { timeout: 45000 }, async t => {
     const { origin, repo, streams, connections, polls } = await host(t);
     const browser = await engine.launch();
@@ -346,7 +423,8 @@ test('installed Chromium extension opens a private panel and saves a named rule 
   await dash.goto(origin);
   await dash.fill('#account', alice);
   await dash.click('#sign-in');
-  await dash.click('#connect');
+  await dash.click('#settings-tab');
+  await dash.click('#enable-mutes');
   await dash.getByText('Block automation connected', { exact: true }).waitFor();
   const admin = (...args) => app.admin({ did: alice, args });
   await app.admin({ did: alice, args: ['rules', 'activate', '-'], draft: { lists: [{ name: 'Private group' }], rules: [] } });
@@ -379,6 +457,8 @@ test('installed Chromium extension opens a private panel and saves a named rule 
   await panel.getByText('1 proposed block', { exact: true }).waitFor();
   assert.ok(panel.url().startsWith(new URL('popup.html', worker.url()).href));
   assert.equal(await feed.evaluate(() => document.body.innerText.includes('Private group')), false);
+  await panel.getByLabel('Action', { exact: true }).selectOption('mute-quotes');
+  await panel.getByText('1 proposed mute', { exact: true }).waitFor();
   await panel.getByLabel('Private list').selectOption('Private group');
   await panel.getByLabel('Recurring rule name').fill('From the feed');
   await panel.getByText('Create recurring rule').click();
@@ -394,6 +474,7 @@ test('installed Chromium extension opens a private panel and saves a named rule 
   const [policy] = await admin('rules', 'show');
   assert.equal(policy.rules[0].list, 'Private group');
   assert.equal(policy.rules[0].name, 'From the feed');
+  assert.equal(policy.rules[0].action, 'mute-quotes');
   assert.deepEqual(policy.rules[0].likesOf, ['at://' + target + '/app.bsky.feed.post/liked']);
   assert.equal(repo.records.size, 0);
   await panel.close();

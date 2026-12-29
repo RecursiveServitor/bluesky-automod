@@ -45,8 +45,8 @@ export async function extensionArchive(origin, browser) {
   if (url.protocol !== 'https:' || origin !== url.origin || url.hostname.includes('*') ||
       !['firefox', 'chromium'].includes(browser)) throw new Error('Use an HTTPS origin and firefox or chromium.');
   const manifest = {
-    manifest_version: 3, version: '1.2.0', name: 'Bluesky automod',
-    description: 'Inspect blocks and manage Bluesky moderation with your private dashboard.',
+    manifest_version: 3, version: '1.3.0', name: 'Bluesky automod',
+    description: 'Inspect blocks and mutes and manage Bluesky moderation with your private dashboard.',
     action: { default_popup: 'popup.html', default_title: 'Bluesky automod', default_icon: 'icon.png' },
     icons: { 128: 'icon.png' },
     permissions: ['activeTab', 'storage', 'scripting'],

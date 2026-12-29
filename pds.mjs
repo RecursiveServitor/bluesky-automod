@@ -1,3 +1,4 @@
+import { validAction } from './actions.mjs';
 import { destinations, validateLists } from './lists.mjs';
 
 const blockCollection = 'app.bsky.graph.block';
@@ -37,20 +38,21 @@ export function readConfig(config) {
     requireCondition(Array.isArray(likes) && likes.every(uri => typeof uri === 'string' && postPattern.test(uri)),
       'likesOf must contain canonical AT post URIs using author DIDs.');
     requireCondition(rule.list === undefined || lists.has(rule.list), 'Choose an existing list for each assigned rule.');
-    requireCondition(Object.keys(rule).every(key => ['name', 'subjects', 'likesOf', 'list'].includes(key)),
-      'Rules support name, subjects, likesOf and list.');
+    requireCondition(Object.keys(rule).every(key => ['name', 'subjects', 'likesOf', 'list', 'action'].includes(key)) && validAction(rule.action),
+      'Choose a valid moderation action, name, subjects, likesOf and list.');
   }
 
   return { ...config, pds: pds.origin, allow };
 }
 
 async function xrpc(origin, method, {
-  query, body, token, fetcher = globalThis.fetch, methodType = body === undefined ? 'GET' : 'POST',
+  query, body, token, proxy, empty, fetcher = globalThis.fetch, methodType = body === undefined ? 'GET' : 'POST',
 } = {}) {
   const url = new URL('/xrpc/' + method, origin);
   url.search = new URLSearchParams(query);
   const headers = { accept: 'application/json' };
   if (body !== undefined) headers['content-type'] = 'application/json';
+  if (proxy) headers['atproto-proxy'] = proxy;
   if (token) headers.authorization = 'Bearer ' + token;
   const response = await fetcher(url, {
     method: methodType,
@@ -59,6 +61,7 @@ async function xrpc(origin, method, {
     redirect: 'error',
     signal: AbortSignal.timeout(30_000),
   });
+  if (empty && response.ok) return;
   const result = await response.json().catch(error => {
     if (response.ok) throw error;
     return {};
@@ -122,13 +125,16 @@ export async function matches(config, listLikes = likes, { submissions = [], inc
   const lists = config.lists ?? [];
   const routes = destinations(lists, includeDisabled);
 
-  function match(did, rule, post, source, kind, run, uri) {
+  const defaults = new Map(lists.map(list => [list.name, list.action]));
+  function match(did, rule, post, source, kind, run, uri, override) {
+    // Includes group the source's matches, never escalate a child mute to a parent block.
+    const moderation = override ?? defaults.get(source);
     if (!result.has(did)) result.set(did, []);
     const evidence = result.get(did);
     for (const list of source ? routes.get(source) : [undefined]) {
       if (!evidence.some(item => item.rule === rule && item.post === post && item.list === list &&
           item.source === source && item.kind === kind)) {
-        evidence.push({ rule, post, ...(list && { list, source }), ...(kind && { kind, run }), ...(uri && { uri }) });
+        evidence.push({ rule, post, ...(moderation && { moderation }), ...(list && { list, source }), ...(kind && { kind, run }), ...(uri && { uri }) });
       }
     }
   }
@@ -137,17 +143,17 @@ export async function matches(config, listLikes = likes, { submissions = [], inc
     if (!routes.get(list.name).size) continue;
     for (const did of list.subjects) match(did, 'Manual membership', undefined, list.name, 'manual');
   }
-  for (const { list, did, run, mode, uri } of submissions) {
+  for (const { list, did, run, mode, uri, action } of submissions) {
     if (!routes.get(list)?.size) continue;
     if (mode) match(did, mode === 'mirror' ? 'Bluesky mirror' : 'Bluesky snapshot', undefined, list, mode, undefined, uri);
-    else match(did, 'Daemon submission', undefined, list, 'daemon', run);
+    else match(did, 'Daemon submission', undefined, list, 'daemon', run, undefined, action);
   }
   for (const rule of config.rules) {
     if (rule.list && !routes.get(rule.list).size) continue;
-    for (const did of rule.subjects ?? []) match(did, rule.name, undefined, rule.list);
+    for (const did of rule.subjects ?? []) match(did, rule.name, undefined, rule.list, undefined, undefined, undefined, rule.action);
     for (const post of rule.likesOf ?? []) {
       if (!observed.has(post)) observed.set(post, await listLikes(post));
-      for (const did of observed.get(post)) match(did, rule.name, post, rule.list);
+      for (const did of observed.get(post)) match(did, rule.name, post, rule.list, undefined, undefined, undefined, rule.action);
     }
   }
 
@@ -186,7 +192,8 @@ async function likes(uri) {
 }
 
 export class Pds {
-  constructor(config, { readFetch, resolveOrigin, openOAuthSession } = {}) {
+  constructor(config, { readFetch, resolveOrigin, openOAuthSession, canMute } = {}) {
+    this.canMute = canMute;
     this.origin = config.pds;
     this.account = config.accountDid;
     this.identifier = config.handle ?? config.accountDid;
@@ -231,6 +238,7 @@ export class Pds {
   }
 
   async login(password) {
+    if (this.oauthSession || this.session) return;
     if (this.openOAuthSession) {
       this.oauthSession = await this.openOAuthSession(this.snapshotOrigin);
       return;
@@ -252,6 +260,42 @@ export class Pds {
     this.sessionTime = Date.now();
   }
 
+  async appView(method, options) {
+    if (this.canMute && !await this.canMute()) {
+      throw Object.assign(new Error('Enable muting in Settings to use mute actions.'), { authorization: true });
+    }
+    await this.login(process.env.BSKY_AUTOMOD_APP_PASSWORD);
+    if (!this.oauthSession) await this.refreshPasswordSession();
+    return xrpc(this.snapshotOrigin ?? this.origin, 'app.bsky.' + method, {
+      ...options, proxy: 'did:web:api.bsky.app#bsky_appview',
+      ...(this.oauthSession ? { fetcher: (url, init) => this.oauthSession.fetchHandler(url.href, init) }
+        : { token: this.session.accessJwt }),
+    });
+  }
+
+  async muteStates(dids) {
+    const states = new Map();
+    for (let i = 0; i < dids.length; i += 25) {
+      const group = dids.slice(i, i + 25);
+      const { profiles } = await this.appView('actor.getProfiles', { query: group.map(did => ['actors', did]) });
+      if (!Array.isArray(profiles)) throw new Error('Could not read private mute settings.');
+      for (const { did, viewer } of profiles) {
+        if (!group.includes(did) || typeof viewer?.muted !== 'boolean') continue;
+        if (!viewer.muted && (typeof viewer.mutedOnlyReposts !== 'boolean' || typeof viewer.mutedOnlyQuoteposts !== 'boolean')) {
+          throw new Error('Bluesky did not return scoped mute settings. Existing mutes were left unchanged.');
+        }
+        const mask = viewer.muted ? 7 : (viewer.mutedOnlyReposts ? 1 : 0) | (viewer.mutedOnlyQuoteposts ? 2 : 0);
+        states.set(did, { mask, byList: !!viewer.mutedByList });
+      }
+    }
+    return states;
+  }
+
+  async setMute(actor, mask) {
+    const body = mask && mask !== 7 ? { actor, onlyReposts: !!(mask & 1), onlyQuoteposts: !!(mask & 2) } : { actor };
+    await this.appView(mask ? 'graph.muteActor' : 'graph.unmuteActor', { body, empty: true });
+  }
+
   async write(method, body) {
     const input = { repo: this.account, collection: blockCollection, ...body };
     if (this.oauthSession) {
@@ -260,16 +304,19 @@ export class Pds {
         fetcher: (url, init) => this.oauthSession.fetchHandler(url.href, init),
       });
     }
-    if (Date.now() - this.sessionTime > 60_000) {
-      this.acceptSession(await xrpc(this.origin, 'com.atproto.server.refreshSession', {
-        methodType: 'POST',
-        token: this.session.refreshJwt,
-      }));
-    }
+    await this.refreshPasswordSession();
     return xrpc(this.origin, 'com.atproto.repo.' + method, {
       body: input,
       token: this.session.accessJwt,
     });
+  }
+
+  async refreshPasswordSession() {
+    if (Date.now() - this.sessionTime > 60_000) {
+      this.acceptSession(await xrpc(this.origin, 'com.atproto.server.refreshSession', {
+        methodType: 'POST', token: this.session.refreshJwt,
+      }));
+    }
   }
 
   async create(did, entry, commit) {

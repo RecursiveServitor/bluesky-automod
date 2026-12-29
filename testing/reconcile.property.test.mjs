@@ -28,7 +28,7 @@ test('daemon submissions apply only submitted DIDs, honoring exclusions and exis
     const snapshot = repo.snapshot();
     const save = async () => { repo.durable = structuredClone(state); };
     const run = { id: 'daemon-run', kind: 'submit', revision: 'active' };
-    const plan = submittedPlan(active, request.dids, repo, state, snapshot);
+    const plan = await submittedPlan(active, request.dids, repo, state, snapshot);
     await execute(repo, state, snapshot, plan, save, () => {}, run);
 
     const excluded = submitted.filter(did => did === active.accountDid || allow.includes(did));
@@ -52,7 +52,7 @@ test('approval only writes reviewed candidates and undo only removes surviving r
     const snapshot = repo.snapshot();
     const save = async () => { repo.durable = structuredClone(state); };
     const run = { id: approval.id, revision: approval.revision, kind: 'once' };
-    const plan = reviewedPlan(approval, repo, state, snapshot);
+    const plan = await reviewedPlan(approval, repo, state, snapshot);
     await execute(repo, state, snapshot, plan, save, () => {}, run);
 
     const created = new Set(reviewed.filter(did => !newlyManual.includes(did)));

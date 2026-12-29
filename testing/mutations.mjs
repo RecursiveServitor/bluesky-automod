@@ -9,7 +9,18 @@ import { dirname, join, resolve } from 'node:path';
 const host = 'hosted/app.test.mjs';
 const recovery = 'testing/recovery.test.mjs';
 const browsers = 'testing/browsers.mjs';
+const moderation = 'testing/moderation.test.mjs';
 const cases = [
+  ['mute-baseline', 'moderation.mjs', 'entry?.baseline ?? now.mask', 'entry?.baseline ?? 0',
+    moderation, 'release and undo restore manual scopes'],
+  ['mute-race', 'reconcile.mjs', 'current.mask !== before', 'false',
+    moderation, 'outside edits, including races'],
+  ['mute-grant', 'hosted/oauth.mjs', 'params.get(\'aud\') !== audience', 'false',
+    host, 'muting is opt-in'],
+  ['mute-flag', 'pds.mjs', 'onlyQuoteposts: !!(mask & 2)', 'onlyQuoteposts: false',
+    host, 'muting is opt-in'],
+  ['mute-overlap', 'actions.mjs', 'mask |= masks[ref.moderation]', 'mask = masks[ref.moderation]',
+    moderation, 'overlap is order independent'],
   ['preview-ownership', 'hosted/extensions.mjs', '!store.ownsPreview(id, body.id)', 'false',
     host, 'extension panels independently'],
   ['preserve-approvals', 'review.mjs', 'return kept;', 'return {};',

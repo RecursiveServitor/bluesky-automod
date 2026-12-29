@@ -1,6 +1,7 @@
 import { didPattern } from './pds.mjs';
 import { revisionOf } from './policy.mjs';
-import { reconcile } from './reconcile.mjs';
+import { validAction } from './actions.mjs';
+import { planActions } from './moderation.mjs';
 
 export class SubmissionError extends Error {
   constructor(status, message) {
@@ -11,7 +12,7 @@ export class SubmissionError extends Error {
 
 export function readSubmission(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body) ||
-      !Object.keys(body).every(key => key === 'dids' || key === 'requestId') ||
+      !Object.keys(body).every(key => ['dids', 'requestId', 'action'].includes(key)) || !validAction(body.action) ||
       !Array.isArray(body.dids) ||
       !body.dids.every(did => typeof did === 'string' && did.length <= 2048 && didPattern.test(did))) {
     throw new SubmissionError(400, 'Send an array of DIDs in the dids field.');
@@ -22,24 +23,33 @@ export function readSubmission(body) {
   }
   const dids = [...new Set(body.dids)].sort();
   return {
-    dids,
-    digest: revisionOf(JSON.stringify(dids)),
+    dids, action: body.action,
+    digest: revisionOf(JSON.stringify(body.action ? [body.action, dids] : dids)),
     key: body.requestId === undefined ? undefined : revisionOf(body.requestId),
   };
 }
 
-export function submittedPlan(active, dids, pds, state, snapshot, rule = 'Daemon submission') {
+export async function submittedPlan(active, dids, pds, state, snapshot, rule = 'Daemon submission', moderation = 'block') {
   const allow = new Set([active.accountDid, ...active.allow]);
   const eligible = dids.filter(did => !allow.has(did));
   const desired = new Map(eligible.map(did => [did, new Set([rule])]));
-  const plan = reconcile(pds, state, snapshot, desired, false, undefined, eligible);
+  const refs = new Map(eligible.map(did => [did, [{ rule, moderation }]]));
+  const plan = await planActions(pds, state, snapshot, desired, refs, { only: true });
   for (const row of plan) {
-    if (row.action === 'existing') state.entries[row.did].submitted = true;
+    if (moderation === 'block' && row.action === 'existing') state.entries[row.did].submitted = true;
   }
   return plan;
 }
 
-export function submissionReceipt(run, dids, plan, state) {
+export function submissionReceipt(run, dids, plan, state, moderation = 'block') {
+  if (moderation !== 'block') {
+    const muted = new Set((state.history ?? []).filter(e => e.action === 'muted' && e.provenance?.run === run.id).map(e => e.did));
+    const remaining = plan.filter(row => !muted.has(row.did));
+    const alreadyBlocked = remaining.filter(row => row.reason === 'Already blocked').length;
+    return { runId: run.id, action: moderation, received: dids.length, muted: muted.size, alreadyBlocked,
+      alreadyMuted: remaining.filter(row => ['owned', 'existing'].includes(row.action)).length - alreadyBlocked,
+      held: remaining.filter(row => ['hold', 'create'].includes(row.action)).length, excluded: dids.length - plan.length };
+  }
   // Count recovered writes from an interrupted attempt under this same run ID.
   const created = new Set((state.history ?? []).filter(event => event.action === 'blocked' &&
     event.provenance?.run === run.id).map(event => event.did));

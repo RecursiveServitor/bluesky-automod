@@ -84,13 +84,17 @@ export function accountStore(db) {
       account TEXT PRIMARY KEY NOT NULL REFERENCES state_accounts(did), value TEXT NOT NULL
     );
   `);
+  if (!db.prepare('PRAGMA table_info(state_members)').all().some(column => column.name === 'action')) {
+    db.exec('ALTER TABLE state_members ADD COLUMN action TEXT');
+  }
   const prepare = sql => db.prepare(sql);
   const list = prepare('SELECT id FROM state_lists WHERE account = ? AND name = ?');
   const names = prepare('SELECT name FROM state_lists WHERE account = ?');
   const createList = prepare('INSERT INTO state_lists (account, name, id) VALUES (?, ?, ?)');
   const deleteList = prepare('DELETE FROM state_lists WHERE account = ? AND name = ?');
-  const members = prepare('SELECT list, subject AS did, run FROM state_members WHERE account = ? ORDER BY rowid');
-  const addMember = prepare('INSERT OR IGNORE INTO state_members (account, list, subject, run) VALUES (?, ?, ?, ?)');
+  const members = prepare('SELECT list, subject AS did, run, action FROM state_members WHERE account = ? ORDER BY rowid');
+  const addMember = prepare(`INSERT INTO state_members (account, list, subject, run, action) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(account,list,subject) DO UPDATE SET action=excluded.action, run=excluded.run WHERE action IS NOT excluded.action`);
   const dropMember = prepare('DELETE FROM state_members WHERE account = ? AND list = ? AND subject = ?');
   const imports = prepare('SELECT value FROM state_imports WHERE account = ? ORDER BY rowid');
   const putImport = prepare(`INSERT INTO state_imports (account, list, uri, value) VALUES (?, ?, ?, ?)
@@ -120,7 +124,7 @@ export function accountStore(db) {
   const subjectEvents = prepare('SELECT value FROM state_events WHERE account = ? AND subject = ? ORDER BY id DESC');
   const runEvents = prepare('SELECT value FROM state_events WHERE account = ? AND run = ? ORDER BY id');
   const completed = prepare(`SELECT subject FROM state_events WHERE account = ? AND run = ?
-    AND json_extract(value, '$.action') = 'blocked'`);
+    AND json_extract(value, '$.action') IN ('blocked','muted')`);
   const previews = prepare('SELECT id AS key, value FROM state_previews WHERE account = ?');
   const preview = prepare('SELECT value FROM state_previews WHERE account = ? AND id = ?');
   const interrupted = prepare(`SELECT value FROM state_previews
@@ -165,15 +169,28 @@ export function accountStore(db) {
     const state = { ...JSON.parse(persisted ?? '{}'), account: did,
       entries: unpack(entryRows), previews: includePreviews ? unpack(previewRows) : undefined };
 
-    function changes(values, before, key) {
-      const keys = key ? [key] : new Set([...before.keys(), ...Object.keys(values ?? {})]);
-      return [...keys].map(id => [id, values?.[id] === undefined ? undefined : JSON.stringify(values[id])])
+    // Blocks and mutes have independent ownership and holds, but checkpoint
+    // together in the same subject row so history paging stays account-based.
+    state.mutes = {};
+    for (const [id, entry] of Object.entries(state.entries)) {
+      if (!entry.mute) continue;
+      state.mutes[id] = entry.mute;
+      if (entry.kind === 'mute') delete state.entries[id];
+      else delete entry.mute;
+    }
+
+    function changes(values, before, key, mutes) {
+      const keys = key ? [key] : new Set([...before.keys(), ...Object.keys(values ?? {}), ...Object.keys(mutes ?? {})]);
+      return [...keys].map(id => {
+        const value = mutes?.[id] ? { ...(values[id] ?? { kind: 'mute' }), mute: mutes[id] } : values?.[id];
+        return [id, JSON.stringify(value)];
+      })
         .filter(([id, value]) => before.get(id) !== value);
     }
 
     function save(changedSubject) {
       const next = changedSubject && persisted !== undefined ? persisted : metadata(state);
-      const entryChanges = includeEntries ? changes(state.entries, entryIndex, changedSubject) : [];
+      const entryChanges = includeEntries ? changes(state.entries, entryIndex, changedSubject, state.mutes) : [];
       const previewChanges = includePreviews && !changedSubject ? changes(state.previews, previewIndex) : [];
       const pending = state.history ?? [];
       transaction(db, () => {
@@ -193,7 +210,7 @@ export function accountStore(db) {
         }
         if (!changedSubject && state.addMembers) {
           const { name, subjects, run } = state.addMembers;
-          for (const subject of subjects) addMember.run(did, name, subject, run);
+          for (const subject of subjects) addMember.run(did, name, subject, run, state.addMembers.action ?? null);
         }
         for (const [id, value] of entryChanges) {
           if (value === undefined) removeEntry.run(did, id);
@@ -234,7 +251,7 @@ export function accountStore(db) {
     importAccount, load,
     listId: (did, name) => list.get(did, name)?.id,
     listNames: did => names.all(did).map(row => row.name),
-    members: did => members.all(did),
+    members: did => members.all(did).map(({ action, ...row }) => action ? { ...row, action } : row),
     imports: did => decode(imports.all(did)),
     importReview: did => JSON.parse(review.get(did)?.value ?? 'null'),
     removeMember: (did, name, subject) => dropMember.run(did, name, subject).changes > 0,

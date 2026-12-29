@@ -1,0 +1,259 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import * as fc from 'fast-check';
+import { check } from './property.mjs';
+import { fixture, owner, target } from './fixture.mjs';
+import { decision } from '../actions.mjs';
+
+const other = 'did:plc:other';
+const third = 'did:plc:third';
+const rule = (action, did = target, list) => ({ name: 'Test ' + action, subjects: [did], action, list });
+const draft = action => ({ rules: [rule(action)] });
+const activate = ['rules', 'activate', '-'];
+
+function setup(t) {
+  const test = fixture(t);
+  const { repo } = test;
+  const settings = new Map(), writes = [];
+  repo.account = owner;
+  repo.muteStates = async dids => new Map(dids.map(did => [did, { mask: settings.get(did) ?? 0 }]));
+  repo.setMute = async (did, mask) => {
+    assert.equal(repo.durable.mutes[did].kind, 'pending');
+    writes.push([did, mask]);
+    if (mask) settings.set(did, mask);
+    else settings.delete(did);
+  };
+  return { ...test, settings, writes };
+}
+
+test('overlap is order independent, partial mutes combine without silencing original posts', () =>
+  check(fc.property(fc.array(fc.constantFrom('block', 'mute', 'mute-reposts', 'mute-quotes'), { minLength: 1 }), values => {
+    const expected = values.includes('block') ? 'block' : values.includes('mute') ? 'mute' :
+      new Set(values).size === 2 ? 'mute-reposts-quotes' : values[0];
+    const refs = values.map(moderation => ({ moderation }));
+    assert.equal(decision(refs), expected);
+    assert.equal(decision(refs.reverse()), expected);
+  }), 200));
+
+test('list defaults, explicit overrides, includes, legacy blocks and exclusions survive activation and mixed undo', async t => {
+  const { command, run, repo, settings } = setup(t);
+  const policy = { lists: [{ name: 'A', subjects: [target, owner, other], action: 'mute-reposts' },
+    { name: 'B', includes: ['A'] }], allow: [other], rules: [
+      rule('mute-quotes', target, 'A'), rule(undefined, third), rule('mute', third, 'A'),
+      { name: 'Inherited', list: 'A', subjects: ['did:plc:fourth'] }] };
+  await command(activate, policy);
+  assert.equal((await run('rules', 'show')).lists[0].action, 'mute-reposts');
+  await run('apply');
+  assert.deepEqual([...repo.snapshot().subjects], [third]);
+  assert.deepEqual(settings, new Map([[target, 3], ['did:plc:fourth', 1]]));
+  const history = await run('history', 'page');
+  assert.equal(history.lastRun.progress.muted, 2);
+  assert.equal(history.entries.find(e => e.did === target).mute.kind, 'owned');
+  await run('undo', history.lastRun.id);
+  assert.equal(repo.records.size, 0);
+  assert.equal(settings.get(target), 3, 'shared with B');
+  assert.equal(repo.durable.mutes[target].kind, 'owned');
+});
+
+test('block-only grants still apply blocks without treating a missing mute grant as permission to block', async t => {
+  const { command, run, repo, settings } = setup(t);
+  repo.canMute = async () => false;
+  await command(activate, { rules: [rule('mute'), rule('block', other)] });
+  await run('tick');
+  assert.deepEqual([...repo.snapshot().subjects], [other]);
+  assert.equal(settings.size, 0);
+  assert.ok((await run('history')).lastRun.progress.needsMuteGrant);
+  repo.canMute = async () => true;
+  await run('tick');
+  assert.equal(settings.get(target), 7);
+});
+
+test('release and undo restore manual scopes while keeping block ownership independent', async t => {
+  const { command, run, settings, repo } = setup(t);
+  settings.set(target, 1);
+  const submit = action => command(['submit', '-'], { dids: [target], action });
+  assert.equal((await submit('mute-reposts')).alreadyMuted, 1);
+  await assert.rejects(run('release-mute', target), /no managed mute/);
+  const scoped = await submit('mute-quotes');
+  assert.equal(settings.get(target), 3);
+  const full = await submit('mute');
+  assert.equal(settings.get(target), 7);
+  await run('undo', full.runId);
+  assert.equal(settings.get(target), 3);
+  assert.equal(repo.durable.mutes[target].provenance.run, scoped.runId);
+  await submit('block');
+  assert.ok(repo.automatedKey(target));
+  await run('release-mute', target);
+  assert.equal(settings.get(target), 1);
+  assert.ok(repo.automatedKey(target));
+  await run('release', target);
+  assert.equal(repo.records.size, 0);
+  assert.equal((await submit('mute')).held, 1);
+  await run('resume-mute', target);
+  await submit('mute');
+  await run('keep-mute', target);
+  await run('apply', '--prune');
+  assert.equal(settings.get(target), 7);
+  assert.equal(repo.durable.entries[target].kind, 'held');
+});
+
+test('outside edits, including races and ambiguous responses, are never automatically overwritten', async t => {
+  const { command, run, repo, settings, writes } = setup(t);
+  await command(activate, draft('mute'));
+  const load = repo.muteStates;
+  let reads = 0;
+  repo.muteStates = dids => {
+    if (++reads === 2) settings.set(target, 1);
+    return load(dids);
+  };
+  await run('apply');
+  assert.equal(writes.length, 0);
+  assert.equal(repo.durable.mutes[target].kind, 'held');
+  await run('resume-mute', target);
+  await run('apply');
+  settings.set(target, 2);
+  await run('release-mute', target);
+  assert.equal(settings.get(target), 2);
+  assert.equal(repo.durable.mutes[target].kind, 'held');
+  await run('resume-mute', target);
+  const set = repo.setMute;
+  repo.setMute = async (...args) => { await set(...args); throw Error('Lost response'); };
+  await assert.rejects(run('apply'), /Lost response/);
+  await run('apply');
+  await run('apply', '--prune');
+  assert.equal(repo.durable.mutes[target].kind, 'held');
+  assert.equal(writes.length, 2);
+  assert.equal(settings.get(target), 7);
+});
+
+test('resume only outstanding scoped actions after rate limit, never convert a pending mute to a block', async t => {
+  const { preview, run, repo, command, makeDue, writes } = setup(t);
+  const policy = { rules: [{ ...rule('mute-quotes'), subjects: [target, other] }] };
+  await command(activate, policy);
+  const id = await preview(policy);
+  await run('rules', 'queue', id);
+  const set = repo.setMute;
+  repo.setMute = async (did, mask) => {
+    if (did === other) throw Object.assign(Error('Slow down'), { httpStatus: 429 });
+    await set(did, mask);
+  };
+  await run('recover');
+  assert.deepEqual(writes, [[target, 2]]);
+  repo.setMute = set;
+  makeDue(id);
+  await run('recover');
+  assert.deepEqual(writes, [[target, 2], [other, 2]]);
+  const next = draft('mute');
+  await command(activate, next);
+  await run('rules', 'queue', await preview(next));
+  await command(activate, draft('block'));
+  await run('recover');
+  assert.equal(repo.records.size, 0);
+  assert.equal(writes.length, 2);
+});
+
+test('scoped daemon submissions persist action and deduplicate only equivalent requests', async t => {
+  const { command, run, settings, repo, writes } = setup(t);
+  await command(activate, { lists: [{ name: 'A', action: 'mute' }], rules: [] });
+  const send = body => command(['submit', '-', 'A'], body);
+  const request = { dids: [target, target, owner], action: 'mute-reposts', requestId: 'one' };
+  const receipt = await send(request);
+  assert.equal(receipt.muted, 1);
+  assert.equal(receipt.excluded, 1);
+  assert.deepEqual(await send(request), receipt);
+  await assert.rejects(send({ ...request, action: 'block' }), /requestId/);
+  await assert.rejects(send({ ...request, action: 'unknown' }));
+  assert.equal((await send({ dids: [other] })).muted, 1);
+  await run('tick');
+  assert.deepEqual(writes, [[target, 1], [other, 7]]);
+  assert.equal(repo.records.size, 0);
+  const report = await run('lists', 'inspect', 'A');
+  assert.equal(report.releasable, 2);
+  await run('lists', 'release', 'A', report.revision);
+  assert.equal(settings.size, 0);
+});
+
+test('late retries cannot overwrite a newer daemon action on the same membership', async t => {
+  const { command, run, repo, settings } = setup(t);
+  await command(activate, { lists: [{ name: 'Late' }], rules: [] });
+  const send = (requestId, action) => command(['submit', '-', 'Late'], { dids: [target], action, requestId });
+  const write = repo.setMute;
+  repo.setMute = async () => { throw Object.assign(Error('Slow down'), { httpStatus: 429 }); };
+  await assert.rejects(send('first', 'mute'), /Slow down/);
+  repo.setMute = write;
+  await send('next', 'mute-quotes');
+  await send('first', 'mute');
+  await run('tick');
+  assert.equal(settings.get(target), 2);
+  assert.equal(repo.records.size, 0);
+});
+
+for (const mode of ['snapshot', 'mirror']) {
+  test(mode + ' keeps the reviewed mute scope through queueing, verification and sync', async t => {
+    const { run, repo, settings } = setup(t);
+    const uri = 'at://' + other + '/app.bsky.graph.list/test';
+    const list = { name: 'Imported', creator: { did: other }, uri, purpose: 'app.bsky.graph.defs#modlist', cid: 'v1' };
+    const people = [target];
+    repo.readFetch = async () => Response.json({ list, items: people.map((did, i) => ({
+      uri: 'at://' + other + '/app.bsky.graph.listitem/' + i, subject: { did },
+    })) });
+    const report = await run('imports', 'preview', 'mute-quotes', uri);
+    assert.equal(report.accounts.members[0].moderation, 'mute-quotes');
+    assert.equal((await run('imports', mode, report.previewId)).queued, 1);
+    await run('recover');
+    assert.equal(settings.get(target), 2);
+    people.push(third);
+    if (mode === 'mirror') await run('imports', 'sync');
+    await run('apply');
+    assert.equal(settings.get(third), mode === 'mirror' ? 2 : undefined);
+    const [coverage] = await run('imports', 'verify');
+    assert.equal(coverage.muted, settings.size);
+    assert.ok(coverage.verified);
+    assert.equal(repo.records.size, 0);
+  });
+}
+
+test('pruning a wider rule restores a standalone submission and its original undo ownership', async t => {
+  const { command, run, repo, settings } = setup(t);
+  const receipt = await command(['submit', '-'], { dids: [target], action: 'mute-reposts' });
+  await command(activate, draft('mute'));
+  await run('apply');
+  assert.equal(settings.get(target), 7);
+  await command(activate, draft('mute-quotes'));
+  await run('apply');
+  assert.equal(settings.get(target), 7, 'ordinary checks never narrow a mute');
+  assert.equal((await run('plan', '--prune')).narrowing, true);
+  await run('apply', '--prune');
+  assert.equal(settings.get(target), 3);
+  await command(activate, { rules: [] });
+  await run('apply', '--prune');
+  assert.equal(settings.get(target), 1);
+  assert.equal(repo.durable.mutes[target].provenance.run, receipt.runId);
+  await run('undo', receipt.runId);
+  assert.equal(settings.size, 0);
+});
+
+test('generated sequences always preserve the initial manual mute when managed actions are released', () =>
+  check(fc.asyncProperty(fc.constantFrom(0, 1, 2, 3, 7),
+    fc.array(fc.constantFrom('mute', 'mute-reposts', 'mute-quotes', 'release'), { minLength: 1, maxLength: 18 }),
+    async (baseline, sequence) => {
+      const { command, run, settings, repo, close } = setup();
+      try {
+        if (baseline) settings.set(target, baseline);
+        let expected = baseline;
+        for (const action of sequence) {
+          if (action === 'release') {
+            if (expected !== baseline) {
+              await run('release-mute', target);
+              await run('resume-mute', target);
+              expected = baseline;
+            }
+          } else {
+            await command(['submit', '-'], { dids: [target], action });
+            expected |= action === 'mute' ? 7 : action === 'mute-reposts' ? 1 : 2;
+          }
+          assert.equal(settings.get(target) ?? 0, expected);
+          assert.equal(repo.records.size, 0);
+        }
+      } finally { close(); }
+    }), 60));

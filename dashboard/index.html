@@ -27,7 +27,7 @@
     <nav class="tabs frame" aria-label="Dashboard">
       <button id="rules-tab" type="button" class="tab" aria-current="page">Rules</button>
       <button id="imports-tab" type="button" class="tab">Import</button>
-      <button id="history-tab" aria-label="Block history" type="button" class="tab"><span class="long-label">Block </span>history<span id="batch-count"></span></button>
+      <button id="history-tab" aria-label="Moderation history" type="button" class="tab"><span class="long-label">Moderation </span>history<span id="batch-count"></span></button>
       <button id="settings-tab" type="button" class="tab" hidden>Settings</button>
     </nav>
   </header>
@@ -52,8 +52,9 @@
     <section id="settings-view" aria-labelledby="settings-heading" hidden>
       <h2 id="settings-heading">Settings</h2>
       <div id="hosted-controls" class="hosted-controls" hidden>
-        <div><strong>Account and automation</strong><p id="account-did"></p></div>
+        <div><strong>Account and automation</strong><p id="account-did"></p><p id="mute-access"></p></div>
         <div class="button-row">
+          <button id="enable-mutes" type="button" class="button secondary" data-busy hidden>Enable muting</button>
           <button id="disconnect" type="button" class="button secondary" data-busy hidden>Disconnect automation</button>
           <button id="sign-out" type="button" class="button subtle" data-busy>Sign out</button>
         </div>
@@ -72,7 +73,7 @@
           </select></label>
           <button class="button primary" data-busy>Create pairing code</button>
         </form>
-        <p>Read access includes private history, list names and automation status. Moderation also allows individual block actions, one-time batches, rule additions and pausing or resuming automation.</p>
+        <p>Read access includes private history, list names and automation status. Moderation also allows individual blocks and mutes, one-time batches, rule additions and pausing or resuming automation.</p>
         <div id="pair-secret" hidden>
           <p>Paste this single-use code into the toolbar popup within 10 minutes. Treat it as a password.</p>
           <code id="pair-code"></code>
@@ -84,7 +85,7 @@
       </details>
       <details id="submission-settings" class="panel allow-panel" hidden>
         <summary>Daemon integration</summary>
-        <p>Submit account DIDs to <code>POST /api/submissions</code> with a bearer token.</p>
+        <p>Submit account DIDs to <code>POST /api/submissions</code> with a bearer token. Set <code>action</code> to <code>block</code>, <code>mute</code>, <code>mute-reposts</code> or <code>mute-quotes</code>. Omitting it uses the list default, or Block for unlisted submissions.</p>
         <label>Token destination <select id="token-list" data-busy><option value="">Unlisted submissions</option></select></label>
         <p id="submission-status"></p>
         <div class="button-row">
@@ -140,7 +141,7 @@
                   <h2 id="lists-heading" tabindex="-1">Private lists <span id="list-count" class="count"></span></h2>
                   <button type="button" class="button subtle" id="back-rules">Back to rules</button>
                 </div>
-                <p>Only individual blocks appear on Bluesky. List names and rules stay private.</p>
+                <p>Individual blocks are public. Mutes, list names and rules stay private.</p>
               </div>
             </div>
             <form class="button-row" id="new-list">
@@ -168,7 +169,7 @@
             <tbody id="member-rows"></tbody>
           </table>
         </div>
-        <button id="release-list" type="button" class="button secondary" data-busy>Release exclusive blocks</button>
+        <button id="release-list" type="button" class="button secondary" data-busy>Release exclusive actions</button>
       </section>
       <div class="editor-footer">
         <div><span id="dirty" role="status"></span><span id="scope-note" hidden>Preview and save include all rules.</span>
@@ -197,6 +198,7 @@
           </div>
           <div id="public-lists"></div>
         </div>
+        <label>Action for imported lists<select id="import-action" data-busy></select></label>
         <label for="import-links">Public list links or AT URIs</label>
         <textarea id="import-links" rows="2" placeholder="One link per line"></textarea>
         <button id="preview-import" type="button" class="button secondary" data-busy>Preview import</button>
@@ -207,12 +209,12 @@
           <div id="import-options">
             <section id="import-members" aria-labelledby="import-members-heading">
               <h4 id="import-members-heading">Review accounts</h4>
-              <p>Skip an account across these imports, including future mirror updates. Other rules and existing blocks are unaffected.</p>
+              <p>Skip an account across these imports, including future mirror updates. Other rules and existing blocks and mutes are unaffected.</p>
               <form id="import-search" class="button-row">
                 <select id="import-filter" aria-label="Filter preview" data-busy>
                   <option value="all">All accounts</option>
-                  <option value="create">Would block</option>
-                  <option value="blocked">Already blocked</option>
+                  <option value="create">Would apply</option>
+                  <option value="blocked">Already covered</option>
                   <option value="held">On hold</option>
                   <option value="excluded">Excluded</option>
                   <option value="overlap">On multiple lists</option>
@@ -234,9 +236,9 @@
               <option value="mirror">Mirror · Keep in sync</option>
             </select>
             <p id="mode-help"></p>
-            <label><input id="import-enable" type="checkbox" checked data-busy> Enable automation and queue missing blocks</label>
+            <label><input id="import-enable" type="checkbox" checked data-busy> Enable automation and queue missing actions</label>
             <strong id="import-estimate" role="status"></strong>
-            <p>Individual blocks are public. The app respects saved allowlists, holds and automation pause.</p>
+            <p>Blocks are public. Mutes are private. The app respects saved allowlists, holds and automation pause.</p>
             <button id="commit-import" type="button" class="button primary" data-busy>Import snapshot</button>
           </div>
         </section>
@@ -245,7 +247,7 @@
         <div class="section-head">
           <div>
             <h3>Imported lists</h3>
-            <p>Verify individual blocks before retiring a public list. Check any holds and exclusions separately.</p>
+            <p>Verify coverage before retiring a public list. Check any holds and exclusions separately.</p>
           </div>
           <div class="button-row">
             <button id="sync-all" type="button" class="button secondary" data-busy>Sync mirrors</button>
@@ -259,8 +261,8 @@
     <section id="history-view" aria-labelledby="history-heading" hidden>
       <div class="section-head">
         <div>
-          <h2 id="history-heading">Block history</h2>
-          <p>Tracked blocks, manual overrides, and the rules that matched.</p>
+          <h2 id="history-heading">Moderation history</h2>
+          <p>Tracked blocks and mutes, manual overrides, and the rules that matched.</p>
         </div>
         <div class="button-row">
           <button id="refresh-history" type="button" class="button secondary" data-busy>Refresh</button>
@@ -280,7 +282,7 @@
 
       <div id="batches" class="panel history-panel" hidden>
         <h3>Pending batches</h3>
-        <p>Automatic retries check only the original accounts. Discarding leaves existing blocks alone. Edits keep approved batches. Newly excluded accounts and withdrawn matches are skipped.</p>
+        <p>Automatic retries check only the original accounts. Discarding leaves existing blocks and mutes alone. Edits keep approved batches. Newly excluded accounts and withdrawn matches are skipped.</p>
         <div id="batch-list"></div>
       </div>
 
@@ -289,7 +291,7 @@
           <h3>Tracked accounts</h3>
           <div class="button-row" id="tracked-pages" tabindex="-1" aria-live="polite"></div>
         </div>
-        <p id="action-help">Keep makes a block manual. Release removes a managed block and puts the account on hold.</p>
+        <p id="action-help">Keep leaves the setting in your hands. Release removes a managed block or restores the previous mute setting and puts that action on hold.</p>
         <p id="tracked-empty" class="empty" hidden>Tracked accounts will appear after a run.</p>
         <div id="tracked-table" class="table-wrap">
           <table>
@@ -335,10 +337,11 @@
 
   <template id="rule-template">
     <details class="panel rule-card">
-      <summary><span class="rule-title"></span><span class="rule-meta"><span class="rule-info"></span><span class="disabled-list" hidden>List disabled</span></span></summary>
+      <summary><span class="rule-title"></span><span class="rule-meta"><span class="rule-info"></span><span class="rule-moderation"></span><span class="disabled-list" hidden>List disabled</span></span></summary>
       <div class="rule-head">
         <label>Rule name <input class="rule-name" type="text" placeholder="Personal exclusions"></label>
         <label>Private list <select class="rule-list-name" data-busy></select></label>
+        <label>Action <select class="rule-action" data-busy></select></label>
       </div>
       <div class="rule-fields">
         <label>Accounts <textarea class="subjects" rows="3" placeholder="One handle or DID per line"></textarea></label>

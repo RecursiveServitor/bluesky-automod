@@ -1,3 +1,5 @@
+import { planActions, planMutes } from './moderation.mjs';
+import { decision } from './actions.mjs';
 import { randomUUID } from 'node:crypto';
 import { eligibleTargets, matches } from './pds.mjs';
 import { policyOf, revisionOf } from './policy.mjs';
@@ -27,7 +29,7 @@ export async function inspect(policy, pds, state, { prune = false, excluded = fa
   const evidence = await matches(policy, undefined, { submissions });
   const desired = eligibleTargets(policy, evidence);
   const snapshot = await pds.snapshot();
-  const plan = reconcile(pds, state, snapshot, desired, prune)
+  const plan = (await planActions(pds, state, snapshot, desired, evidence, { prune }))
     .filter(row => !(excluded && evidence.has(row.did) && !desired.has(row.did)))
     .map(row => ({ ...row, evidence: evidence.get(row.did) }));
   if (excluded) {
@@ -50,6 +52,7 @@ export async function inspectList(policy, name, submissions, pds, state) {
   const active = destinations(policy.lists, false);
   const snapshot = await pds.snapshot();
   const members = [];
+  const muteTargets = new Map();
   const plan = [];
   for (const [did, evidence] of all) {
     if (!evidence.some(ref => ref.list === name)) continue;
@@ -67,10 +70,22 @@ export async function inspectList(policy, name, submissions, pds, state) {
         release = true;
       }
     }
-    members.push({ did, lists, evidence, shared, excluded, release,
+    const mute = state.mutes?.[did];
+    if (!shared && !excluded && mute?.kind === 'owned' && mute.provenance?.evidence?.some(ref => ref.list === name)) {
+      muteTargets.set(did, mute);
+    }
+    members.push({ did, lists, evidence, shared, excluded, release, ...(mute && { mute }),
       status: state.entries[did]?.kind ?? (snapshot.subjects.has(did) ? 'external' : 'unblocked') });
   }
-  const revision = revisionOf(JSON.stringify(plan.map(({ did }) => [did, state.entries[did].key, state.entries[did].cid])));
+  const byDid = new Map(members.map(item => [item.did, item]));
+  for (const row of await planMutes(pds, state, snapshot, muteTargets, { release: true })) {
+    if (row.action !== 'delete') continue;
+    plan.push(row);
+    byDid.get(row.did).releaseMute = true;
+  }
+  const revision = revisionOf(JSON.stringify(plan.map(({ did, moderation, before, after }) => moderation
+    ? [did, moderation, before, after, state.mutes[did].provenance.run]
+    : [did, state.entries[did].key, state.entries[did].cid])));
   return { snapshot, plan, report: { name, members, revision, releasable: plan.length } };
 }
 
@@ -78,15 +93,21 @@ export async function inspectList(policy, name, submissions, pds, state) {
 // The event was committed atomically with ownership, including after a lost response.
 export function remainingCandidates(preview, events) {
   const completed = new Set(events.filter(event => event.action === 'blocked').map(event => event.did));
+  for (const event of events) if (event.action === 'muted') completed.add(event.did);
   return preview.plan.filter(row => !completed.has(row.did));
 }
 
 export function reviewedPlan(review, pds, state, snapshot) {
   const selected = new Map(review.plan.filter(row => row.action === 'create').map(row => [row.did, row]));
+  for (const row of selected.values()) {
+    if (decision(row.evidence ?? []) !== (row.moderation ?? 'block')) {
+      throw new Error('Moderation action no longer matches the preview. Preview again.');
+    }
+  }
   const desired = new Map([...selected].map(([did, row]) => [did, new Set(row.rules)]));
   // Recheck the approved accounts against the current repository and holds.
-  return reconcile(pds, state, snapshot, desired, false, undefined, [...selected.keys()])
-    .map(row => ({ ...row, evidence: selected.get(row.did).evidence }));
+  const evidence = new Map([...selected].map(([did, row]) => [did, row.evidence]));
+  return planActions(pds, state, snapshot, desired, evidence, { only: true });
 }
 
 export function releasePlan(pds, state, snapshot, did) {
@@ -128,13 +149,14 @@ export function undoPlan(runId, pds, state, snapshot, events = state.history ?? 
 export function retainApprovals(previews, previous, next, from, to) {
   function selectors(policy) {
     const keys = new Set();
+    const defaults = new Map(policy.lists?.map(list => [list.name, list.action]));
     for (const rule of policy.rules) {
       for (const value of [...(rule.subjects ?? []), ...(rule.likesOf ?? [])]) {
-        keys.add(JSON.stringify([rule.list, value]));
+        keys.add(JSON.stringify([rule.list, value, rule.action ?? defaults.get(rule.list) ?? 'block']));
       }
     }
     for (const list of policy.lists ?? []) {
-      for (const did of list.subjects) keys.add(JSON.stringify([list.name, did, 'manual']));
+      for (const did of list.subjects) keys.add(JSON.stringify([list.name, did, 'manual', list.action ?? 'block']));
     }
     return keys;
   }
@@ -144,6 +166,8 @@ export function retainApprovals(previews, previous, next, from, to) {
   const before = destinations(previous.lists ?? [], false);
   const after = destinations(next.lists ?? [], false);
 
+  const defaults = policy => new Map(policy.lists?.map(list => [list.name, list.action ?? 'block']));
+  const oldActions = defaults(previous), newActions = defaults(next);
   function retained(ref, did) {
     if (ref.list) {
       // Preserve list names that only exist in the one-time preview.
@@ -152,8 +176,9 @@ export function retainApprovals(previews, previous, next, from, to) {
       }
       if (before.get(ref.source)?.has(ref.list) && !after.get(ref.source)?.has(ref.list)) return false;
     }
-    if (ref.kind === 'manual') return !removed.has(JSON.stringify([ref.source, did, 'manual']));
-    return !!ref.kind || !removed.has(JSON.stringify([ref.source, ref.post ?? did]));
+    if (ref.kind && oldActions.has(ref.source) && oldActions.get(ref.source) !== newActions.get(ref.source)) return false;
+    if (ref.kind === 'manual') return !removed.has(JSON.stringify([ref.source, did, 'manual', ref.moderation ?? 'block']));
+    return !!ref.kind || !removed.has(JSON.stringify([ref.source, ref.post ?? did, ref.moderation ?? 'block']));
   }
 
   const kept = {};
@@ -163,7 +188,8 @@ export function retainApprovals(previews, previous, next, from, to) {
       if (allow.has(row.did)) return [];
       if (!row.evidence?.length) return [row];
       const evidence = row.evidence.filter(ref => retained(ref, row.did));
-      if (!evidence.length) return [];
+      // A filtered block approval cannot become a mute (or vice versa).
+      if (!evidence.length || decision(evidence) !== (row.moderation ?? 'block')) return [];
       return [{ ...row, evidence, rules: [...new Set(evidence.map(ref => ref.rule))] }];
     });
     if (plan.length || !job.plan.length) kept[id] = { ...job, plan, editRevision: to };

@@ -7,13 +7,33 @@ export const loginScope = 'atproto';
 const blockPermission = 'repo:app.bsky.graph.block';
 export const blockScope = loginScope + ' ' + blockPermission + '?action=create&action=delete';
 
+const audience = 'did:web:api.bsky.app#bsky_appview';
+const muteMethods = ['actor.getProfiles', 'graph.muteActor', 'graph.unmuteActor'].map(name => 'rpc:app.bsky.' + name);
+export const moderationScope = [blockScope, ...muteMethods.map(method => method + '?aud=' + audience.replace('#', '%23'))].join(' ');
+
+export function hasMuteGrant(credential, did) {
+  return hasBlockGrant(credential, did) && credential.tokenSet.scope.includes('rpc:');
+}
+
 export function hasBlockGrant(credential, did) {
   const tokens = credential?.tokenSet;
   if (tokens?.sub !== did || typeof tokens.refresh_token !== 'string' || !tokens.refresh_token ||
       typeof tokens.scope !== 'string') return false;
   const scopes = new Set(tokens.scope.trim().split(/\s+/));
-  if (!scopes.delete(loginScope) || scopes.size !== 1) return false;
+  if (!scopes.delete(loginScope)) return false;
+  const methods = new Set();
   for (const scope of scopes) {
+    if (!scope.startsWith('rpc:')) continue;
+    const [method, query, extra] = scope.split('?');
+    const params = new URLSearchParams(query);
+    if (!muteMethods.includes(method) || methods.has(method) || extra !== undefined ||
+        params.size !== 1 || params.get('aud') !== audience) return false;
+    methods.add(method);
+  }
+  if (methods.size && methods.size !== muteMethods.length) return false;
+  if (scopes.size !== methods.size + 1) return false;
+  for (const scope of scopes) {
+    if (scope.startsWith('rpc:')) continue;
     const [resource, params, extra] = scope.split('?');
     if (resource !== blockPermission || !params || extra !== undefined) return false;
     const entries = [...new URLSearchParams(params)];
@@ -67,7 +87,7 @@ export async function createOAuth(origin, store, networkFetch = globalThis.fetch
         client_name: 'Bluesky automod',
         client_uri: origin + '/',
         redirect_uris: [origin + '/oauth/callback'],
-        scope: blockScope,
+        scope: moderationScope,
         grant_types: ['authorization_code', 'refresh_token'],
         response_types: ['code'],
         application_type: 'web',
@@ -105,7 +125,7 @@ export async function createOAuth(origin, store, networkFetch = globalThis.fetch
     async authorize(flow, did, mode) {
       const oauth = client(flowStore(flow), temporaryValues());
       try {
-        return await oauth.authorize(did, { scope: mode === 'login' ? loginScope : blockScope });
+        return await oauth.authorize(did, { scope: mode === 'login' ? loginScope : mode === 'moderate' ? moderationScope : blockScope });
       } finally {
         await oauth[Symbol.asyncDispose]();
       }
@@ -121,11 +141,14 @@ export async function createOAuth(origin, store, networkFetch = globalThis.fetch
         await oauth[Symbol.asyncDispose]();
       }
     },
-    async acceptGrant(did, credential) {
-      if (!hasBlockGrant(credential, did)) {
-        throw new Error('Bluesky did not grant renewable permission to create and delete only block records.');
+    async acceptGrant(did, credential, mode = 'grant') {
+      if (!hasBlockGrant(credential, did) || hasMuteGrant(credential, did) !== (mode === 'moderate')) {
+        throw new Error('Bluesky did not grant the requested automation permissions.');
       }
       await grants.set(did, credential);
+    },
+    async hasMutes(did) {
+      return hasMuteGrant(await grants.get(did), did);
     },
     async hasGrant(did) {
       return hasBlockGrant(await grants.get(did), did);

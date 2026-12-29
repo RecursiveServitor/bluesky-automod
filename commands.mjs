@@ -5,7 +5,8 @@ import { parseArgs } from 'node:util';
 import { didPattern, matches, Pds, profiles, readConfig, resolveAccount } from './pds.mjs';
 import { pageRange, validHistoryArgs } from './history.mjs';
 import { normalizePolicy, policyOf, revisionOf } from './policy.mjs';
-import { execute, recordEvent } from './reconcile.mjs';
+import { planMutes } from './moderation.mjs';
+import { execute, recordEvent, muteEvent } from './reconcile.mjs';
 import {
   capture, editorRevision, idPattern, inspect, inspectList, policyRevision, remainingCandidates, releasePlan, retainApprovals, reviewedPlan, undoPlan, validRuleArgs,
 } from './review.mjs';
@@ -17,6 +18,7 @@ import { validListArgs, validListName } from './lists.mjs';
 import { currentImportPlan, importedMemberships, runImports, syncMirrors, validImportArgs } from './imports.mjs';
 
 const usage = `Usage:
+  ./automod [--config FILE] release-mute|keep-mute|resume-mute DID
   ./automod [--config FILE] plan [--prune]
   ./automod [--config FILE] apply [--prune]
   ./automod [--config FILE] tick|recover
@@ -32,10 +34,10 @@ const usage = `Usage:
   ./automod [--config FILE] lists release LIST [REVISION]
   ./automod [--config FILE] lists remove LIST DID
   ./automod [--config FILE] imports [discover]
-  ./automod [--config FILE] imports preview all|URL...
+  ./automod [--config FILE] imports preview [block|mute|mute-reposts|mute-quotes] all|URL...
   ./automod [--config FILE] imports inspect PREVIEW_ID [all|create|blocked|held|excluded|overlap|HANDLE_OR_DID] [PAGE]
   ./automod [--config FILE] imports snapshot|mirror [disabled] PREVIEW_ID [except DID ...]
-  ./automod [--config FILE] imports snapshot|mirror [disabled] all|URL...
+  ./automod [--config FILE] imports snapshot|mirror [disabled] [block|mute|mute-reposts|mute-quotes] all|URL...
   ./automod [--config FILE] imports exceptions LIST [PAGE]
   ./automod [--config FILE] imports skip|restore LIST DID
   ./automod [--config FILE] imports sync|verify [LIST]
@@ -156,7 +158,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
   const includeEntries = command === 'rules' ? ['preview', 'once'].includes(argument) :
     command === 'imports' ? ['verify', 'preview', 'snapshot', 'mirror'].includes(argument) :
     !page && !['profiles', 'pause', 'unpause'].includes(command);
-  const subject = ['history', 'keep', 'resume', 'release'].includes(command) ? argument : undefined;
+  const subject = ['history', 'keep', 'resume', 'release', 'keep-mute', 'release-mute', 'resume-mute'].includes(command) ? argument : undefined;
   const { state, save } = accounts.load(did, { includeEntries, includePreviews, subject });
   const pds = makePds(config);
   const active = activeConfig(config, state);
@@ -213,7 +215,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       await runWithStatus(state, run, save, activity, async () => {
         try {
           const snapshot = await pds.snapshot();
-          const plan = reviewedPlan(preview, pds, state, snapshot);
+          const plan = await reviewedPlan(preview, pds, state, snapshot);
           // Retire skips before writing. Retrying must never expand the batch.
           preview.plan = plan.filter(row => row.action === 'create');
           // Another approved batch may have just been rate limited for the
@@ -291,7 +293,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       const evidence = current.get(input) ?? [];
       const enabled = new Set(lists.filter(item => item.enabled).map(item => item.name));
       emit({ did: input, excluded: active.allow.includes(input) || input === did,
-        status: state.entries[input]?.kind ?? 'untracked', original: state.entries[input]?.provenance,
+        status: state.entries[input]?.kind ?? 'untracked', mute: state.mutes[input], original: state.entries[input]?.provenance,
         evidence, lists: [...new Set(evidence.map(ref => ref.list).filter(Boolean))].map(name => ({
           name, enabled: enabled.has(name),
         })) });
@@ -305,7 +307,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     }
     const { report, snapshot, plan } = await inspectList(active, input, submissions(), pds, state);
     if (argument === 'inspect') return emit(report);
-    if (detail && report.revision !== detail) throw new Error('The blocks have changed. Inspect the list again.');
+    if (detail && report.revision !== detail) throw new Error('The moderation settings have changed. Inspect the list again.');
     await applyPlan(pds, state, snapshot, plan, save, emit);
     return;
   }
@@ -317,7 +319,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
 
   if (command === 'submit') {
     const body = JSON.parse(argument === '-' && inputText !== undefined ? inputText : await readDraft(argument));
-    const { dids, digest, key: requestKey } = readSubmission(body);
+    const { dids, digest, key: requestKey, action } = readSubmission(body);
     const list = input && active.lists?.find(item => item.name === input);
     const scope = input && accounts.listId(did, input);
     if (input && (!list || !scope)) throw new SubmissionError(404, 'Unknown list.');
@@ -325,6 +327,10 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     const previous = accounts.submission(did, key);
     if (previous && previous.digest !== digest) {
       throw new SubmissionError(409, 'This requestId was already used for a different set of DIDs.');
+    }
+    const moderation = action ?? list?.action ?? 'block';
+    if (previous && !previous.receipt && (previous.moderation ?? 'block') !== moderation) {
+      throw new SubmissionError(409, 'The list action changed during this submission. Review it before retrying.');
     }
     if (previous?.receipt) {
       emit(previous.receipt);
@@ -334,19 +340,26 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     if (list && !list.enabled) throw new SubmissionError(409, 'List automation is disabled.');
     const run = startRun('submit', activeRevision);
     if (previous) run.id = previous.runId;
-    if (key) state.submission = { key, value: { digest, runId: run.id } };
+    if (key) state.submission = { key, value: { digest, runId: run.id, moderation,
+      ...(previous?.membersRegistered && { membersRegistered: true }) } };
     let receipt;
     await runWithStatus(state, run, save, activity, async () => {
       const snapshot = await pds.snapshot();
-      const plan = submittedPlan(active, dids, pds, state, snapshot, submissionRule);
+      // A late retry cannot restore removed members or overwrite an action
+      // since changed by a newer submission to the same list.
+      const current = list && previous?.membersRegistered && new Set(accounts.members(did)
+        .filter(member => member.list === input && member.action === action).map(member => member.did));
+      const eligible = current ? dids.filter(subject => current.has(subject)) : dids;
+      const plan = await submittedPlan(active, eligible, pds, state, snapshot, submissionRule, moderation);
       if (list) {
         for (const row of plan) {
-          row.evidence = [{ list: input, source: input, rule: 'Daemon submission', kind: 'daemon', run: run.id }];
+          row.evidence = [{ list: input, source: input, rule: 'Daemon submission', kind: 'daemon', run: run.id, moderation }];
         }
-        state.addMembers = { name: input, subjects: plan.map(row => row.did), run: run.id };
+        if (!current) state.addMembers = { name: input, action, subjects: plan.map(row => row.did), run: run.id };
+        if (key) state.submission.value.membersRegistered = true;
       }
       await applyPlan(pds, state, snapshot, plan, save, () => {}, { run, signal, activity });
-      receipt = submissionReceipt(run, dids, plan, { history: accounts.runHistory(did, run.id) });
+      receipt = submissionReceipt(run, dids, plan, { history: accounts.runHistory(did, run.id) }, moderation);
       if (key) state.submission.value.receipt = receipt;
     });
     emit(receipt);
@@ -355,7 +368,9 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
 
   if (command === 'history') {
     const result = page ? accounts.historyPage(did, page) : {
-      entries: Object.entries(state.entries).map(([did, entry]) => ({ did, ...entry })),
+      entries: [...new Set([...Object.keys(state.entries), ...Object.keys(state.mutes)])].map(did => ({
+        did, ...(state.entries[did] ?? { kind: 'mute' }), ...(state.mutes[did] && { mute: state.mutes[did] }),
+      })),
       events: accounts.history(did, argument),
     };
     for (const entry of result.entries) if (entry.key) entry.uri = pds.uri(entry.key);
@@ -377,6 +392,27 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       ...runStatus(state, activity),
       ...result,
     });
+    return;
+  }
+
+  if (['keep-mute', 'resume-mute', 'release-mute'].includes(command)) {
+    const entry = state.mutes[argument];
+    if (command === 'release-mute') {
+      if (entry?.kind !== 'owned') throw new Error('There is no managed mute to release.');
+      const snapshot = await pds.snapshot();
+      const plan = await planMutes(pds, state, snapshot, new Map([[argument, entry]]), { release: true });
+      return applyPlan(pds, state, snapshot, plan, save, emit);
+    }
+    if (command === 'resume-mute') {
+      if (!['held', 'pending'].includes(entry?.kind)) throw new Error('There is no mute hold to clear.');
+      delete state.mutes[argument];
+    } else {
+      if (!['owned', 'external'].includes(entry?.kind)) throw new Error('There is no confirmed mute to keep.');
+      state.mutes[argument] = { kind: 'held', reason: 'Mute kept manually', rules: entry.rules, moderation: entry.moderation };
+    }
+    muteEvent(state, command === 'resume-mute' ? 'mute-resumed' : 'mute-kept', argument, entry);
+    await save();
+    emit({ action: command, did: argument });
     return;
   }
 
@@ -424,18 +460,30 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       delete state.previews[pending.id];
       await save();
       emit({ discarded: pending.id });
-      if (!events.some(event => event.action === 'blocked') &&
+      if (!events.some(event => ['blocked', 'muted'].includes(event.action)) &&
           !Object.values(state.entries).some(entry => entry.provenance?.run === argument)) return;
     }
     const coverage = active.lists?.length ? await matches(active, undefined, { submissions: submissions() }) : new Map();
     const snapshot = await pds.snapshot();
-    const plan = undoPlan(argument, pds, state, snapshot, events).map(row => {
+    const muteTargets = new Map(), skipped = [];
+    for (const event of events.filter(item => item.action === 'muted')) {
+      const entry = state.mutes[event.did];
+      if (entry?.kind === 'owned' && entry.provenance?.run === argument) muteTargets.set(event.did, entry);
+      else skipped.push({ action: 'skipped', did: event.did, reason: 'This run no longer owns the mute' });
+    }
+    const muteRows = await planMutes(pds, state, snapshot, muteTargets, { release: true, undo: true });
+    const blocks = events.some(item => item.action === 'blocked') ||
+      Object.values(state.entries).some(entry => entry.kind === 'creating' && entry.provenance?.run === argument);
+    const blockRows = blocks || (!muteTargets.size && !skipped.length) ? undoPlan(argument, pds, state, snapshot, events) : [];
+    const plan = [...blockRows, ...muteRows, ...skipped].map(row => {
       if (row.action !== 'delete') return row;
-      const current = new Set(coverage.get(row.did)?.map(ref => ref.list));
-      const original = state.entries[row.did].provenance?.evidence ?? [];
+      const current = new Set(coverage.get(row.did)?.filter(ref =>
+        (ref.moderation ?? 'block') === 'block' ? !row.moderation : !!row.moderation).map(ref => ref.list));
+      const original = ((row.moderation ? state.mutes : state.entries)[row.did].provenance?.evidence ?? [])
+        .filter(ref => (ref.moderation ?? 'block') === 'block' ? !row.moderation : !!row.moderation);
       const named = original.some(ref => ref.list);
       if (current.size > 1 || [...current].some(list => list ? !original.some(ref => ref.list === list) : named)) {
-        return { action: 'skipped', did: row.did, reason: 'Another active source still requires this block' };
+        return { action: 'skipped', did: row.did, reason: 'Another active source still requires this action' };
       }
       return row;
     });
@@ -521,7 +569,7 @@ function validInvocation(args, prune) {
   if (command === 'imports') return validImportArgs(args);
   if (command === 'profiles') return count >= 2 && count <= 26 && args.slice(1).every(did => didPattern.test(did));
   if (command === 'history') return validHistoryArgs(args);
-  if (['keep', 'resume', 'release'].includes(command)) return count === 2 && didPattern.test(argument);
+  if (['keep', 'resume', 'release', 'keep-mute', 'resume-mute', 'release-mute'].includes(command)) return count === 2 && didPattern.test(argument);
   return ['plan', 'apply', 'tick', 'recover', 'pause', 'unpause'].includes(command) && count === 1;
 }
 
@@ -529,6 +577,8 @@ async function applyPlan(pds, state, snapshot, plan, save, emit, { run, signal, 
   if (run) {
     const total = plan.reduce((n, row) => n + Number(row.action === 'create' || row.action === 'delete'), 0);
     run.progress = { total, created: 0, removed: 0, includesRemovals: plan.some(row => row.action === 'delete') };
+    if (plan.some(row => row.moderation)) run.progress.muted = 0;
+    if (plan.some(row => row.needsMuteGrant)) run.progress.needsMuteGrant = true;
   }
   for (const item of plan) emit(item);
   await save();
@@ -538,7 +588,10 @@ async function applyPlan(pds, state, snapshot, plan, save, emit, { run, signal, 
     await pds.login(process.env.BSKY_AUTOMOD_APP_PASSWORD);
     // execute emits only after the remote operation and its SQLite checkpoint.
     await execute(pds, state, snapshot, plan, save, event => {
-      if (run) run.progress[event.applied === 'create' ? 'created' : 'removed']++;
+      if (run && event.applied) {
+        run.progress[event.applied === 'create' ? 'created' : 'removed']++;
+        if (event.moderation && event.applied === 'create') run.progress.muted = (run.progress.muted ?? 0) + 1;
+      }
       activity?.progress?.();
       emit(event);
     }, run, signal);

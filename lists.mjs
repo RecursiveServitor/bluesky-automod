@@ -1,3 +1,5 @@
+import { validAction } from './actions.mjs';
+
 export const validListName = name => typeof name === 'string' && name.trim() === name &&
   name.length > 0 && !name.startsWith('-') && !/[\x00-\x1f\x7f]/.test(name);
 
@@ -6,7 +8,7 @@ export function validateLists(lists, validDids) {
   const index = new Map();
   for (const list of lists) {
     if (!validListName(list?.name) || index.has(list.name)) throw new Error('Give each list a unique name.');
-    if (!Object.keys(list).every(key => ['name', 'enabled', 'subjects', 'includes'].includes(key)) ||
+    if (!Object.keys(list).every(key => ['name', 'enabled', 'subjects', 'includes', 'action'].includes(key)) || !validAction(list.action) ||
         typeof list.enabled !== 'boolean' || !validDids(list.subjects) || !Array.isArray(list.includes)) {
       throw new Error('A list needs a name, automation setting, accounts and included lists.');
     }

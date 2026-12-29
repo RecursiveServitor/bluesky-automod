@@ -12,7 +12,7 @@ import { migrateHostedAccounts } from '../migration.mjs';
 import { openDatabase } from '../state.mjs';
 import { revisionOf } from '../policy.mjs';
 import { createHostedApp } from './app.mjs';
-import { blockScope, hasBlockGrant } from './oauth.mjs';
+import { blockScope, hasBlockGrant, hasMuteGrant, moderationScope, createOAuth } from './oauth.mjs';
 import { openStore } from './store.mjs';
 import { origin, pds, alice, bob, outsider, target, collection, credential, mockOAuth } from '../testing/mock-oauth.mjs';
 
@@ -78,7 +78,7 @@ function client(port) {
 
 async function begin(browser, mode, did) {
   const path = mode === 'login' ? '/auth/login' : '/auth/grant';
-  const reply = await browser.send(path, { body: mode === 'login' ? { account: did } : {} });
+  const reply = await browser.send(path, { body: mode === 'login' ? { account: did } : mode === 'moderate' ? { mutes: true } : {} });
   return '/oauth/callback?state=' + new URL(reply.data.url).searchParams.get('state');
 }
 
@@ -266,6 +266,42 @@ test('interrupted previews stay private across sign-in, discard and operator ret
   const { data } = await a.send('/api/history');
   assert.equal(data.events[0].provenance.run, batch.runId);
   assert.deepEqual(data.interruptedBatches, []);
+});
+
+test('muting is opt-in, DID bound and limited to the required AppView methods', async t => {
+  const { app, oauth, newBrowser, store } = await fixture(t);
+  const sdk = await createOAuth(origin, store);
+  t.after(() => sdk.close());
+  assert.equal(sdk.metadata.scope, moderationScope);
+  assert.equal(hasMuteGrant(credential(alice, blockScope), alice), false);
+  assert.equal(hasMuteGrant(credential(alice, moderationScope), alice), true);
+  assert.equal(hasMuteGrant(credential(alice, moderationScope), bob), false);
+  for (const scope of [moderationScope.replace('api.bsky.app', 'example.com'),
+    moderationScope.replace('getProfiles', 'getProfile'), moderationScope.split(' ').slice(0, -1).join(' '),
+    moderationScope + ' transition:generic']) assert.equal(hasBlockGrant(credential(alice, scope), alice), false);
+  const a = newBrowser(), b = newBrowser(), daemon = newBrowser();
+  for (const [browser, did] of [[a, alice], [b, bob]]) {
+    await app.admin({ did, args: ['invite'] });
+    await signIn(browser, did);
+    await browser.send(await begin(browser, 'grant', did), { expected: 303 });
+  }
+  const { data: { token } } = await a.send('/api/submission-token', { body: { action: 'rotate' } });
+  const submit = (action, expected = 200) => daemon.send('/api/submissions', {
+    authorization: 'Bearer ' + token, body: { action, dids: [target] }, expected, site: null, writeHeader: false,
+  });
+  await submit('mute', 422);
+  assert.equal(oauth.repositories.get(alice).records.size, 0);
+  await a.send(await begin(a, 'moderate', alice), { expected: 303 });
+  assert.equal((await a.send('/api/session')).data.muteAuthorized, true);
+  assert.equal((await b.send('/api/session')).data.muteAuthorized, undefined);
+  for (const [action, mask] of [['mute-quotes', 2], ['mute-reposts', 3], ['mute', 7]]) {
+    assert.equal((await submit(action)).data.muted, 1);
+    assert.equal(oauth.repositories.get(alice).mutes.get(target), mask);
+  }
+  assert.equal((await b.send('/api/history')).data.entries.length, 0);
+  await a.send('/api/release-mute', { body: { did: target } });
+  assert.equal(oauth.repositories.get(alice).mutes.size, 0);
+  assert.equal(oauth.repositories.get(alice).records.size, 0);
 });
 
 test('submission tokens authorize add-only batches for their one account', async t => {

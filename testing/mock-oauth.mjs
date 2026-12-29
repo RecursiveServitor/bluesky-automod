@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { blockScope, hasBlockGrant, loginScope } from '../hosted/oauth.mjs';
+import { blockScope, hasBlockGrant, loginScope, moderationScope, hasMuteGrant } from '../hosted/oauth.mjs';
 
 export const origin = 'https://automod.example';
 export const pds = 'https://pds.example';
@@ -31,7 +31,7 @@ export function mockOAuth(store) {
       const { state, did, mode } = states.get(flow);
       assert.equal(state, params.get('state'));
       const subject = params.get('subject') ?? did;
-      return { did: subject, credential: credential(subject, mode === 'grant' ? blockScope : loginScope) };
+      return { did: subject, credential: credential(subject, mode === 'moderate' ? moderationScope : mode === 'grant' ? blockScope : loginScope) };
     },
     async acceptGrant(did, auth) {
       assert.equal(hasBlockGrant(auth, did), true);
@@ -40,6 +40,9 @@ export function mockOAuth(store) {
     async revokeGrant(did, credential) {
       assert.equal(credential.tokenSet.sub, did);
       assert.equal(await grants.get(did), undefined);
+    },
+    async hasMutes(did) {
+      return hasMuteGrant(await grants.get(did), did);
     },
     async hasGrant(did) {
       return !!await grants.get(did);
@@ -59,6 +62,26 @@ export function mockOAuth(store) {
       if (!await this.hasGrant(did)) throw new Error('Connect Bluesky block automation first.');
       return {
         async fetchHandler(path, init) {
+          if (path.includes('/xrpc/app.bsky.')) {
+            assert.equal(init.headers['atproto-proxy'], 'did:web:api.bsky.app#bsky_appview');
+            assert.ok(hasMuteGrant(await grants.get(did), did));
+            const mutes = repositories.get(did).mutes ??= new Map();
+            const url = new URL(path);
+            if (url.pathname.endsWith('.getProfiles')) {
+              return Response.json({ profiles: url.searchParams.getAll('actors').map(actor => {
+                const mask = mutes.get(actor) ?? 0;
+                return { did: actor, viewer: { muted: mask === 7, mutedOnlyReposts: mask === 1 || mask === 3,
+                  mutedOnlyQuoteposts: mask === 2 || mask === 3 } };
+              }) });
+            }
+            const { actor, onlyReposts, onlyQuoteposts } = JSON.parse(init.body);
+            if (path.endsWith('.unmuteActor')) mutes.delete(actor);
+            else {
+              assert.ok(path.endsWith('.muteActor'));
+              mutes.set(actor, ((onlyReposts ? 1 : 0) | (onlyQuoteposts ? 2 : 0)) || 7);
+            }
+            return new Response(null, { status: 204 });
+          }
           await repositories.get(did).beforeWrite?.();
           const body = JSON.parse(init.body);
           assert.equal(body.repo, did);
