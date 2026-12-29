@@ -77,6 +77,16 @@ Configure the reverse proxy to stream `text/event-stream` responses without buff
 
 The account must sign in once before you can manage its rules and history. The host checks connected, unpaused accounts every 15 minutes by default. Change the interval with `--interval-seconds`. Use `./automod remote uninvite DID` to withdraw access and disconnect automation. Existing blocks and history are retained.
 
+### Sessions and devices
+
+**Settings → Sessions and devices** shows each browser's sign-in time, last request and expiry, alongside paired extensions and pending codes. The current session is marked. Older sessions show a generic browser name until the next sign-in. A session expires seven days after sign-in. Revoke one entry to end its access, including open progress streams. **Sign out everywhere** also cancels pending sign-ins and pairing codes. This leaves scheduled work, the Bluesky automation grant and daemon tokens active.
+
+```bash
+./automod remote DID sessions list
+./automod remote DID sessions revoke ID
+./automod remote DID sessions revoke-all
+```
+
 ## Browser extension
 
 The hosted dashboard builds a Firefox or Chromium extension for its own HTTPS origin, including self-hosted instances. In **Settings → Browser extension**, download the ZIP for your browser.
@@ -99,7 +109,7 @@ Actions use the account paired with the extension, even if you switch accounts o
 
 Profile status comes from private history. An untracked profile may already have a manual block. Automod checks the repository before writing. Blocking requires the account's existing Bluesky automation grant. Saving an allowlist entry, a private list member or a recurring rule has the same effect as **Save and activate** in the dashboard. Approved batches continue with any newly excluded matches removed.
 
-The toolbar reads the current tab on demand. With site access enabled, a content script adds the buttons locally. Scrolling sends nothing to the dashboard. Choosing a profile, author or list sends its identifier to the paired server. A post identifier is sent when you request a preview. Query strings and fragments are discarded. The background script opens an extension window or tab for private details, pairing and confirmations. These stay outside the Bluesky page. Dashboard links use your regular sign-in. The device token lives in browser-local storage and stays valid across dashboard sign-outs. Unpair in the popup or revoke the device in the dashboard, especially before removing the extension. Revocation stops future requests. It leaves existing blocks, saved rules and queued work intact.
+The toolbar reads the current tab on demand. With site access enabled, a content script adds the buttons locally. Scrolling sends nothing to the dashboard. Choosing a profile, author or list sends its identifier to the paired server. A post identifier is sent when you request a preview. Query strings and fragments are discarded. The background script opens an extension window or tab for private details, pairing and confirmations. These stay outside the Bluesky page. Dashboard links use your regular sign-in. Version 1.5 restricts local storage to trusted extension contexts where supported. On other browsers it migrates the device token into the extension origin's IndexedDB. Reload the updated package to apply this to an existing installation. Signing out of a single dashboard session keeps paired extensions connected. Unpair in the popup or revoke the device in the dashboard, especially before removing the extension. Revocation stops future requests. It leaves existing blocks, saved rules and queued work intact.
 
 The operator can manage the same pairings from the CLI.
 
@@ -325,7 +335,15 @@ Pause applies to scheduled checks and new daemon submissions. Explicit actions s
 
 ## Daemon integration
 
-Your daemon can use its existing rules and send the resulting DIDs to automod for blocking, muting, auditing and undo. In hosted mode, enable automation, then use **Settings → Daemon integration → Create token**. Store the token in the daemon's secrets. It authorizes submissions for that account and destination. Treat any holder as able to request any supported action, including a public block.
+Your daemon can use its existing rules and send the resulting DIDs to automod for blocking, muting, auditing and undo. In hosted mode, enable automation, then use **Settings → Daemon integration → Create token**. Store the token in the daemon's secrets. It authorizes submissions for that account and destination. Choose the permitted actions before creating or rotating a token. Existing tokens retain all four actions until you narrow them. Changing the checkboxes takes effect when you rotate. Without an explicit selection the CLI preserves the current permissions on rotation and defaults to all four for a new token.
+
+```bash
+./automod remote DID submission-token rotate "Quiet" --actions mute-reposts,mute-quotes
+./automod remote DID submission-token status "Quiet"
+./automod remote DID submission-token rotate --actions mute
+```
+
+The token settings endpoint accepts an optional `actions` array with `action: "rotate"`. An omitted action on a submission still has to resolve to an allowed one. The server rejects disallowed actions with HTTP 403 before planning any writes. A restricted token pins the resolved action to the membership so a later list default change cannot broaden it.
 
 Save a payload as `candidates.json`, replacing the example DIDs with your targets.
 
@@ -358,7 +376,55 @@ Use `./automod submit candidates.json [LIST]` or `./automod remote DID submit ca
 | Hosted | `host.sqlite3` in `BSKY_AUTOMOD_HOST_DIR`, which defaults to the standalone state directory's `hosted` subdirectory |
 | Standalone | `state.sqlite3` in `BSKY_AUTOMOD_STATE_DIR`, which defaults to `${XDG_STATE_HOME:-$HOME/.local/state}/bluesky-automod` |
 
-SQLite stores active rules, ownership, history, holds, previews, imported memberships, mirror sources and submission receipts. Hosted mode also stores OAuth credentials, sessions, invitations, signing keys, and hashed submission tokens. Keep the state directory and backups private. Use SQLite's backup operation for a running instance. For an offline copy, stop the app and copy the database along with its write-ahead log if one remains.
+Keep state directories private. Hosted OAuth grants, temporary authorization values and client signing keys are encrypted individually with AES-256-GCM. Each record is bound to its namespace and key. Rules, history, account IDs, memberships and other app state remain readable in SQLite. Browser, extension and daemon credentials are stored as hashes.
+
+### State key
+
+Provision a random 32-byte key outside the database directory before starting the host. Point `BSKY_AUTOMOD_KEY_FILE` at that file, or set `LoadCredential=state.key:/etc/bluesky-automod/state.key` on the host service. Keys must be regular files owned by the reading user with no group or other permissions. With systemd, keep the originals root-only. The service reads only its own credential.
+
+For a simple local setup without an external key the first start creates `credential.key` in the private hosted directory. Protect it separately when copying the database. Move that exact key to the external location before switching to service credentials. Using an unrelated key will stop startup.
+
+**Keep recovery copies of the state and backup keys in a separate secure store.** Losing the state key prevents access to the saved grants and OAuth identity. Losing the backup key prevents restoration. Running the application still requires access to the state key.
+
+### Encrypted backups and recovery
+
+Before upgrading, provision the two independent keys once. As root on a new systemd installation, use a private directory and refuse to overwrite existing files.
+
+```bash
+umask 077
+install -d -m 700 /etc/bluesky-automod /var/backups/bluesky-automod
+( set -C -e
+  openssl rand 32 > /etc/bluesky-automod/state.key
+  openssl rand 32 > /etc/bluesky-automod/backup.key
+)
+```
+
+Run the following from the release directory. Use a private temporary filesystem with room for two snapshots. The first upgraded start migrates existing credentials transactionally and compacts SQLite. Test a backup before starting it.
+
+```bash
+export BSKY_AUTOMOD_BACKUP_KEY_FILE=/etc/bluesky-automod/backup.key
+export TMPDIR=/run
+db=/var/lib/bluesky-automod/hosted/host.sqlite3
+archive=/var/backups/bluesky-automod/before-upgrade.amdb
+./automod backup create "$db" "$archive"
+./automod backup verify "$archive"
+trial=$(mktemp -d)
+./automod backup restore "$archive" "$trial/host.sqlite3"
+```
+
+`create` snapshots a running SQLite database including committed WAL data. `archive` encrypts an offline, checkpointed database byte for byte. Both authenticate and decrypt a trial copy, check SQLite integrity and foreign keys, and compare the restored bytes with the snapshot before publishing. `verify` repeats the decryption and SQLite checks. `restore` requires a fresh destination and never replaces an existing file. These commands do not change the live service.
+
+For disaster recovery, stop the host, preserve the current database and sidecars together, and restore into a fresh private directory. Set owner and mode for the service user, provide the matching state key and verify the restored signing identity before resuming automation. A restore returns grants and access records to their snapshot date. Keep the public proxy disabled while you review invitations, revoke stale sessions and rotate affected tokens. Reconnect any outdated Bluesky grants. Remove temporary plaintext copies when finished.
+
+For daily backups install [the service](hosted/bluesky-automod-backup.service) and [timer](hosted/bluesky-automod-backup.timer) in `/etc/systemd/system`. Adjust the Node executable and release directory to match the deployment. Run `systemctl daemon-reload`, start the service once and confirm it succeeds, then `systemctl enable --now bluesky-automod-backup.timer`. The backup service gets only the independent backup key. `backup daily DATABASE DIRECTORY` removes daily archives older than 30 days only after a new verified snapshot. Keep manual and pre-upgrade archives until the corresponding rollback is no longer needed. Copy encrypted archives off the VM for host-loss recovery.
+
+### Rotating the OAuth signing key
+
+Only the private operator socket can change signing keys. These keys identify the app to Bluesky and are independent of the two encryption keys.
+
+1. Run `./automod remote keys status` and `./automod remote keys prepare`. This publishes the new public key alongside the current one. Repeating prepare returns the same staged key.
+2. Check the prepared ID at `/oauth/jwks.json` through the public origin and allow cached copies to refresh. Run `./automod remote keys activate KID` using that ID. New sign-ins now use it.
+3. Check status again. Existing grants and pending sign-ins retain their original key. Reconnect remaining accounts through the dashboard when convenient. Once no references remain, run `./automod remote keys retire OLD_KID`. Active keys, unknown bindings, pending exchanges and remaining references prevent premature retirement.
 
 An upgrade imports legacy per-account JSON once, leaves the original files in place for recovery, and preserves differing old drafts in the database as inactive data.
 

@@ -1272,3 +1272,98 @@ test('upgrading extension previews keeps only outstanding previews for their ori
     } finally { store.close(); }
   }
 });
+
+test('daemon permissions apply to explicit and inherited actions, retry, rotation and saved memberships', async t => {
+  const { app, store, newBrowser, oauth } = await fixture(t);
+  const a = newBrowser(), daemon = newBrowser();
+  await app.admin({ did: alice, args: ['invite'] });
+  await signIn(a, alice);
+  await a.send(await begin(a, 'moderate', alice), { expected: 303 });
+  const list = 'News';
+  const save = action => a.send('/api/rules/activate', { body: { lists: [{ name: list, action }], rules: [], allow: [] } });
+  await save('mute-quotes');
+  const rotate = (actions, expected = 200) =>
+    a.send('/api/submission-token', { body: { action: 'rotate', list, actions }, expected });
+  const actions = ['mute-quotes', 'mute-reposts'];
+  const { data: { token } } = await rotate(actions);
+  for (const invalid of [[], ['other'], ['mute','mute'], ['block,mute'], 'block', null]) await rotate(invalid, 400);
+  const send = (value, action, expected, requestId) => daemon.send('/api/submissions', {
+    authorization: 'Bearer ' + value, expected, body: { action, requestId, dids: [target] },
+  });
+  const status = () => app.admin({ did: alice, args: ['submission-token', 'status', list] });
+  assert.deepEqual(await status(), [{ configured: true, actions }]);
+  await send(token, 'block', 403);
+  await send(token, 'mute', 403);
+  assert.equal(oauth.repositories.get(alice).records.size, 0);
+  assert.equal(store.accounts.members(alice).length, 0);
+  const first = await send(token, undefined, 200, 'first');
+  assert.equal(first.data.action, 'mute-quotes');
+  assert.equal(store.accounts.members(alice)[0].action, 'mute-quotes');
+  await save('block');
+  await send(token, undefined, 403, 'first');
+  await send(token, undefined, 403);
+  const [rotated] = await app.admin({ did: alice, args: ['submission-token', 'rotate', list] });
+  assert.deepEqual(rotated.actions, actions);
+  await send(token, 'mute-reposts', 401);
+  await send(rotated.token, 'mute-reposts', 200);
+  const [unlisted] = await app.admin({ did: alice, args: ['submission-token', 'rotate', '--actions', 'mute'] });
+  await send(unlisted.token, undefined, 403);
+  await send(unlisted.token, 'block', 403);
+  await send(unlisted.token, 'mute', 200);
+  const [newList] = await app.admin({ did: alice, args: ['submission-token', 'rotate', list, '--actions', 'block'] });
+  await send(newList.token, 'mute', 403);
+  await send(newList.token, undefined, 200);
+});
+
+test('session inventory and remote sign-out isolate accounts, close live streams and preserve automation', { timeout: 10000 }, async t => {
+  const { app, newBrowser, store } = await fixture(t);
+  const a = newBrowser(), other = newBrowser(), b = newBrowser(), pending = newBrowser();
+  const url = '/api/sessions';
+  await a.send(url, { expected: 401 });
+  for (const [did, browser] of [[alice, a], [bob, b]]) {
+    await app.admin({ did, args: ['invite'] });
+    await signIn(browser, did);
+  }
+  await signIn(other, alice);
+  await a.send(await begin(a, 'moderate', alice), { expected: 303 });
+  const callback = await begin(pending, 'login', alice);
+  const paired = store.redeemExtension(store.pairExtension(alice, 'Home', 'read').code);
+  const code = store.pairExtension(alice, 'Work', 'manage').code;
+  const daemon = store.rotateSubmissionToken(alice);
+  const otherDevice = store.redeemExtension(store.pairExtension(bob, 'Other', 'manage').code);
+  const { data: { browsers, extensions }, text } = await a.send(url);
+  assert.equal(browsers.length, 2);
+  assert.equal(browsers[0].current, true);
+  assert.equal(browsers[1].current, false);
+  assert.ok(browsers.every(row => row.created && row.lastUsed && row.expires > row.created));
+  assert.equal(extensions.length, 2);
+  assert.ok(extensions.find(item => item.id === paired.id).lastUsed);
+  for (const secret of [a.cookies.get('__Host-automod'), paired.token, daemon, code]) {
+    assert.ok(!text.includes(secret) && !text.includes(createHash('sha256').update(secret).digest('hex')));
+  }
+  const stream = await other.events();
+  await stream.next();
+  const revoke = { action: 'revoke', id: browsers[1].id };
+  await a.send(url, { body: revoke, site: 'https://other.example', expected: 403 });
+  assert.equal((await b.send(url, { body: revoke })).data.revoked, false);
+  const [inventory] = await app.admin({ did: alice, args: ['sessions', 'list'] });
+  assert.equal(inventory.browsers.length, 2);
+  await app.admin({ did: alice, args: ['sessions', 'revoke', revoke.id] });
+  assert.equal(await stream.next(), undefined);
+  await other.send(url, { expected: 401 });
+  const mine = await a.events();
+  await mine.next();
+  const result = await a.send(url, { body: { action: 'revoke-all' } });
+  assert.deepEqual(result.data, { browsers: 1, extensions: 2, signedOut: true });
+  assert.equal(await mine.next(), undefined);
+  assert.equal(a.cookies.size, 0);
+  assert.equal((await pending.send(callback, { expected: 303 })).headers.location, '/?auth=failed');
+  assert.equal(store.extension(paired.token), undefined);
+  assert.equal(store.redeemExtension(code), undefined);
+  assert.equal(store.extension(otherDevice.token).did, bob);
+  assert.equal(store.submissionScope(daemon).did, alice);
+  assert.equal((await app.admin({ did: alice, args: ['connection'] }))[0].authorized, true);
+  await b.send(url);
+  await app.admin({ did: bob, args: ['sessions', 'revoke-all'] });
+  await b.send(url, { expected: 401 });
+});

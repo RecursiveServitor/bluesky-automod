@@ -62,6 +62,16 @@
           <button id="sign-out" type="button" class="button subtle" data-busy>Sign out</button>
         </div>
       </div>
+      <details id="sessions" class="panel allow-panel" hidden>
+        <summary>Sessions and devices</summary>
+        <div class="button-row"><h3>Dashboard sessions</h3>
+          <button type="button" class="button subtle" id="devices-refresh" data-busy>Refresh</button></div>
+        <div id="browsers"></div>
+        <h3>Browser extensions</h3>
+        <div id="devices"></div>
+        <p>Signing out everywhere ends all dashboard sessions and revokes paired extensions and pending codes. Automation and daemon tokens stay active.</p>
+        <button type="button" class="button secondary" id="sign-out-all" data-busy>Sign out everywhere</button>
+      </details>
       <details id="extension" class="panel allow-panel" hidden>
         <summary>Browser extension</summary>
         <p>Download for <a href="/api/extension/firefox.zip" download>Firefox</a> or
@@ -82,14 +92,21 @@
           <code id="pair-code"></code>
           <button type="button" class="button secondary" id="copy-code" data-busy>Copy code</button>
         </div>
-        <div class="button-row"><h3>Browser access</h3>
-          <button type="button" class="button subtle" id="devices-refresh" data-busy>Refresh</button></div>
-        <div id="devices"></div>
+        <button type="button" class="button subtle" id="manage-devices">Manage sessions and devices</button>
       </details>
       <details id="submission-settings" class="panel allow-panel" hidden>
         <summary>Daemon integration</summary>
         <p>Submit account DIDs to <code>POST /api/submissions</code> with a bearer token. Set <code>action</code> to <code>block</code>, <code>mute</code>, <code>mute-reposts</code> or <code>mute-quotes</code>. Omitting it uses the list default, or Block for unlisted submissions.</p>
         <label>Token destination <select id="token-list" data-busy><option value="">Unlisted submissions</option></select></label>
+        <fieldset id="token-actions">
+          <legend>Allowed actions for the next token</legend>
+          <div class="button-row">
+            <label><input data-busy type="checkbox" value="block" checked>Block</label>
+            <label><input data-busy type="checkbox" value="mute" checked>Mute</label>
+            <label><input data-busy type="checkbox" value="mute-reposts" checked>Mute reposts</label>
+            <label><input data-busy type="checkbox" value="mute-quotes" checked>Mute quotes</label>
+          </div>
+        </fieldset>
         <p id="submission-status"></p>
         <div class="button-row">
           <button id="rotate-submission-token" type="button" class="button secondary" data-busy hidden>Create token</button>

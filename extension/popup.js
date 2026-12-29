@@ -1,11 +1,12 @@
 import { actionNames, actionLabel, badge, muteStates } from './badges.js';
+import { deviceStorage } from './storage.js';
 import { origin } from './config.js';
 import { blueskyContext } from './context.js';
 
 const api = globalThis.browser ?? chrome;
 const $ = id => document.getElementById(id);
 const panel = $('context');
-let device, context, status, busy, trigger;
+let storage, device, context, status, busy, trigger;
 const launch = new URLSearchParams(location.hash.slice(1));
 let previewOnOpen = launch.get('preview') === '1';
 
@@ -114,7 +115,7 @@ function dashboard(view, params = {}) {
 }
 
 async function forget() {
-  await api.storage.local.remove('device');
+  await storage.remove('device');
   device = undefined;
   $('owner').textContent = '';
   closeQuestion();
@@ -150,7 +151,7 @@ $('pair').onsubmit = event => {
     const code = $('code').value.trim();
     $('code').value = '';
     device = { ...await request('redeem', { code }), origin };
-    await api.storage.local.set({ device });
+    await storage.set({ device });
     await refresh();
   });
 };
@@ -411,6 +412,7 @@ async function refresh() {
 }
 
 task(async () => {
+  storage = await deviceStorage(api.storage.local);
   if (launch.has('target')) {
     context = blueskyContext(launch.get('target'));
     if (!context) throw new Error('Invalid Bluesky target.');
@@ -418,7 +420,7 @@ task(async () => {
     const [tab] = await api.tabs.query({ active: true, currentWindow: true });
     context = blueskyContext(tab?.url);
   }
-  ({ device } = await api.storage.local.get('device'));
+  ({ device } = await storage.get('device'));
   if (device?.origin === origin) await refresh();
   else if (device) await forget();
   else $('pair').hidden = false;

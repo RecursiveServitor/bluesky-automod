@@ -1,3 +1,4 @@
+import { deviceStorage } from './storage.js';
 import { blueskyContext } from './context.js';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -45,7 +46,7 @@ export async function extensionArchive(origin, browser) {
   if (url.protocol !== 'https:' || origin !== url.origin || url.hostname.includes('*') ||
       !['firefox', 'chromium'].includes(browser)) throw new Error('Use an HTTPS origin and firefox or chromium.');
   const manifest = {
-    manifest_version: 3, version: '1.4.0', name: 'Bluesky automod',
+    manifest_version: 3, version: '1.5.0', name: 'Bluesky automod',
     description: 'Inspect blocks and mutes and manage Bluesky moderation with your private dashboard.',
     action: { default_popup: 'popup.html', default_title: 'Bluesky automod', default_icon: 'icon.png' },
     icons: { 128: 'icon.png' },
@@ -63,7 +64,7 @@ export async function extensionArchive(origin, browser) {
   }
   const files = [['manifest.json', Buffer.from(JSON.stringify(manifest, null, 2))],
     ['config.js', Buffer.from('export const origin = ' + JSON.stringify(origin) + ';\n')]];
-  for (const file of ['popup.html', 'popup.css', 'popup.js', 'context.js', 'icon.png']) {
+  for (const file of ['popup.html', 'popup.css', 'popup.js', 'storage.js', 'context.js', 'icon.png']) {
     files.push([file, await readFile(new URL(file, import.meta.url))]);
   }
   for (const file of ['badges.js', 'badges.css']) {
@@ -73,7 +74,8 @@ export async function extensionArchive(origin, browser) {
   // Package the same URL parser inside both, without page-accessible resources.
   for (const file of ['inline.js', 'background.js']) {
     const script = await readFile(new URL(file, import.meta.url), 'utf8');
-    files.push([file, Buffer.from("(() => {\n'use strict';\n" + blueskyContext.toString() + '\n' + script + '\n})();')]);
+    files.push([file, Buffer.from("(() => {\n'use strict';\n" + blueskyContext.toString() + '\n' +
+      (file === 'background.js' ? deviceStorage.toString() + '\n' : '') + script + '\n})();')]);
   }
   return zip(files);
 }

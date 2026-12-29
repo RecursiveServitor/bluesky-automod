@@ -153,6 +153,10 @@ for (const engine of [chromium, firefox]) {
     await popup.fill('#code', await page.textContent('#pair-code'));
     await popup.click('#pair button');
     const action = label => popup.locator('#context').getByRole('button', { name: label, exact: true }).click();
+    await page.click('#manage-devices');
+    await page.locator('#browsers').getByText(/This session/).waitFor();
+    await page.locator('#devices').getByText(/Paired/).waitFor();
+    assert.equal(await popup.evaluate(() => localStorage.getItem('device')), null);
     await action('Mute reposts');
     await popup.click('#yes');
     await popup.locator('.mute-status').filter({ hasText: 'Managed by Automod' }).waitFor();
@@ -191,6 +195,20 @@ for (const engine of [chromium, firefox]) {
     await page.locator('#schedule.paused').waitFor();
     assert.equal(await page.isVisible('#feedback'), false);
     await page.setViewportSize({ width: 375, height: 812 });
+    await page.click('#settings-tab');
+    await page.click('#submission-settings summary');
+    await page.locator('#rotate-submission-token').waitFor();
+    await page.uncheck('#token-actions [value="block"]');
+    await page.click('#rotate-submission-token');
+    await page.locator('#submission-secret').waitFor();
+    await page.click('#submission-settings summary');
+    await page.click('#submission-settings summary');
+    await page.locator('#rotate-submission-token').waitFor();
+    assert.equal(await page.isChecked('#token-actions [value="block"]'), false);
+    assert.equal(await page.textContent('#submission-token-value'), '');
+    await page.click('#sessions summary');
+    await page.locator('#browsers').getByText(/This session/).waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'settings overflow');
     for (const tab of ['history', 'rules']) {
       await page.click('#' + tab + '-tab');
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), tab + ' overflows');

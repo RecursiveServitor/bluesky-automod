@@ -951,7 +951,7 @@ async function refreshConnection() {
   $('settings-tab').hidden = false;
   $('connection').hidden = false;
   $('hosted-controls').hidden = false;
-  $('extension').hidden = false;
+  $('sessions').hidden = $('extension').hidden = false;
   $('submission-settings').hidden = false;
   $('connection').textContent = !session.authorized ? 'Automation disconnected' :
     session.muteAuthorized ? 'Blocks and mutes enabled' : 'Blocks enabled';
@@ -964,9 +964,13 @@ async function refreshConnection() {
   $('connection').classList.toggle('connected', session.authorized);
 }
 
-function showSubmissionToken({ configured, token }) {
+const tokenChoices = [...$('token-actions').querySelectorAll('input')];
+function showSubmissionToken({ configured, token, actions }) {
+  for (const box of tokenChoices) box.checked = !actions || actions.includes(box.value);
   tokenConfigured = configured;
-  $('submission-status').textContent = configured ? 'A submission token is configured.' : 'No submission token.';
+  $('submission-status').textContent = configured ?
+    'Current token allows ' + (actions ? actions.map(item => actionName(item)).join(', ') : 'all actions') + '. Rotate to change access.' :
+    'No submission token.';
   $('rotate-submission-token').textContent = configured ? 'Rotate token' : 'Create token';
   $('rotate-submission-token').hidden = false;
   $('revoke-submission-token').hidden = !configured;
@@ -1121,13 +1125,28 @@ function hidePairing() {
 }
 
 async function refreshDevices() {
-  const devices = await api('extension/devices', { action: 'list' });
+  const { browsers, extensions: devices } = await api('sessions');
+  const times = item => 'Created ' + formatTime(item.created * 1000) +
+    (item.lastUsed ? ' · Last used ' + formatTime(item.lastUsed * 1000) : '');
+  $('browsers').replaceChildren(...browsers.map(item => {
+    const row = element('div', undefined, 'button-row');
+    const label = element('div', item.label + (item.current ? ' · This session' : ''));
+    label.append(element('span', times(item), 'detail'),
+      element('span', 'Expires ' + formatTime(item.expires * 1000), 'detail'));
+    row.append(label, button('Sign out', () => task(async () => {
+      const result = await api('sessions', { action: 'revoke', id: item.id });
+      if (result.signedOut) return leaveDashboard();
+      await refreshDevices();
+      notify('Session signed out.');
+    })));
+    return row;
+  }));
   if (!devices.some(item => item.id === pairing && item.expires)) hidePairing();
   $('devices').replaceChildren(...devices.map(item => {
     const row = element('div', undefined, 'button-row');
     const label = element('div', item.label);
     label.append(element('span', (item.scope === 'manage' ? 'Read and moderate' : 'Read only') +
-      (item.expires ? ' · Pending until ' + formatTime(item.expires * 1000) : ' · Paired'), 'detail'));
+      (item.expires ? ' · Pending until ' + formatTime(item.expires * 1000) : ' · Paired'), 'detail'), element('span', times(item), 'detail'));
     row.append(label, button(item.expires ? 'Cancel code' : 'Revoke', () => task(async () => {
       await api('extension/devices', { action: 'revoke', id: item.id });
       await refreshDevices();
@@ -1135,8 +1154,22 @@ async function refreshDevices() {
     })));
     return row;
   }));
-  if (!devices.length) $('devices').textContent = 'No paired browsers.';
+  if (!devices.length) $('devices').textContent = 'No paired extensions.';
 }
+$('manage-devices').addEventListener('click', () => {
+  $('sessions').open = true;
+  $('sessions').scrollIntoView();
+});
+$('sign-out-all').addEventListener('click', () => {
+  if (!confirm('Sign out on every browser and revoke all paired extensions and pairing codes? Automation stays active.')) return;
+  task(async () => {
+    await api('sessions', { action: 'revoke-all' });
+    leaveDashboard();
+  });
+});
+$('sessions').addEventListener('toggle', () => {
+  if ($('sessions').open) task(async () => { await refreshDevices(); notify(''); });
+});
 $('extension').addEventListener('toggle', () => {
   if ($('extension').open) task(async () => { await refreshDevices(); notify(''); });
   else hidePairing();
@@ -1179,7 +1212,9 @@ async function refreshToken() {
 $('submission-settings').addEventListener('toggle', refreshToken);
 $('token-list').addEventListener('change', refreshToken);
 function tokenAction(action) {
-  return api('submission-token', { action, list: $('token-list').value || undefined });
+  const actions = action === 'rotate' ? tokenChoices.filter(box => box.checked).map(box => box.value) : undefined;
+  if (actions?.length === 0) throw new Error('Choose at least one action for the token.');
+  return api('submission-token', { action, actions, list: $('token-list').value || undefined });
 }
 $('rotate-submission-token').addEventListener('click', () => {
   if (tokenConfigured && !confirm('Rotate the token? The current token will stop working immediately.')) return;
@@ -1389,10 +1424,13 @@ $('disconnect').addEventListener('click', () => task(async () => {
   notify(result.revocationConfirmed ? '' : 'Automation disconnected here. Bluesky could not confirm revocation.',
     !result.revocationConfirmed);
 }));
-$('sign-out').addEventListener('click', () => task(async () => {
+function leaveDashboard() {
   try { sessionStorage.removeItem(handoffKey); } catch { /* Storage is optional. */ }
-  await request('/auth/logout', {});
   window.location.assign('/');
+}
+$('sign-out').addEventListener('click', () => task(async () => {
+  await request('/auth/logout', {});
+  leaveDashboard();
 }));
 
 task(async () => {

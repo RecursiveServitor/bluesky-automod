@@ -47,8 +47,9 @@ test('block OAuth permission rejects extra scopes, malformed action lists, and u
 });
 
 const activity = fc.array(fc.oneof(
-  fc.record({ kind: fc.constantFrom('invite', 'uninvite', 'grant', 'withdraw'), did: subject }),
+  fc.record({ kind: fc.constantFrom('invite', 'uninvite', 'grant', 'withdraw', 'revoke-all'), did: subject }),
   fc.record({ kind: fc.constant('browser'), did: subject, slot: fc.nat(4) }),
+  fc.record({ kind: fc.constant('remote'), did: subject, slot: fc.nat(4) }),
   fc.record({ kind: fc.constant('sign-out'), slot: fc.nat(4) }),
   fc.record({ kind: fc.constant('flow'), did: subject, slot: fc.nat(4) }),
   fc.record({ kind: fc.constant('callback'), slot: fc.nat(4) }),
@@ -85,9 +86,12 @@ test('hosted account and session state survive restarts without restoring expire
             invited.add(did);
             break;
           case 'uninvite':
-            store.uninvite(did);
-            invited.delete(did);
-            granted.delete(did);
+          case 'revoke-all':
+            if (kind === 'uninvite') {
+              store.uninvite(did);
+              invited.delete(did);
+              granted.delete(did);
+            } else store.signOutEverywhere(did);
             for (const entry of [...browsers.values(), ...flows.values()]) {
               if (entry.did === did) entry.removed = true;
             }
@@ -103,7 +107,21 @@ test('hosted account and session state survive restarts without restoring expire
             granted.delete(did);
             break;
           case 'browser':
-            if (invited.has(did)) browsers.set(slot, { did, value: store.startBrowser(did), expires: clock + sessionSeconds });
+            if (invited.has(did)) {
+              const value = store.startBrowser(did);
+              const current = store.sessions(did, store.browser(value)).filter(s => s.current);
+              assert.equal(current.length, 1);
+              browsers.set(slot, { did, value, id: current[0].id, expires: clock + sessionSeconds });
+            }
+            break;
+          case 'remote': {
+            const entry = browsers.get(slot);
+            if (entry) {
+              const removed = store.revokeSession(did, entry.id);
+              assert.equal(!!removed, entry.did === did && !entry.removed && clock < entry.expires);
+              if (removed) entry.removed = true;
+            }
+          }
             break;
           case 'sign-out': {
             const entry = browsers.get(slot);

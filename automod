@@ -15,6 +15,10 @@ case "${1:-}" in
     mkdir -p -m 700 -- "$BSKY_AUTOMOD_HOST_DIR"
     exec flock -n -F -E 75 "$BSKY_AUTOMOD_HOST_DIR/host.lock" node "$automod_root/hosted/server.mjs" "$@"
     ;;
+  backup)
+    shift
+    exec node "$automod_root/hosted/backup.mjs" "$@"
+    ;;
   remote)
     shift
     exec node "$automod_root/hosted/remote.mjs" "$@"

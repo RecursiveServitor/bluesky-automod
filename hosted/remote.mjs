@@ -15,7 +15,7 @@ async function draftFrom(path) {
 async function main() {
   const [first, ...rest] = process.argv.slice(2);
   if (!first || first === '--help') {
-    console.log('Usage: ./automod remote invite|uninvite DID\n       ./automod remote DID COMMAND');
+    console.log('Usage: ./automod remote invite|uninvite DID\n       ./automod remote DID COMMAND\n       ./automod remote DID sessions list|revoke ID|revoke-all\n       ./automod remote DID submission-token rotate [LIST] [--actions ACTION,...]\n       ./automod remote keys status|prepare|activate KID|retire KID');
     return;
   }
   const isInvitation = first === 'invite' || first === 'uninvite';

@@ -1,5 +1,5 @@
-import { generateKeyPairSync } from 'node:crypto';
-import { AtprotoHandleResolverNode, JoseKey, NodeOAuthClient } from '@atproto/oauth-client-node';
+import { signingKeys } from './signing.mjs';
+import { AtprotoHandleResolverNode, NodeOAuthClient } from '@atproto/oauth-client-node';
 import { createSafeFetch } from '@atproto-labs/fetch-node';
 import { flowSeconds } from './store.mjs';
 
@@ -54,14 +54,7 @@ function temporaryValues() {
 }
 
 export async function createOAuth(origin, store, networkFetch = globalThis.fetch) {
-  const keys = store.values('client');
-  let jwk = await keys.get('signing-key');
-  if (!jwk) {
-    const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
-    jwk = { ...privateKey.export({ format: 'jwk' }), kid: 'automod-1', alg: 'ES256', key_ops: ['sign'] };
-    await keys.set('signing-key', jwk);
-  }
-  const keyset = [await JoseKey.fromJWK(jwk)];
+  const signing = await signingKeys(store);
   const safeFetch = createSafeFetch({ fetch: networkFetch, responseMaxSize: 4 * 1024 * 1024, allowImplicitRedirect: true });
   const handleResolver = new AtprotoHandleResolverNode({ fetch: networkFetch, safeFetch });
   const grants = store.values('grants');
@@ -80,7 +73,7 @@ export async function createOAuth(origin, store, networkFetch = globalThis.fetch
     }
   }
 
-  function client(stateStore, sessionStore) {
+  function client(stateStore, sessionStore, keyset = signing.all) {
     return new NodeOAuthClient({
       clientMetadata: {
         client_id: origin + '/oauth/client.json',
@@ -119,13 +112,16 @@ export async function createOAuth(origin, store, networkFetch = globalThis.fetch
 
   return {
     metadata: identity.clientMetadata,
-    jwks: identity.jwks,
+    get jwks() { return signing.jwks; },
+    signingKeys: signing.change,
     safeFetch,
     resolvePds,
     async authorize(flow, did, mode) {
-      const oauth = client(flowStore(flow), temporaryValues());
+      const oauth = client(flowStore(flow), temporaryValues(), [signing.all[0]]);
       try {
-        return await oauth.authorize(did, { scope: mode === 'login' ? loginScope : mode === 'moderate' ? moderationScope : blockScope });
+        return await signing.duringExchange(() => oauth.authorize(did, {
+          scope: mode === 'login' ? loginScope : mode === 'moderate' ? moderationScope : blockScope,
+        }));
       } finally {
         await oauth[Symbol.asyncDispose]();
       }
@@ -135,7 +131,7 @@ export async function createOAuth(origin, store, networkFetch = globalThis.fetch
       const staged = temporaryValues();
       const oauth = client(flowStore(flow), staged);
       try {
-        const { session } = await oauth.callback(params);
+        const { session } = await signing.duringExchange(() => oauth.callback(params));
         return { did: session.did, credential: await staged.get(session.did) };
       } finally {
         await oauth[Symbol.asyncDispose]();
@@ -158,7 +154,7 @@ export async function createOAuth(origin, store, networkFetch = globalThis.fetch
       await staged.set(did, credential);
       const oauth = client(temporaryValues(), staged);
       try {
-        await oauth.revoke(did);
+        await signing.duringExchange(() => oauth.revoke(did));
       } finally {
         await oauth[Symbol.asyncDispose]();
       }

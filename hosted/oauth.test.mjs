@@ -16,6 +16,7 @@ test('AT Protocol SDK exchanges a signed-in identity separately from a renewable
   let store = openStore(directory);
   const scopes = [];
   let pushed;
+  const signers = [];
   let refreshes = 0;
   let revocations = 0;
 
@@ -50,6 +51,7 @@ test('AT Protocol SDK exchanges a signed-in identity separately from a renewable
       assert.ok(req.headers.get('dpop'));
       const body = new URLSearchParams(await req.text());
       assert.ok(body.get('client_assertion'));
+      signers.push(JSON.parse(Buffer.from(body.get('client_assertion').split('.')[0], 'base64url')).kid);
       assert.equal(body.get('client_id'), origin + '/oauth/client.json');
       if (url.pathname === '/oauth/par') {
         pushed = body;
@@ -104,7 +106,18 @@ test('AT Protocol SDK exchanges a signed-in identity separately from a renewable
   assert.equal(login.did, did);
   assert.equal(login.credential.tokenSet.scope, loginScope);
   assert.equal(await oauth.hasGrant(did), false);
-  const authorization = await flow('write-enabled', 'grant');
+  const original = oauth.jwks.keys[0].kid;
+  const { prepared } = await oauth.signingKeys(['prepare']);
+  assert.deepEqual(oauth.jwks.keys.map(k => k.kid), [original, prepared]);
+  assert.ok(oauth.jwks.keys.every(k => !k.d));
+  await oauth.authorize('write-enabled', did, 'grant');
+  const staged = await oauth.signingKeys(['activate', prepared]);
+  assert.deepEqual(staged.previous, [{ kid: original, grants: 0, flows: 1 }]);
+  await assert.rejects(oauth.signingKeys(['retire', original]), /still in use/);
+  const authorization = await oauth.callback('write-enabled', new URLSearchParams({
+    state: pushed.get('state'), code: 'test-code', iss: issuer,
+  }));
+  assert.equal(signers.at(-1), original);
   assert.deepEqual(scopes, [loginScope, blockScope]);
   authorization.credential.tokenSet.expires_at = '2020-01-01T00:00:00.000Z';
   await oauth.acceptGrant(did, authorization.credential);
@@ -113,16 +126,26 @@ test('AT Protocol SDK exchanges a signed-in identity separately from a renewable
 
   store = openStore(directory);
   oauth = await createOAuth(origin, store, fetchMock);
-  assert.equal(oauth.jwks.keys[0].x, publicKey);
+  assert.equal(oauth.jwks.keys[1].x, publicKey);
+  const keys = await oauth.signingKeys(['status']);
+  assert.deepEqual(keys.previous, [{ kid: original, grants: 1, flows: 0 }]);
+  await assert.rejects(oauth.signingKeys(['retire', original]), /still in use/);
+  await flow('new-login', 'login');
+  assert.equal(signers.at(-1), prepared);
   const session = await oauth.connect(did, pds);
   const response = await session.fetchHandler(pds + '/xrpc/com.atproto.repo.createRecord', { method: 'POST' });
   assert.equal((await response.json()).cid, 'created');
   assert.equal(refreshes, 1);
+  assert.equal(signers.at(-1), original);
   assert.equal(await oauth.hasGrant(did), true);
 
   const removed = store.takeGrant(did);
   assert.equal(await oauth.hasGrant(did), false);
   await oauth.revokeGrant(did, removed);
   assert.equal(revocations, 1);
+  assert.equal(signers.at(-1), original);
+  await oauth.signingKeys(['retire', original]);
+  await assert.rejects(oauth.signingKeys(['retire', prepared]), /previous/);
+  assert.deepEqual(oauth.jwks.keys.map(k => k.kid), [prepared]);
   assert.equal(await oauth.hasGrant(did), false);
 });

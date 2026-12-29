@@ -1,3 +1,4 @@
+import { actions } from '../actions.mjs';
 import { accountEvents } from './events.mjs';
 import { api, bodyOf, RequestError, responseHeaders, send, serveAsset } from '../dashboard/http.mjs';
 import { runCommand, runStatus } from '../commands.mjs';
@@ -13,6 +14,13 @@ import { extensionArchive } from '../extension/build.mjs';
 
 const browserCookie = '__Host-automod';
 const flowCookie = '__Host-automod-flow';
+
+function browserLabel(agent = '') {
+  const name = /Edg[AiOS]*\//.test(agent) ? 'Edge' : /Firefox|FxiOS/.test(agent) ? 'Firefox' :
+    /Chrome|CriOS/.test(agent) ? 'Chrome' : agent.includes('Safari') ? 'Safari' : 'Browser';
+  const platform = ['Android', 'iPhone', 'iPad', 'Windows', 'Macintosh', 'Linux'].find(os => agent.includes(os));
+  return platform ? name + ' on ' + platform : name;
+}
 
 function cookies(request) {
   return new Map((request.headers.cookie ?? '').split(';').map(part => part.trim().split('=', 2)));
@@ -33,7 +41,12 @@ function validRemoteArgs(args, draft) {
   const [command, argument, input] = args;
   if (command === 'extension') return validDeviceArgs(args);
   const optionalList = args.length === 2 || (args.length === 3 && validListName(input));
-  if (command === 'submission-token') return optionalList && ['status', 'rotate', 'revoke'].includes(argument);
+  if (command === 'submission-token') {
+    if (argument === 'rotate' && args.length >= 4) {
+      return (args.length === 4 || (args.length === 5 && validListName(input))) && args.at(-2) === '--actions';
+    }
+    return optionalList && ['status', 'rotate', 'revoke'].includes(argument);
+  }
   if (command === 'submit') return optionalList && argument === '-' && !!draft;
   if (command === 'lists') return validListArgs(args);
   if (command === 'imports') return validImportArgs(args);
@@ -74,6 +87,27 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
   const background = new Set();
   const workers = new Map();
   let startingLogins = 0;
+  const callbacks = new Set();
+
+  function sessions(did, args, browser) {
+    requireInvite(did);
+    const [, action, id] = args;
+    if (args.length === 2 && action === 'list') {
+      return { browsers: store.sessions(did, browser), extensions: store.extensions(did) };
+    }
+    if (args.length === 3 && action === 'revoke' && typeof id === 'string' && idPattern.test(id)) {
+      const session = store.revokeSession(did, id);
+      if (session) events.revoke(session);
+      return { revoked: !!session || store.revokeExtension(did, id), signedOut: !!session && session.id === browser?.id };
+    }
+    if (args.length === 2 && action === 'revoke-all') {
+      const removed = store.signOutEverywhere(did);
+      for (const flow of callbacks) if (flow.did === did) flow.cancelled = true;
+      events.publish(did);
+      return { ...removed, signedOut: !!browser };
+    }
+    throw new RequestError(400, 'Choose list, revoke with an ID, or revoke-all.');
+  }
 
   async function withAccount(did, work) {
     if (running.has(did)) throw new RequestError(409, 'Another command is running for this account. Try again shortly.');
@@ -121,7 +155,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
     return await oauth.hasMutes?.(did) ? { muteAuthorized: true } : {};
   }
 
-  async function operate(did, args, draft, { signal, submissionRule, started } = {}) {
+  async function operate(did, args, draft, { signal, submissionRule, started, allowedActions } = {}) {
     if (['pause', 'disconnect', 'undo'].includes(args[0]) ||
         (args[0] === 'rules' && ['discard', 'activate'].includes(args[1]))) await stopWorker(did);
     const work = async activity => {
@@ -134,13 +168,21 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
       }
       if (args[0] === 'progress') return [status(did)];
       if (args[0] === 'submission-token') {
-        const list = args[2];
+        const scoped = args.length >= 4;
+        const list = scoped && args.length === 4 ? undefined : args[2];
         if (list !== undefined && (!validListName(list) || !store.accounts.listId(did, list))) {
           throw new RequestError(404, 'Unknown list.');
         }
-        if (args[1] === 'rotate') return [{ configured: true, token: store.rotateSubmissionToken(did, list) }];
+        if (args[1] === 'rotate') {
+          const selected = scoped ? args.at(-1).split(',') : undefined;
+          if (selected && (new Set(selected).size !== selected.length || !selected.every(item => actions.includes(item)))) {
+            throw new RequestError(400, 'Select one or more valid daemon actions.');
+          }
+          const token = store.rotateSubmissionToken(did, list, selected?.length === actions.length ? null : selected);
+          return [{ ...store.tokenStatus(did, list), token }];
+        }
         if (args[1] === 'revoke') store.revokeSubmissionToken(did, list);
-        return [{ configured: store.hasSubmissionToken(did, list) }];
+        return [store.tokenStatus(did, list)];
       }
       if (args[0] === 'submit' && !await oauth.hasGrant(did)) {
         throw new RequestError(403, 'Connect Bluesky block automation first.');
@@ -149,7 +191,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
       let muteGrant;
       try {
         await run(args, {
-          signal, activity, recoverOnTick: false, submissionRule,
+          signal, activity, recoverOnTick: false, submissionRule, allowedActions,
           accounts: store.accounts,
           expectedAccount: did,
           emit: started ? () => {} : row => result.push(row),
@@ -221,11 +263,12 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
     }
   }
 
-  async function finishFlow(requestCookies, browser, params, response) {
+  async function finishFlow(requestCookies, browser, params, response, agent) {
     const value = requestCookies.get(flowCookie);
     const flow = store.claimFlow(value);
     const expiredFlow = cookie(flowCookie, '', 0);
     if (!flow) return redirect(response, '/?auth=failed', [expiredFlow]);
+    callbacks.add(flow);
     try {
       await withAccount(flow.did, async () => {
         requireInvite(flow.did);
@@ -233,6 +276,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           throw new Error('The browser session changed during authorization.');
         }
         const { did, credential } = await oauth.callback(flow.id, params);
+        if (flow.cancelled || (flow.mode !== 'login' && !store.browserActive(browser))) throw new Error('Session revoked.');
         if (did !== flow.did) throw new Error('The OAuth account did not match the invited account.');
         if (flow.mode !== 'login') {
           await oauth.acceptGrant(did, credential, flow.mode);
@@ -248,7 +292,8 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
         } else {
           if (credential?.tokenSet?.scope !== 'atproto') throw new Error('Expected identity-only authorization.');
           await initialize(did);
-          const session = store.startBrowser(did);
+          if (flow.cancelled) throw new Error('Session revoked.');
+          const session = store.startBrowser(did, browserLabel(agent));
           store.endBrowser(requestCookies.get(browserCookie));
           events.revoke(browser);
           redirect(response, '/', [expiredFlow, cookie(browserCookie, session, sessionSeconds)]);
@@ -257,6 +302,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
     } catch {
       redirect(response, '/?auth=failed', [expiredFlow]);
     } finally {
+      callbacks.delete(flow);
       store.endFlow(value);
     }
   }
@@ -292,7 +338,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           const scope = store.submissionScope(value);
           if (!scope) throw new RequestError(401, 'A valid submission token is required.');
           const args = scope.list ? ['submit', '-', scope.list] : ['submit', '-'];
-          return send(response, 200, (await operate(scope.did, args, body))[0]);
+          return send(response, 200, (await operate(scope.did, args, body, { allowedActions: scope.actions }))[0]);
         }
         const clientCookies = cookies(request);
         const browser = store.browser(clientCookies.get(browserCookie));
@@ -306,7 +352,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           }
           if (path === '/oauth/client.json') return send(response, 200, oauth.metadata);
           if (path === '/oauth/jwks.json') return send(response, 200, oauth.jwks);
-          if (path === '/oauth/callback') return await finishFlow(clientCookies, browser, url.searchParams, response);
+          if (path === '/oauth/callback') return await finishFlow(clientCookies, browser, url.searchParams, response, request.headers['user-agent']);
           if (path === '/') return await serveAsset(response, browser ? '/' : '/login.html');
           if (path === '/style.css' || path === '/login.js' || (browser && ['/app.js', '/badges.js', '/badges.css'].includes(path))) {
             return await serveAsset(response, path);
@@ -315,6 +361,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           if (path === '/api/progress' && browser) {
             return send(response, 200, (await operate(browser.did, ['progress']))[0]);
           }
+          if (path === '/api/sessions' && browser) return send(response, 200, sessions(browser.did, ['sessions', 'list'], browser));
           if (path === '/api/session' && browser) {
             return send(response, 200, { hosted: true, authorized: await oauth.hasGrant(browser.did), ...await muteAccess(browser.did) });
           }
@@ -334,7 +381,14 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
             return send(response, 200, await beginLogin(response, body.account, clientCookies.get(flowCookie)));
           }
         }
-        if (!browser) throw new RequestError(401, 'Sign in with Bluesky first.');
+        if (!browser || !store.browserActive(browser)) throw new RequestError(401, 'Sign in with Bluesky first.');
+        if (method === 'POST' && path === '/api/sessions') {
+          const args = ['sessions', body.action];
+          if (body.id !== undefined) args.push(body.id);
+          const result = sessions(browser.did, args, browser);
+          if (result.signedOut) response.setHeader('Set-Cookie', [cookie(browserCookie, '', 0), cookie(flowCookie, '', 0)]);
+          return send(response, 200, result);
+        }
         if (method === 'POST' && path === '/api/apply/start') {
           return send(response, 202, await startApply(browser.did));
         }
@@ -348,6 +402,12 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           if (!['rotate', 'revoke'].includes(body.action)) throw new RequestError(400, 'Choose rotate or revoke.');
           const args = ['submission-token', body.action];
           if (body.list !== undefined) args.push(body.list);
+          if (body.actions !== undefined) {
+            if (body.action !== 'rotate' || !Array.isArray(body.actions) || !body.actions.every(item => actions.includes(item))) {
+              throw new RequestError(400, 'Choose valid actions for this token.');
+            }
+            args.push('--actions', body.actions.join(','));
+          }
           return send(response, 200, (await operate(browser.did, args))[0]);
         }
         if (method === 'POST' && path === '/auth/grant') {
@@ -372,6 +432,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
       }
     },
     async admin({ did, args, draft }) {
+      if (did === 'keys' && Array.isArray(args)) return [await oauth.signingKeys(args)];
       if (typeof did !== 'string' || did.length > 2048 || !didPattern.test(did)) {
         throw new RequestError(400, 'Enter a valid account DID.');
       }
@@ -389,6 +450,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
       if (Array.isArray(args) && args.length === 2 && args[0] === 'apply' && args[1] === '--background') {
         return [await startApply(did)];
       }
+      if (Array.isArray(args) && args[0] === 'sessions') return [sessions(did, args)];
       if (!validRemoteArgs(args, draft)) throw new RequestError(400, 'Unsupported hosted command.');
       if (args[0] === 'extension') {
         requireInvite(did);

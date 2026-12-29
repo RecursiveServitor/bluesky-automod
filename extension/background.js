@@ -1,11 +1,13 @@
-// The optional site permission is the switch. No device credentials or
-// dashboard requests are needed to install buttons or open a private panel.
+// Restrict storage on every worker start, including upgrades with existing devices.
 const api = globalThis.browser ?? chrome;
+const ready = deviceStorage(api.storage.local);
+ready.catch(() => console.warn('Could not secure device storage.'));
 const site = 'https://bsky.app/*';
 const id = 'automod-inline';
 const enabled = () => api.permissions.contains({ origins: [site] });
 
 async function sync() {
+  await ready;
   const active = await enabled();
   const scripts = await api.scripting.getRegisteredContentScripts({ ids: [id] });
   if (!active) {
@@ -41,6 +43,7 @@ api.runtime.onInstalled.addListener(() => schedule());
 api.runtime.onStartup.addListener(() => schedule());
 
 async function openPanel(message, sender) {
+  await ready;
   if (sender.id !== api.runtime.id || !sender.tab || sender.frameId !== 0 ||
       new URL(sender.url).origin !== 'https://bsky.app' || !await enabled()) return false;
   const target = blueskyContext(message.href);

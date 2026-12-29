@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { lstat, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { protectCredentials } from './credentials.mjs';
 import { accountStore, openDatabase } from '../state.mjs';
 
 export const sessionSeconds = 7 * 24 * 60 * 60;
@@ -21,8 +22,17 @@ export async function privateDirectory(path) {
   }
 }
 
-export function openStore(directory) {
+export function openStore(directory, keyFile) {
   const db = openDatabase(join(directory, 'host.sqlite3'));
+  try {
+    return initializeStore(db, directory, keyFile);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+function initializeStore(db, directory, keyFile) {
   const accounts = accountStore(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS invites (did TEXT PRIMARY KEY NOT NULL);
@@ -57,16 +67,36 @@ export function openStore(directory) {
       PRIMARY KEY (space, key)
     );
   `);
+  const { seal, unseal } = protectCredentials(db, directory, keyFile);
   const query = sql => db.prepare(sql);
+  function column(table, name, type) {
+    if (!query('PRAGMA table_info(' + table + ')').all().some(row => row.name === name)) {
+      db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + name + ' ' + type);
+    }
+  }
+  for (const table of ['submission_tokens', 'state_lists']) column(table, 'token_actions', 'TEXT');
+
+  column('extension_devices', 'last_used', 'INTEGER');
+  column('browser_sessions', 'public_id', 'TEXT');
+  column('browser_sessions', 'created', 'INTEGER');
+  column('browser_sessions', 'last_used', 'INTEGER');
+  column('browser_sessions', 'label', 'TEXT');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS browser_public_id ON browser_sessions(public_id)');
+  const upgrade = query("UPDATE browser_sessions SET public_id=?, created=expires-?, label='Browser' WHERE id=?");
+  for (const { id } of query('SELECT id FROM browser_sessions WHERE public_id IS NULL').all()) {
+    upgrade.run(randomUUID(), sessionSeconds, id);
+  }
+
   const statement = {
     admitted: query('SELECT did FROM invites WHERE did = ?'),
     invite: query('INSERT OR IGNORE INTO invites (did) VALUES (?)'),
     uninvite: query('DELETE FROM invites WHERE did = ?'),
     pair: query('INSERT INTO extension_devices (id,did,label,scope,created,code,expires) VALUES (?,?,?,?,?,?,?)'),
-    redeem: query(`UPDATE extension_devices SET token=?, code=NULL, expires=NULL
+    redeem: query(`UPDATE extension_devices SET token=?, code=NULL, expires=NULL,last_used=?
       WHERE code=? AND expires>? RETURNING id,did,scope,label`),
-    devices: query(`SELECT id,label,scope,created,expires FROM extension_devices
+    devices: query(`SELECT id,label,scope,created,expires,last_used AS lastUsed FROM extension_devices
       WHERE did=? AND (expires IS NULL OR expires>?) ORDER BY rowid DESC`),
+    used: query('UPDATE extension_devices SET last_used=? WHERE id=? AND last_used IS NOT ?'),
     device: query('SELECT id,did,scope,label FROM extension_devices WHERE token=?'),
     revoke: query('DELETE FROM extension_devices WHERE did=? AND id=?'),
     remember: query(`INSERT OR IGNORE INTO extension_previews(device,account,preview)
@@ -75,18 +105,25 @@ export function openStore(directory) {
     ownsPreview: query('SELECT 1 FROM extension_previews WHERE device=? AND preview=?'),
     consumed: query('DELETE FROM extension_previews WHERE account=? AND preview=?'),
     pruneDevices: query('DELETE FROM extension_devices WHERE expires<=?'),
-    submissionToken: query('SELECT id FROM submission_tokens WHERE did = ?'),
-    submissionAccount: query(`SELECT t.did FROM submission_tokens t JOIN invites i ON i.did = t.did
+    submissionToken: query('SELECT id,token_actions FROM submission_tokens WHERE did = ?'),
+    submissionAccount: query(`SELECT t.did,t.token_actions FROM submission_tokens t JOIN invites i ON i.did = t.did
       WHERE t.id = ?`),
-    setSubmissionToken: query(`INSERT INTO submission_tokens (did, id) VALUES (?, ?)
-      ON CONFLICT (did) DO UPDATE SET id = excluded.id`),
+    setSubmissionToken: query(`INSERT INTO submission_tokens (did, id, token_actions) VALUES (?, ?, ?)
+      ON CONFLICT (did) DO UPDATE SET id = excluded.id, token_actions=excluded.token_actions`),
     revokeSubmissionToken: query('DELETE FROM submission_tokens WHERE did = ?'),
-    listToken: query('SELECT token FROM state_lists WHERE account = ? AND name = ?'),
-    setListToken: query('UPDATE state_lists SET token = ? WHERE account = ? AND name = ?'),
-    clearListTokens: query('UPDATE state_lists SET token = NULL WHERE account = ?'),
-    lookupList: query(`SELECT l.account AS did, l.name AS list FROM state_lists l JOIN invites i ON i.did = l.account
+    listToken: query('SELECT token,token_actions FROM state_lists WHERE account = ? AND name = ?'),
+    setListToken: query('UPDATE state_lists SET token = ?,token_actions=? WHERE account = ? AND name = ?'),
+    clearListTokens: query('UPDATE state_lists SET token = NULL,token_actions=NULL WHERE account = ?'),
+    lookupList: query(`SELECT l.account AS did, l.name AS list,l.token_actions FROM state_lists l JOIN invites i ON i.did = l.account
       WHERE l.token = ?`),
-    startBrowser: query('INSERT INTO browser_sessions (id, did, expires) VALUES (?, ?, ?)'),
+    startBrowser: query('INSERT INTO browser_sessions (id,did,expires,created,last_used,public_id,label) VALUES (?,?,?,?,?,?,?)'),
+    seen: query('UPDATE browser_sessions SET last_used=? WHERE id=? AND last_used IS NOT ?'),
+    sessions: query(`SELECT public_id AS id,label,created,last_used AS lastUsed,expires,id=? AS current
+      FROM browser_sessions WHERE did=? AND expires>? ORDER BY current DESC, created DESC, rowid DESC`),
+    signOut: query('DELETE FROM browser_sessions WHERE did=? AND public_id=? AND expires>? RETURNING id'),
+    removeDevices: query('DELETE FROM extension_devices WHERE did=?'),
+    clearFlowData: query("DELETE FROM oauth WHERE space IN (SELECT 'flow:'||id FROM flows WHERE did=?)"),
+    cancelBrowserFlows: query('DELETE FROM flows WHERE browser_id=? RETURNING id'),
     browser: query(`SELECT s.id, s.did FROM browser_sessions s JOIN invites i ON i.did = s.did
       WHERE s.id = ? AND s.expires > ?`),
     removeBrowser: query('DELETE FROM browser_sessions WHERE id = ?'),
@@ -101,7 +138,6 @@ export function openStore(directory) {
     set: query(`INSERT INTO oauth (space, key, value, expires) VALUES (?, ?, ?, ?)
       ON CONFLICT (space, key) DO UPDATE SET value = excluded.value, expires = excluded.expires`),
     del: query('DELETE FROM oauth WHERE space = ? AND key = ?'),
-    takeGrant: query("DELETE FROM oauth WHERE space = 'grants' AND key = ? RETURNING value"),
     clear: query('DELETE FROM oauth WHERE space = ?'),
     enabled: query("SELECT i.did FROM invites i JOIN oauth o ON o.space = 'grants' AND o.key = i.did ORDER BY i.did"),
     pruneBrowsers: query('DELETE FROM browser_sessions WHERE expires <= ?'),
@@ -117,9 +153,19 @@ export function openStore(directory) {
     statement.pruneOauth.run(time);
   }
 
+  function tokenStatus(did, list) {
+    const row = list ? statement.listToken.get(did, list) : statement.submissionToken.get(did);
+    const configured = !!(row?.id ?? row?.token);
+    return configured && row.token_actions !== null ?
+      { configured, actions: JSON.parse(row.token_actions) } : { configured };
+  }
+
   function takeGrant(did) {
-    const row = statement.takeGrant.get(did);
-    return row ? JSON.parse(row.value) : undefined;
+    const row = statement.get.get('grants', did, now());
+    if (!row) return;
+    const value = unseal('grants', did, row.value);
+    statement.del.run('grants', did);
+    return value;
   }
 
   return {
@@ -135,11 +181,16 @@ export function openStore(directory) {
     },
     redeemExtension(code) {
       const value = token();
-      const row = statement.redeem.get(tokenId(value), tokenId(code), now());
+      const row = statement.redeem.get(tokenId(value), now(), tokenId(code), now());
       if (row) return { ...row, token: value };
     },
     extensions: did => statement.devices.all(did, now()),
-    extension: value => statement.device.get(tokenId(value)),
+    extension(value) {
+      const row = statement.device.get(tokenId(value));
+      const time = now();
+      if (row) statement.used.run(time, row.id, time);
+      return row;
+    },
     revokeExtension: (did, id) => statement.revoke.run(did, id).changes === 1,
     extensionPreview: (id, preview) => statement.remember.run(id, preview),
     ownsPreview: (id, preview) => !!statement.ownsPreview.get(id, preview),
@@ -151,6 +202,7 @@ export function openStore(directory) {
       try {
         statement.uninvite.run(did);
         statement.removeBrowsers.run(did);
+        statement.clearFlowData.run(did);
         statement.removeFlows.run(did);
         statement.revokeSubmissionToken.run(did);
         statement.clearListTokens.run(did);
@@ -163,27 +215,62 @@ export function openStore(directory) {
       }
     },
     takeGrant,
-    hasSubmissionToken: (did, list) => list ? !!statement.listToken.get(did, list)?.token : !!statement.submissionToken.get(did),
+    tokenStatus,
+    hasSubmissionToken: (did, list) => tokenStatus(did, list).configured,
     submissionAccount: value => statement.submissionAccount.get(tokenId(value))?.did,
     submissionScope(value) {
       const id = tokenId(value);
-      return statement.lookupList.get(id) ?? statement.submissionAccount.get(id);
+      const row = statement.lookupList.get(id) ?? statement.submissionAccount.get(id);
+      if (!row) return;
+      const { token_actions, ...scope } = row;
+      if (token_actions !== null) scope.actions = JSON.parse(token_actions);
+      return scope;
     },
-    rotateSubmissionToken(did, list) {
+    rotateSubmissionToken(did, list, actions = tokenStatus(did, list).actions) {
+      const encoded = actions ? JSON.stringify(actions) : null;
       const value = token();
       if (list) {
-        if (!statement.setListToken.run(tokenId(value), did, list).changes) throw new Error('Unknown list.');
-      } else statement.setSubmissionToken.run(did, tokenId(value));
+        if (!statement.setListToken.run(tokenId(value), encoded, did, list).changes) throw new Error('Unknown list.');
+      } else statement.setSubmissionToken.run(did, tokenId(value), encoded);
       return value;
     },
-    revokeSubmissionToken: (did, list) => list ? statement.setListToken.run(null, did, list) : statement.revokeSubmissionToken.run(did),
+    revokeSubmissionToken: (did, list) => list ? statement.setListToken.run(null, null, did, list) : statement.revokeSubmissionToken.run(did),
     enabled: () => statement.enabled.all().map(row => row.did),
     browserActive: ({ id, did }) => statement.browser.get(id, now())?.did === did,
-    browser: value => statement.browser.get(tokenId(value), now()),
-    startBrowser(did) {
+    browser(value) {
+      const time = now();
+      const session = statement.browser.get(tokenId(value), time);
+      if (session) statement.seen.run(time, session.id, time);
+      return session;
+    },
+    startBrowser(did, label = 'Browser') {
       const value = token();
-      statement.startBrowser.run(tokenId(value), did, now() + sessionSeconds);
+      const time = now();
+      statement.startBrowser.run(tokenId(value), did, time + sessionSeconds, time, time, randomUUID(), label);
       return value;
+    },
+    sessions(did, browser) {
+      return statement.sessions.all(browser?.id ?? null, did, now()).map(row => ({ ...row, current: !!row.current }));
+    },
+    revokeSession(did, id) {
+      const session = statement.signOut.get(did, id, now());
+      if (!session) return;
+      for (const flow of statement.cancelBrowserFlows.all(session.id)) statement.clear.run('flow:' + flow.id);
+      return { id: session.id, did };
+    },
+    signOutEverywhere(did) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        statement.clearFlowData.run(did);
+        statement.removeFlows.run(did);
+        const browsers = statement.removeBrowsers.run(did).changes;
+        const extensions = statement.removeDevices.run(did).changes;
+        db.exec('COMMIT');
+        return { browsers, extensions };
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
     },
     endBrowser: value => statement.removeBrowser.run(tokenId(value)),
     startFlow(did, mode, browserId) {
@@ -201,14 +288,22 @@ export function openStore(directory) {
       statement.clear.run('flow:' + id);
     },
     prune,
+    signingReferences() {
+      const records = query(`SELECT space,key,value FROM oauth
+        WHERE (space='grants' OR space LIKE 'flow:%') AND (expires IS NULL OR expires>?)`);
+      return records.all(now()).map(({ space, key, value }) => ({
+        type: space === 'grants' ? 'grants' : 'flows',
+        kid: unseal(space, key, value).authMethod?.kid,
+      }));
+    },
     values(space, ttl = null) {
       return {
         async get(key) {
           const row = statement.get.get(space, key, now());
-          return row ? JSON.parse(row.value) : undefined;
+          return row ? unseal(space, key, row.value) : undefined;
         },
         async set(key, value) {
-          statement.set.run(space, key, JSON.stringify(value), ttl === null ? null : now() + ttl);
+          statement.set.run(space, key, seal(space, key, value), ttl === null ? null : now() + ttl);
         },
         async del(key) {
           statement.del.run(space, key);

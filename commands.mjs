@@ -68,7 +68,7 @@ export async function runCommand(args, {
   accounts,
   signal,
   activity,
-  submissionRule,
+  submissionRule, allowedActions,
   recoverOnTick = true,
 } = {}) {
   const { values, positionals } = parseArgs({
@@ -103,7 +103,7 @@ export async function runCommand(args, {
       accounts = accountStore(db);
       await migrateAccount(accounts, stateDir, config);
     }
-    const context = { values, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, activity, submissionRule };
+    const context = { values, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, activity, submissionRule, allowedActions };
     if (configPath && (config.lists?.length || accounts.listNames(config.accountDid).length)) {
       const { state, save } = accounts.load(config.accountDid, { includeEntries: false });
       if (!state.activePolicy) {
@@ -147,7 +147,7 @@ function activeConfig(config, state) {
   return state.activePolicy ? readConfig({ ...config, lists: [], ...state.activePolicy }) : config;
 }
 
-async function runAccountCommand({ values, automatic, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, activity, submissionRule }) {
+async function runAccountCommand({ values, automatic, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, activity, submissionRule, allowedActions }) {
   const [command, argument, input] = positionals;
   const did = config.accountDid;
   const page = command === 'history' && argument === 'page'
@@ -326,16 +326,21 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
 
   if (command === 'submit') {
     const body = JSON.parse(argument === '-' && inputText !== undefined ? inputText : await readDraft(argument));
-    const { dids, digest, key: requestKey, action } = readSubmission(body);
+    const { dids, digest, key: requestKey, action: requested } = readSubmission(body);
     const list = input && active.lists?.find(item => item.name === input);
     const scope = input && accounts.listId(did, input);
     if (input && (!list || !scope)) throw new SubmissionError(404, 'Unknown list.');
+    const moderation = requested ?? list?.action ?? 'block';
+    if (allowedActions && !allowedActions.includes(moderation)) {
+      throw new SubmissionError(403, 'This token does not allow the selected moderation action.');
+    }
+    // A restricted daemon cannot create members that inherit a future, disallowed list default.
+    const action = allowedActions ? moderation : requested;
     const key = requestKey && scope ? revisionOf(scope + ':' + requestKey) : requestKey;
     const previous = accounts.submission(did, key);
     if (previous && previous.digest !== digest) {
       throw new SubmissionError(409, 'This requestId was already used for a different set of DIDs.');
     }
-    const moderation = action ?? list?.action ?? 'block';
     if (previous && !previous.receipt && (previous.moderation ?? 'block') !== moderation) {
       throw new SubmissionError(409, 'The list action changed during this submission. Review it before retrying.');
     }

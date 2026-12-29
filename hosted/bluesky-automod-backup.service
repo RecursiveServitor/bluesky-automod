@@ -1,0 +1,21 @@
+[Unit]
+Description=Take and verify an encrypted Bluesky automod database snapshot
+After=bluesky-automod.service
+
+[Service]
+Type=oneshot
+UMask=0077
+RuntimeDirectory=bluesky-automod-backup
+RuntimeDirectoryMode=0700
+Environment=TMPDIR=/run/bluesky-automod-backup
+LoadCredential=backup.key:/etc/bluesky-automod/backup.key
+WorkingDirectory=/opt/bluesky-automod/current
+ExecStart=/usr/bin/node hosted/backup.mjs daily /var/lib/bluesky-automod/hosted/host.sqlite3 /var/backups/bluesky-automod
+ProtectSystem=strict
+ProtectHome=true
+PrivateNetwork=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+ReadWritePaths=/var/backups/bluesky-automod
+InaccessiblePaths=/etc/bluesky-automod

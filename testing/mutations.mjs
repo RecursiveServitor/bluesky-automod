@@ -11,6 +11,14 @@ const recovery = 'testing/recovery.test.mjs';
 const browsers = 'testing/browsers.mjs';
 const moderation = 'testing/moderation.test.mjs';
 const cases = [
+  ['token-action', 'commands.mjs', 'allowedActions && !allowedActions.includes(moderation)', 'false', host, 'daemon permissions apply'],
+  ['pinned-members', 'commands.mjs', 'allowedActions ? moderation : requested', 'requested', host, 'daemon permissions apply'],
+  ['session-owner', 'hosted/store.mjs', 'WHERE did=? AND public_id=? AND expires>? RETURNING id', 'WHERE ? IS NOT NULL AND public_id=? AND expires>? RETURNING id',
+    host, 'session inventory and remote sign-out'],
+  ['credential-binding', 'hosted/credentials.mjs', "'automod.oauth.v1', space, name", "'automod.oauth.v1', space",
+    'hosted/backup.test.mjs', 'legacy migration seals'],
+  ['key-retirement', 'hosted/signing.mjs', 'unknown || key.grants || key.flows', 'unknown || key.flows',
+    'hosted/oauth.test.mjs', 'AT Protocol SDK exchanges'],
   ['single-rule-scope', 'commands.mjs', 'submissions: selected ? [] : submissions()', 'submissions: submissions()',
     moderation, 'scoped approvals exclude saved daemon'],
   ['single-rule-candidates', 'review.mjs', 'rules,\n    lists: (draft.lists', 'rules: draft.rules,\n    lists: (draft.lists',

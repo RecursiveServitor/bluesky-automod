@@ -7,8 +7,20 @@ import * as fc from 'fast-check';
 import { unpack } from './archive.mjs';
 import { check } from './property.mjs';
 import { blueskyContext } from '../extension/context.js';
+import { deviceStorage } from '../extension/storage.js';
 import { extensionArchive } from '../extension/build.mjs';
 import { openStore, flowSeconds } from '../hosted/store.mjs';
+
+test('trusted storage setup never falls back when a supported access restriction fails', async () => {
+  const local = {
+    async setAccessLevel({ accessLevel }) {
+      assert.equal(accessLevel, 'TRUSTED_CONTEXTS');
+      throw new Error('Permission refused');
+    },
+    async get() { assert.fail('Read before access restriction'); },
+  };
+  await assert.rejects(deviceStorage(local), /Permission refused/);
+});
 
 test('popup recognizes only Bluesky targets and drops all query and fragment information', async () => {
   const actors = fc.constantFrom('did:plc:a', 'did:web:example.com', 'alice.example', 'b.bsky.social');
@@ -43,7 +55,9 @@ test('extension packages keep inline controls optional and restrict site access 
       { scripts: ['background.js'] } : { service_worker: 'background.js' });
     for (const file of ['background.js', 'inline.js']) {
       const code = entries.get(file).toString();
-      assert.doesNotMatch(code, /fetch\(|storage\.|automod.example/);
+      assert.doesNotMatch(code, /fetch\(|automod.example/);
+      if (file === 'inline.js') assert.doesNotMatch(code, /storage\.|indexedDB|deviceStorage/);
+      else assert.match(code, /TRUSTED_CONTEXTS/);
       assert.match(code, /function blueskyContext/);
     }
     assert.equal(!!manifest.browser_specific_settings, name === 'firefox');
@@ -51,7 +65,8 @@ test('extension packages keep inline controls optional and restrict site access 
     assert.ok(entries.get('config.js').toString().includes(origin));
     assert.ok(entries.has('badges.js'));
     assert.ok(entries.has('badges.css'));
-    assert.equal(entries.size, 11);
+    assert.ok(entries.has('storage.js'));
+    assert.equal(entries.size, 12);
   }
   for (const invalid of ['http://example.com', 'https://*.example.com', origin + '/extra', 'https://user@example.com']) {
     await assert.rejects(extensionArchive(invalid, 'firefox'));
@@ -93,7 +108,9 @@ test('inline registration follows site permission and accepts only local top-fra
   let granted = false;
   const scripts = [], injections = [], removals = [], panels = [];
   const site = 'https://bsky.app/*';
+  const levels = [];
   const browser = {
+    storage: { local: { async setAccessLevel({ accessLevel }) { levels.push(accessLevel); } } },
     permissions: {
       contains: async ({ origins }) => granted && origins.length === 1 && origins[0] === site,
       onAdded: hook('added'), onRemoved: hook('removed'),
@@ -111,6 +128,7 @@ test('inline registration follows site permission and accepts only local top-fra
   };
   runInNewContext(files.get('background.js').toString(), { browser, URL, URLSearchParams, console });
   await listeners.install();
+  assert.deepEqual(levels, ['TRUSTED_CONTEXTS']);
   assert.equal(scripts.length, 0);
   assert.equal(injections.length, 0);
   const sender = { id: 'device', url: 'https://bsky.app/', frameId: 0, tab: { id: 8 } };
