@@ -72,6 +72,16 @@ main { padding-bottom: 4rem; }
 .rule-list { display: grid; gap: .7rem; }
 .rule-card, .allow-panel, .history-panel, .results { padding: clamp(.85rem, 2vw, 1.3rem); }
 .allow-panel, .history-panel + .history-panel, .results { margin-top: .9rem; }
+#rules-list .rule-card { min-width: 0; padding: 0; }
+#rules-list summary {
+  cursor: pointer; padding: .8rem 1rem; border-radius: inherit;
+  font-weight: 650; overflow-wrap: anywhere;
+}
+#rules-list summary:hover { background: var(--soft); }
+#rules-list summary::marker { color: var(--accent); }
+.rule-info { display: block; margin-left: 1.15rem; color: var(--muted); font-size: .86rem; font-weight: 450; }
+#rules-list .rule-head { border-top: 1px solid var(--line); padding: 1rem 1rem 0; }
+#rules-list .rule-fields { padding: 0 1rem 1rem; }
 .rule-head { align-items: end; }
 .rule-head label { flex: 1; }
 .rule-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem; margin-top: .7rem; }

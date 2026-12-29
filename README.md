@@ -21,6 +21,8 @@ On the hosted dashboard, **Run active rules now** starts a background check. You
 
 You can edit and preview after signing in. **Enable automation** grants permission to create and delete only your individual block records. Signing out ends the browser session. **Disconnect automation** stops scheduled writes and asks Bluesky to revoke the grant.
 
+Saved rules start collapsed. Select a rule heading to edit it, or use **Expand all** and **Collapse all** for multiple rules. Collapsing a rule leaves it included in previews and saves.
+
 Use **From post** to start a rule from a Bluesky post link. Large previews show 25 accounts per page. **Block once** applies to all proposed blocks across the preview. If you enable automation while editing, return in the same tab to recover the unsaved fields. If the saved rules changed during authorization, the dashboard shows the earlier edits separately for comparison.
 
 Rules match explicit accounts or people who liked a specified public post. The editor and CLI rule import accept handles, DIDs, Bluesky post links, and AT post URIs. The allowlist takes priority. Automod reads likes from the public Bluesky AppView without signing in. Cached results can lag.

@@ -115,7 +115,7 @@ for (const engine of [chromium, firefox]) {
     await page.click('#activate');
     await page.getByText('Rules saved and activated.').waitFor();
     await page.reload();
-    await page.locator('.rule-name').waitFor();
+    await page.locator('#rules-list summary').waitFor();
     assert.equal(await page.inputValue('.rule-name'), 'Quiet threads');
     await page.click('#settings-tab');
     await page.click('#extension summary');
@@ -212,6 +212,7 @@ for (const engine of [chromium, firefox]) {
       await page.locator('#tracked').getByText('Tool-owned').nth(1).waitFor();
       assert.equal(await page.locator('progress').getAttribute('value'), '2');
       await page.click('#rules-tab');
+      await page.click('#rules-list summary');
       await page.fill('.rule-name', 'Unsaved change');
       assert.equal(streams.size, 1);
       const before = connections();
@@ -504,8 +505,80 @@ test('authorization cancellation restores only same-account edits and keeps newe
   await page.evaluate(() => sessionStorage.setItem('automod-grant-editor',
     JSON.stringify({ account: 'did:plc:other', policy: { rules: [{ name: 'Other' }] } })));
   await page.reload();
-  await page.locator('.rule-name').waitFor();
+  await page.locator('#rules-list summary').waitFor();
   assert.equal(await page.inputValue('.rule-name'), 'Newer');
   assert.equal(await page.locator('#recovered').isVisible(), false);
   assert.equal(await page.evaluate(() => sessionStorage.getItem('automod-grant-editor')), null);
 });
+
+for (const engine of [chromium, firefox]) {
+  test(engine.name() + ' folds rules without changing previews, validation or saved policy', async t => {
+    const { app, origin } = await host(t);
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 375, height: 812 } });
+    page.setDefaultTimeout(6000);
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    const rules = [
+      { name: 'Quiet threads', list: 'Personal', subjects: [target] },
+      { name: 'Post likes', likesOf: ['at://' + target + '/app.bsky.feed.post/liked'] },
+    ];
+    await page.goto(origin);
+    await page.fill('#account', alice);
+    await page.click('#sign-in');
+    await page.locator('#add-rule').waitFor();
+    await app.admin({ did: alice, args: ['rules', 'activate', '-'], draft: { lists: [{ name: 'Personal' }], rules } });
+    await page.reload();
+    const heads = page.locator('#rules-list summary');
+    const opened = page.locator('#rules-list details[open]');
+    const names = page.locator('.rule-name');
+    await heads.last().waitFor();
+    assert.equal(await opened.count(), 0);
+    assert.deepEqual(await heads.locator('.rule-title').allTextContents(), ['Quiet threads', 'Post likes']);
+    assert.deepEqual(await heads.locator('.rule-info').allTextContents(), ['Personal · 1 account', 'No list · 1 post']);
+    await heads.first().press('Enter');
+    assert.equal(await opened.count(), 1);
+    await heads.first().press('Space');
+    assert.equal(await opened.count(), 0);
+    await page.getByRole('button', { name: 'Expand all' }).click();
+    assert.equal(await opened.count(), 2);
+    assert.equal(await page.textContent('#dirty'), '');
+    await names.last().fill('Quiet threads');
+    await page.locator('.rule-list-name').last().selectOption('Personal');
+    await page.locator('.subjects').last().fill('did:plc:a\ndid:plc:b');
+    await page.getByRole('button', { name: 'Collapse all' }).click();
+    assert.equal(await opened.count(), 0);
+    assert.equal(await heads.last().locator('.rule-info').textContent(), 'Personal · 2 accounts · 1 post');
+    await page.click('#activate');
+    await page.locator('#rule-error').waitFor();
+    assert.equal(await opened.count(), 1);
+    assert.ok(await names.last().evaluate(input => input === document.activeElement));
+    await names.last().fill('Renamed');
+    await heads.last().click();
+    await page.click('#connect');
+    await page.getByText(/unsaved edits were restored/).waitFor();
+    assert.equal(await opened.count(), 0);
+    assert.equal(await heads.last().locator('.rule-title').textContent(), 'Renamed');
+    await page.click('#preview');
+    await page.locator('#once-top').waitFor();
+    assert.match(await page.textContent('#once-top'), /4 accounts/);
+    await heads.first().click();
+    assert.ok(await page.isVisible('#once-top'));
+    await page.click('#activate');
+    await page.getByText('Rules saved and activated.').waitFor();
+    assert.equal(await opened.count(), 1);
+    assert.ok(await names.first().isVisible());
+    const [policy] = await app.admin({ did: alice, args: ['rules', 'show'] });
+    assert.equal(policy.rules[1].name, 'Renamed');
+    assert.deepEqual(policy.rules[1].subjects, ['did:plc:a', 'did:plc:b']);
+    await page.click('#from-post');
+    assert.equal(await opened.count(), 2);
+    assert.ok(await page.locator('.posts').last().evaluate(field => field === document.activeElement));
+    await names.last().fill('Extra'.repeat(35));
+    await page.setViewportSize({ width: 320, height: 720 });
+    await page.getByRole('button', { name: 'Collapse all' }).click();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert.deepEqual(errors, []);
+  });
+}

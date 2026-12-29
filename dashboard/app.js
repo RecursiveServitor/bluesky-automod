@@ -228,7 +228,32 @@ $('release-list').addEventListener('click', () => {
   });
 });
 
-function addRule(rule = {}) {
+function updateRuleSummary(card) {
+  const count = (selector, label) => {
+    const n = lines(card.querySelector(selector).value).length;
+    return n ? n + ' ' + label + (n === 1 ? '' : 's') : '';
+  };
+  card.querySelector('.rule-title').textContent = card.querySelector('.rule-name').value.trim() || 'Unnamed rule';
+  card.querySelector('.rule-info').textContent = [
+    card.querySelector('.rule-list-name').value || 'No list', count('.subjects', 'account'), count('.posts', 'post'),
+  ].filter(Boolean).join(' · ');
+}
+
+function updateFoldButton() {
+  const button = $('toggle-rules');
+  button.hidden = ruleList.childElementCount < 2;
+  const label = ruleList.querySelector('details[open]') ? 'Collapse all' : 'Expand all';
+  if (button.textContent !== label) button.textContent = label;
+}
+
+$('toggle-rules').onclick = () => {
+  const expand = !ruleList.querySelector('details[open]');
+  for (const card of ruleList.children) card.open = expand;
+};
+ruleList.addEventListener('toggle', updateFoldButton, true);
+ruleList.addEventListener('input', event => updateRuleSummary(event.target.closest('.rule-card')));
+
+function addRule(rule = {}, open = true) {
   const card = $('rule-template').content.firstElementChild.cloneNode(true);
   card.querySelector('.rule-name').value = rule.name ?? '';
   choices(card.querySelector('.rule-list-name'), editedLists(), 'No list', rule.list);
@@ -238,6 +263,8 @@ function addRule(rule = {}) {
     card.remove();
     markDirty();
   });
+  updateRuleSummary(card);
+  card.open = open;
   ruleList.append(card);
   return card;
 }
@@ -260,6 +287,7 @@ function markDirty() {
   const dirty = baseline && JSON.stringify(editedRules()) !== JSON.stringify(baseline);
   $('dirty').textContent = dirty ? 'Unsaved changes' : '';
   $('empty-rules').hidden = !!ruleList.childElementCount;
+  updateFoldButton();
   showImpact();
   closeResult();
   $('members').hidden = true;
@@ -272,13 +300,17 @@ function showImpact() {
     '. Saving keeps approvals and skips newly excluded or withdrawn matches.';
 }
 
-function loadRules(policy, restoring = false) {
+function openRules() {
+  return [...ruleList.children].map(card => card.open);
+}
+
+function loadRules(policy, { restoring = false, expanded = [] } = {}) {
   ruleList.replaceChildren();
   if (!restoring) baseline = policy;
   renderLists(policy.lists ?? []);
   $('submission-settings').open = false;
   choices($('token-list'), policy.lists ?? [], 'Unlisted submissions', $('token-list').value);
-  for (const rule of policy.rules) addRule(rule);
+  policy.rules.forEach((rule, i) => addRule(rule, expanded[i] ?? false));
   $('allow').value = policy.allow.join('\n');
   if (!restoring) baseline = editedRules();
   markDirty();
@@ -923,6 +955,7 @@ function validatedRules() {
       names.add(rule.name);
       continue;
     }
+    ruleList.children[i].open = true;
     const field = ruleList.children[i].querySelector('.rule-name');
     const message = rule.name ? 'Choose a unique rule name.' : 'Enter a rule name.';
     const error = element('span', message, 'field-error');
@@ -951,7 +984,7 @@ $('preview').addEventListener('click', () => task(async () => {
   notify('');
 }));
 $('activate').addEventListener('click', () => task(async () => {
-  loadRules(await api('rules/activate', validatedRules()));
+  loadRules(await api('rules/activate', validatedRules()), { expanded: openRules() });
   await refreshHistory();
   notify('Rules saved and activated.');
 }));
@@ -1023,7 +1056,7 @@ function rememberEditor() {
   const members = [...$('list-cards').children].map(card => [card.querySelector('textarea').value, card.open]);
   try {
     sessionStorage.setItem(handoffKey, JSON.stringify({
-      account: history.account, policy, raw, members, allow: $('allow').value, list: $('list-name').value,
+      account: history.account, policy, raw, expanded: openRules(), members, allow: $('allow').value, list: $('list-name').value,
     }));
   } catch {
     throw new Error('This tab could not preserve your edits. Copy them before connecting automation.');
@@ -1043,7 +1076,7 @@ function restoreEditor() {
     $('recovered').open = true;
     return 'Saved rules changed. Review your earlier edits before continuing.';
   }
-  loadRules(saved.policy, true);
+  loadRules(saved.policy, { restoring: true, expanded: saved.expanded });
   [...ruleList.children].forEach((card, index) => {
     ['.rule-name', '.subjects', '.posts'].forEach((s, j) => { card.querySelector(s).value = saved.raw[index][j]; });
   });

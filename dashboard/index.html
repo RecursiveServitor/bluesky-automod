@@ -94,7 +94,10 @@
 
     <section id="rules-view" aria-labelledby="rules-heading">
       <div class="section-head rule-actions">
-        <h2 id="rules-heading">Rules</h2>
+        <div class="button-row">
+          <h2 id="rules-heading">Rules</h2>
+          <button id="toggle-rules" type="button" class="button subtle" aria-controls="rules-list" hidden>Expand all</button>
+        </div>
         <div class="button-row">
           <button id="jump-lists" type="button" class="button subtle">Private lists</button>
           <button id="add-rule" type="button" class="button secondary" data-busy>Add rule</button>
@@ -302,7 +305,8 @@
   </main>
 
   <template id="rule-template">
-    <div class="panel rule-card">
+    <details class="panel rule-card">
+      <summary><span class="rule-title"></span><span class="rule-info"></span></summary>
       <div class="rule-head">
         <label>Rule name <input class="rule-name" type="text" placeholder="Personal exclusions"></label>
         <label>Private list <select class="rule-list-name" data-busy></select></label>
@@ -312,7 +316,7 @@
         <label>Accounts <textarea class="subjects" rows="3" placeholder="One handle or DID per line"></textarea></label>
         <label>Liked these posts <textarea class="posts" rows="3" placeholder="One Bluesky post link per line"></textarea></label>
       </div>
-    </div>
+    </details>
   </template>
 </body>
 </html>
