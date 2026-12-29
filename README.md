@@ -380,7 +380,7 @@ Keep state directories private. Hosted OAuth grants, temporary authorization val
 
 ### State key
 
-Provision a random 32-byte key outside the database directory before starting the host. Point `BSKY_AUTOMOD_KEY_FILE` at that file, or set `LoadCredential=state.key:/etc/bluesky-automod/state.key` on the host service. Keys must be regular files owned by the reading user with no group or other permissions. With systemd, keep the originals root-only. The service reads only its own credential.
+Provision a random 32-byte key outside the database directory before starting the host. Point `BSKY_AUTOMOD_KEY_FILE` at that file, or set `LoadCredential=state.key:/etc/bluesky-automod/state.key` on the host service. Direct key files must be regular files owned by the reading user with no group or other permissions. With systemd, keep the originals root-only. The host also accepts root-owned service credentials delivered under `/run/credentials` with a read-only ACL. The service reads only its own credential.
 
 For a simple local setup without an external key the first start creates `credential.key` in the private hosted directory. Protect it separately when copying the database. Move that exact key to the external location before switching to service credentials. Using an unrelated key will stop startup.
 

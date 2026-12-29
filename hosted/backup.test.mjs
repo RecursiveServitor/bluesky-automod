@@ -38,6 +38,8 @@ test('legacy migration seals all OAuth values and authenticates each record in i
   assert.throws(() => openStore(dir, wrong), /authenticate/);
   await chmod(key, 0o644);
   assert.throws(() => openStore(dir, key), /private/);
+  await chmod(key, 0o440);
+  assert.throws(() => openStore(dir, key), /private/);
   await chmod(key, 0o600);
   const other = openDatabase(db);
   other.exec("UPDATE oauth SET value=(SELECT value FROM oauth WHERE key='bob') WHERE key='alice'");

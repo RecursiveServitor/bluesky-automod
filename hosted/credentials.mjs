@@ -6,8 +6,13 @@ export function readKey(path) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) || stat.size !== 32) {
-      throw new Error('Expected a private 32-byte key file owned by this user.');
+    const privateFile = stat.uid === process.getuid() && !(stat.mode & 0o077);
+    // systemd may retain root ownership and grant the service an ACL. The
+    // ACL mask then appears as group-read even though the group has no access.
+    const systemCredential = (path === credentialFile('state.key') || path === credentialFile('backup.key')) &&
+      path.startsWith('/run/credentials/') && stat.uid === 0 && stat.gid === 0 && (stat.mode & 0o777) === 0o440;
+    if (!stat.isFile() || !(privateFile || systemCredential) || stat.size !== 32) {
+      throw new Error('Expected a private 32-byte key file or a systemd service credential.');
     }
     const key = readFileSync(fd);
     if (key.length !== 32) throw new Error('Incomplete key file.');
