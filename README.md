@@ -23,6 +23,8 @@ You can edit and preview after signing in. **Enable automation** grants permissi
 
 Saved rules start collapsed. Select a rule heading to edit it, or use **Expand all** and **Collapse all** for multiple rules. Collapsing a rule leaves it included in previews and saves.
 
+Search the editor by rule name, list, account or post key. Pasting a Bluesky post link searches by its post key. Select a private list to narrow the results. These filters only change what you see. **Preview** and **Save and activate** still cover the entire editor, including hidden rules. A disabled list is marked beside each affected rule.
+
 Use **From post** to start a rule from a Bluesky post link. Large previews show 25 accounts per page. **Block once** applies to all proposed blocks across the preview. If you enable automation while editing, return in the same tab to recover the unsaved fields. If the saved rules changed during authorization, the dashboard shows the earlier edits separately for comparison.
 
 Rules match explicit accounts or people who liked a specified public post. The editor and CLI rule import accept handles, DIDs, Bluesky post links, and AT post URIs. The allowlist takes priority. Automod reads likes from the public Bluesky AppView without signing in. Cached results can lag.

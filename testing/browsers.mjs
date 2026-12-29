@@ -582,3 +582,79 @@ for (const engine of [chromium, firefox]) {
     assert.deepEqual(errors, []);
   });
 }
+
+for (const engine of [chromium, firefox]) {
+  test(engine.name() + ' filters rule visibility without changing moderation scope', async t => {
+    const { app, origin } = await host(t);
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 375, height: 812 } });
+    page.setDefaultTimeout(6000);
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(origin);
+    await page.fill('#account', alice);
+    await page.click('#sign-in');
+    await page.click('#connect');
+    await page.getByText('Block automation connected', { exact: true }).waitFor();
+    const rules = [
+      { name: 'Thread', list: 'Personal', likesOf: ['at://' + target + '/app.bsky.feed.post/liked'] },
+      { name: 'Quiet', subjects: [target] },
+      { name: 'Archived', list: 'Later', subjects: ['did:plc:archived'] },
+    ];
+    await app.admin({ did: alice, args: ['rules', 'activate', '-'], draft: {
+      lists: [{ name: 'Personal' }, { name: 'Later', enabled: false }], rules,
+    } });
+    await page.reload();
+    await page.locator('#rule-search').waitFor();
+    const visible = page.locator('#rules-list details:not([hidden])');
+    const titles = () => visible.locator('.rule-title').allTextContents();
+    assert.equal(await visible.locator('.disabled-list:visible').count(), 1);
+    await page.click('#jump-lists');
+    await page.locator('#list-cards summary').last().click();
+    await page.locator('#list-cards .enabled').last().check();
+    assert.equal(await visible.locator('.disabled-list:visible').count(), 0);
+    await page.locator('#list-cards .enabled').last().uncheck();
+    await page.click('#back-rules');
+    for (const [q, name] of [['LATER', 'Archived'], ['quiet', 'Quiet'], ['https://bsky.app/profile/handle.test/post/liked?x=1', 'Thread'], ['plc:archived', 'Archived']]) {
+      await page.fill('#rule-search', q);
+      assert.deepEqual(await titles(), [name]);
+    }
+    await page.selectOption('#rule-filter', { label: 'No list' });
+    await page.getByText('No matching rules').waitFor();
+    await page.fill('#rule-search', '');
+    assert.deepEqual(await titles(), ['Quiet']);
+    assert.equal(await page.textContent('#dirty'), '');
+    await page.locator('#scope-note').waitFor();
+    await page.click('#preview');
+    await page.locator('#once-top').waitFor();
+    assert.match(await page.textContent('#once-top'), /2 accounts/);
+    await page.click('#clear-filter');
+    assert.equal(await page.isVisible('#once-top'), true);
+    await page.click('#close-result');
+    await visible.first().locator('summary').click();
+    await page.locator('.rule-name').first().fill('');
+    await page.selectOption('#rule-filter', { label: 'No list' });
+    await page.click('#activate');
+    await page.locator('#rule-error').waitFor();
+    assert.equal(await visible.count(), 3);
+    await page.locator('.rule-name').first().fill('Changed');
+    await page.selectOption('#rule-filter', { label: 'No list' });
+    await page.click('#activate');
+    await page.getByText('Rules saved and activated.').waitFor();
+    const [saved] = await app.admin({ did: alice, args: ['rules', 'show'] });
+    assert.deepEqual(saved.rules.map(r => r.name), ['Changed', 'Quiet', 'Archived']);
+    await page.click('#from-post');
+    assert.equal(await visible.count(), 4);
+    assert.ok(await page.locator('.posts').last().evaluate(field => document.activeElement === field));
+    for (const [width, colorScheme] of [[320, 'dark'], [375, 'light'], [768, 'light'], [1024, 'dark'], [1280, 'light']]) {
+      await page.emulateMedia({ colorScheme });
+      await page.setViewportSize({ width, height: 800 });
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'overflow at ' + width);
+      const side = await page.locator('.side-editor').boundingBox();
+      const main = await page.locator('.rule-editor').boundingBox();
+      assert.equal(side.x >= main.x + main.width, width >= 1024);
+    }
+    assert.deepEqual(errors, []);
+  });
+}

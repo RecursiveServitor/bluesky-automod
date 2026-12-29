@@ -10,13 +10,18 @@
 <body>
   <header class="masthead">
     <div class="topbar frame">
-      <div>
-        <h1>Bluesky automod</h1>
-        <p id="account">Loading account…</p>
+      <div class="brand">
+        <svg class="logo" aria-hidden="true" viewBox="0 0 40 44" fill="none">
+          <path fill="#609aff" d="M20 1 38 8v11c0 11-8 19-18 24C10 38 2 30 2 19V8z"/>
+          <path fill="#3263da" d="M20 1v42C10 38 2 30 2 19V8z"/>
+          <path stroke="white" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" d="m11 21 6 6 12-13"/>
+        </svg>
+        <div><h1>Bluesky automod</h1>
+        <p id="account">Loading account…</p></div>
       </div>
       <div class="run-controls">
         <button id="pause" type="button" class="button quiet" data-busy>Pause automation</button>
-        <button id="apply" type="button" class="button light" data-busy>Run active rules now</button>
+        <button id="apply" type="button" class="button light" data-busy><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16l13-8z"/></svg>Run active rules now</button>
       </div>
     </div>
     <nav class="tabs frame" aria-label="Dashboard">
@@ -28,24 +33,26 @@
   </header>
 
   <main class="frame">
-    <div class="run-strip">
-      <span id="connection" hidden></span>
-      <button id="connect" type="button" class="button secondary" data-busy hidden>Enable automation</button>
-      <span id="schedule">Loading schedule status…</span>
-      <span id="last-run" role="status"></span>
-      <span id="progress-warning" hidden>Live updates unavailable. Retrying…</span>
-      <progress id="run-progress" aria-labelledby="last-run" hidden></progress>
-      <span id="run-error" hidden></span>
-    </div>
-    <div id="feedback" hidden>
-      <p id="notice" role="status" aria-live="polite" hidden></p>
-      <button id="view-batch" class="button subtle" hidden>View batch</button>
-      <button id="dismiss" class="button subtle" aria-label="Dismiss message">×</button>
+    <div class="live-banner">
+      <div class="run-strip">
+        <span id="connection" hidden></span>
+        <button id="connect" type="button" class="button secondary" data-busy hidden>Enable automation</button>
+        <span id="schedule">Loading schedule status…</span>
+        <span id="last-run" role="status"></span>
+        <span id="progress-warning" hidden>Live updates unavailable. Retrying…</span>
+        <progress id="run-progress" aria-labelledby="last-run" hidden></progress>
+        <span id="run-error" hidden></span>
+      </div>
+      <div id="feedback" hidden>
+        <p id="notice" role="status" aria-live="polite" hidden></p>
+        <button id="view-batch" class="button subtle" hidden>View batch</button>
+        <button id="dismiss" class="button subtle" aria-label="Dismiss message">×</button>
+      </div>
     </div>
     <section id="settings-view" aria-labelledby="settings-heading" hidden>
       <h2 id="settings-heading">Settings</h2>
       <div id="hosted-controls" class="hosted-controls" hidden>
-        <strong>Account and automation</strong>
+        <div><strong>Account and automation</strong><p id="account-did"></p></div>
         <div class="button-row">
           <button id="disconnect" type="button" class="button secondary" data-busy hidden>Disconnect automation</button>
           <button id="sign-out" type="button" class="button subtle" data-busy>Sign out</button>
@@ -93,35 +100,63 @@
     </section>
 
     <section id="rules-view" aria-labelledby="rules-heading">
-      <div class="section-head rule-actions">
-        <div class="button-row">
-          <h2 id="rules-heading">Rules</h2>
-          <button id="toggle-rules" type="button" class="button subtle" aria-controls="rules-list" hidden>Expand all</button>
+      <div class="workspace">
+        <div class="rule-editor">
+          <div class="section-head rule-actions">
+            <div class="button-row">
+              <h2 id="rules-heading" tabindex="-1">Rules <span class="count" id="rule-count"></span></h2>
+              <button id="toggle-rules" type="button" class="button subtle" aria-controls="rules-list" hidden>Expand all</button>
+            </div>
+            <div class="button-row">
+              <button id="jump-lists" type="button" class="button subtle">Private lists</button>
+              <button id="add-rule" type="button" class="button secondary" data-busy><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Add rule</button>
+              <button id="from-post" type="button" class="button primary" data-busy><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 15l6-6M7 10l-2 2a5 5 0 0 0 7 7l2-2M10 7l2-2a5 5 0 0 1 7 7l-2 2"/></svg>From post</button>
+            </div>
+          </div>
+          <details class="panel allow-panel" id="recovered" hidden>
+            <summary>Review edits from before authorization</summary>
+            <p>Saved rules changed while you were away. Compare your earlier edits with the current rules below before saving.</p>
+            <label>Earlier edits<textarea readonly rows="8" id="prior-edits"></textarea></label>
+          </details>
+          <p id="empty-rules" class="empty" hidden>Use From post to preview people who liked a Bluesky post, or add a rule for specific accounts.</p>
+          <div id="rule-tools" hidden>
+            <label class="search-box">
+              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M17 17l5 5M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0"/></svg>
+              <input type="search" id="rule-search" aria-label="Search rules by name, list, account or post" autocomplete="off" spellcheck="false" placeholder="Search rules" title="Search names, lists, accounts and post links">
+            </label>
+            <select id="rule-filter" aria-label="Show rules by private list"></select>
+          </div>
+          <div id="rule-results" hidden>
+            <span id="rule-matches" role="status"></span>
+            <button id="clear-filter" type="button" class="button subtle">Clear filters</button>
+          </div>
+          <div id="rules-list" class="rule-list"></div>
         </div>
-        <div class="button-row">
-          <button id="jump-lists" type="button" class="button subtle">Private lists</button>
-          <button id="add-rule" type="button" class="button secondary" data-busy>Add rule</button>
-          <button id="from-post" type="button" class="button primary" data-busy>From post</button>
+        <div class="side-editor">
+          <section class="list-editor panel" aria-labelledby="lists-heading">
+            <div class="section-head">
+              <div>
+                <div class="section-head">
+                  <h2 id="lists-heading" tabindex="-1">Private lists <span id="list-count" class="count"></span></h2>
+                  <button type="button" class="button subtle" id="back-rules">Back to rules</button>
+                </div>
+                <p>Only individual blocks appear on Bluesky. List names and rules stay private.</p>
+              </div>
+            </div>
+            <form class="button-row" id="new-list">
+              <input id="list-name" aria-label="New list name" placeholder="List name" required>
+              <button type="submit" class="button secondary" data-busy>Add list</button>
+            </form>
+            <div id="list-cards" class="rule-list"></div>
+          </section>
+
+          <div class="panel allow-panel">
+            <label for="allow">Allowlist</label>
+            <p id="allow-help">These accounts are excluded from every rule. Enter one handle or DID per line.</p>
+            <textarea id="allow" rows="3" aria-describedby="allow-help" placeholder="@example.bsky.social"></textarea>
+          </div>
         </div>
       </div>
-      <details class="panel allow-panel" id="recovered" hidden>
-        <summary>Review edits from before authorization</summary>
-        <p>Saved rules changed while you were away. Compare your earlier edits with the current rules below before saving.</p>
-        <label>Earlier edits<textarea readonly rows="8" id="prior-edits"></textarea></label>
-      </details>
-      <p id="empty-rules" class="empty" hidden>Use From post to preview people who liked a Bluesky post, or add a rule for specific accounts.</p>
-      <div id="rules-list" class="rule-list"></div>
-      <div class="section-head">
-        <div>
-          <h2 id="lists-heading" tabindex="-1">Private lists</h2>
-          <p>Group rules, accounts and daemon submissions. Only individual blocks appear on Bluesky.</p>
-        </div>
-      </div>
-      <form class="button-row" id="new-list">
-        <input id="list-name" aria-label="New list name" placeholder="List name" required>
-        <button type="submit" class="button secondary" data-busy>Add list</button>
-      </form>
-      <div id="list-cards" class="rule-list"></div>
       <section id="members" class="panel history-panel" tabindex="-1" hidden>
         <div class="section-head">
           <div><h3 id="member-title"></h3><p id="member-summary"></p></div>
@@ -135,14 +170,8 @@
         </div>
         <button id="release-list" type="button" class="button secondary" data-busy>Release exclusive blocks</button>
       </section>
-
-      <div class="panel allow-panel">
-        <label for="allow">Allowlist</label>
-        <p id="allow-help">These accounts are excluded from every rule. Enter one handle or DID per line.</p>
-        <textarea id="allow" rows="3" aria-describedby="allow-help" placeholder="@example.bsky.social"></textarea>
-      </div>
       <div class="editor-footer">
-        <div><span id="dirty" role="status"></span>
+        <div><span id="dirty" role="status"></span><span id="scope-note" hidden>Preview and save include all rules.</span>
           <p id="batch-impact" hidden></p>
         </div>
         <div class="button-row">
@@ -306,16 +335,16 @@
 
   <template id="rule-template">
     <details class="panel rule-card">
-      <summary><span class="rule-title"></span><span class="rule-info"></span></summary>
+      <summary><span class="rule-title"></span><span class="rule-meta"><span class="rule-info"></span><span class="disabled-list" hidden>List disabled</span></span></summary>
       <div class="rule-head">
         <label>Rule name <input class="rule-name" type="text" placeholder="Personal exclusions"></label>
         <label>Private list <select class="rule-list-name" data-busy></select></label>
-        <button type="button" class="button subtle remove-rule" data-busy>Remove rule</button>
       </div>
       <div class="rule-fields">
         <label>Accounts <textarea class="subjects" rows="3" placeholder="One handle or DID per line"></textarea></label>
-        <label>Liked these posts <textarea class="posts" rows="3" placeholder="One Bluesky post link per line"></textarea></label>
+        <label>People who liked these posts <textarea class="posts" rows="3" placeholder="One Bluesky post link per line"></textarea></label>
       </div>
+      <button type="button" class="button subtle remove-rule" data-busy>Remove rule</button>
     </details>
   </template>
 </body>

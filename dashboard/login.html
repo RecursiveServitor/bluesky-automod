@@ -9,12 +9,16 @@
 </head>
 <body>
   <header class="masthead">
-    <div class="topbar frame"><h1>Bluesky automod</h1></div>
+    <div class="topbar frame"><div class="brand"><svg class="logo" aria-hidden="true" viewBox="0 0 40 44" fill="none">
+          <path fill="#609aff" d="M20 1 38 8v11c0 11-8 19-18 24C10 38 2 30 2 19V8z"/>
+          <path fill="#3263da" d="M20 1v42C10 38 2 30 2 19V8z"/>
+          <path stroke="white" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" d="m11 21 6 6 12-13"/>
+        </svg><h1>Bluesky automod</h1></div></div>
   </header>
   <main class="frame login-frame">
     <section class="panel login-panel" aria-labelledby="heading">
       <h2 id="heading">Sign in</h2>
-      <p>This dashboard is invite-only. Sign in with the Bluesky account you were invited with.</p>
+      <p>Use the Bluesky account invited to this private dashboard.</p>
       <form id="login">
         <label for="account">Bluesky handle or DID</label>
         <input id="account" name="account" type="text" autocomplete="username" autocapitalize="off"

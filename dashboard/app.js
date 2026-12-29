@@ -116,7 +116,11 @@ function renderLists(lists, open) {
     card.open = list.name === open;
     const title = element('summary');
     const enabled = checkbox('Enable automation', 'enabled', list.enabled);
-    const update = () => { title.textContent = list.name + (enabled.firstChild.checked ? ' · Enabled' : ' · Disabled'); };
+    const update = () => {
+      const active = enabled.firstChild.checked;
+      card.classList.toggle('inactive', !active);
+      title.replaceChildren(element('span', list.name), element('span', active ? 'Enabled' : 'Disabled', 'list-state'));
+    };
     enabled.addEventListener('change', update);
     update();
     const manual = element('label', 'Manual members');
@@ -160,6 +164,16 @@ function renderLists(lists, open) {
     return card;
   }));
   for (const select of ruleList.querySelectorAll('.rule-list-name')) choices(select, lists, 'No list', select.value);
+  $('list-count').textContent = lists.length;
+  const filter = $('rule-filter');
+  const current = filter.value;
+  // List names cannot start with a dash, so '-' represents unassigned rules.
+  filter.replaceChildren(new Option('All lists', ''), new Option('No list', '-'),
+    ...lists.map(list => new Option(list.name, list.name)));
+  filter.hidden = !lists.length;
+  filter.value = lists.length && (current === '-' || lists.some(list => list.name === current)) ? current : '';
+  updateListStates();
+  filterRules();
 }
 
 async function inspectMembers(name) {
@@ -228,7 +242,21 @@ $('release-list').addEventListener('click', () => {
   });
 });
 
+let disabledLists = new Set();
+function updateListStates() {
+  disabledLists = new Set(editedLists().filter(list => !list.enabled).map(list => list.name));
+  for (const card of ruleList.children) updateListBadge(card);
+}
+$('list-cards').addEventListener('change', event => {
+  if (event.target.matches('.enabled')) updateListStates();
+});
+
+function updateListBadge(card) {
+  card.querySelector('.disabled-list').hidden = !disabledLists.has(card.querySelector('.rule-list-name').value);
+}
+
 function updateRuleSummary(card) {
+  updateListBadge(card);
   const count = (selector, label) => {
     const n = lines(card.querySelector(selector).value).length;
     return n ? n + ' ' + label + (n === 1 ? '' : 's') : '';
@@ -239,33 +267,75 @@ function updateRuleSummary(card) {
   ].filter(Boolean).join(' · ');
 }
 
+// Filters change visibility only. Preview, save and validation always use the full editor.
+function filterRules() {
+  const search = $('rule-search').value.trim().toLowerCase();
+  // Saved posts use AT URIs. A pasted web link can use a handle instead of the DID.
+  const key = search.match(/^https:\/\/bsky\.app\/profile\/[^/]+\/post\/([^/?#]+)/)?.[1];
+  const list = $('rule-filter').value;
+  const filtering = !!(search || list);
+  let visible = 0;
+  for (const card of ruleList.children) {
+    const assigned = card.querySelector('.rule-list-name').value;
+    const matchesList = !list || (list === '-' ? !assigned : assigned === list);
+    const matchesText = !search || [...card.querySelectorAll('input,textarea,select')]
+      .some(field => field.value.toLowerCase().includes(search));
+    const matchesPost = key && lines(card.querySelector('.posts').value)
+      .some(post => post.toLowerCase().split(/[?#]/)[0].replace(/\/$/, '').endsWith('/' + key));
+    card.hidden = !matchesList || !(matchesText || matchesPost);
+    if (!card.hidden) visible++;
+  }
+  const total = ruleList.childElementCount;
+  $('rule-count').textContent = total;
+  $('rule-tools').hidden = !total && !filtering;
+  $('rule-results').hidden = $('scope-note').hidden = !filtering;
+  $('rule-matches').textContent = visible ? visible + ' of ' + total + (total === 1 ? ' rule' : ' rules') : 'No matching rules';
+  updateFoldButton();
+}
+
+function clearFilters() {
+  $('rule-search').value = $('rule-filter').value = '';
+  filterRules();
+}
+
+$('rule-search').oninput = filterRules;
+$('rule-filter').onchange = filterRules;
+$('clear-filter').onclick = () => {
+  clearFilters();
+  ($('rule-tools').hidden ? $('add-rule') : $('rule-search')).focus();
+};
+
 function updateFoldButton() {
   const button = $('toggle-rules');
-  button.hidden = ruleList.childElementCount < 2;
-  const label = ruleList.querySelector('details[open]') ? 'Collapse all' : 'Expand all';
+  button.hidden = !ruleList.querySelector('details:not([hidden]) ~ details:not([hidden])');
+  const label = ruleList.querySelector('details[open]:not([hidden])') ? 'Collapse all' : 'Expand all';
   if (button.textContent !== label) button.textContent = label;
 }
 
 $('toggle-rules').onclick = () => {
-  const expand = !ruleList.querySelector('details[open]');
-  for (const card of ruleList.children) card.open = expand;
+  const expand = !ruleList.querySelector('details[open]:not([hidden])');
+  for (const card of ruleList.children) if (!card.hidden) card.open = expand;
 };
 ruleList.addEventListener('toggle', updateFoldButton, true);
 ruleList.addEventListener('input', event => updateRuleSummary(event.target.closest('.rule-card')));
 
-function addRule(rule = {}, open = true) {
+function addRule(rule = {}, { open = true, postFirst = !!rule.likesOf?.length } = {}) {
   const card = $('rule-template').content.firstElementChild.cloneNode(true);
   card.querySelector('.rule-name').value = rule.name ?? '';
   choices(card.querySelector('.rule-list-name'), editedLists(), 'No list', rule.list);
   card.querySelector('.subjects').value = (rule.subjects ?? []).join('\n');
   card.querySelector('.posts').value = (rule.likesOf ?? []).join('\n');
+  if (postFirst) card.querySelector('.rule-fields').prepend(card.querySelector('.posts').parentElement);
   card.querySelector('.remove-rule').addEventListener('click', () => {
     card.remove();
+    filterRules();
     markDirty();
   });
   updateRuleSummary(card);
   card.open = open;
   ruleList.append(card);
+  $('rule-count').textContent = ruleList.childElementCount;
+  $('rule-tools').hidden = false;
   return card;
 }
 
@@ -310,7 +380,8 @@ function loadRules(policy, { restoring = false, expanded = [] } = {}) {
   renderLists(policy.lists ?? []);
   $('submission-settings').open = false;
   choices($('token-list'), policy.lists ?? [], 'Unlisted submissions', $('token-list').value);
-  policy.rules.forEach((rule, i) => addRule(rule, expanded[i] ?? false));
+  policy.rules.forEach((rule, i) => addRule(rule, { open: expanded[i] ?? false }));
+  filterRules();
   $('allow').value = policy.allow.join('\n');
   if (!restoring) baseline = editedRules();
   markDirty();
@@ -337,14 +408,14 @@ function scheduleProfiles() {
   clearTimeout(profileTimer);
   profileTimer = setTimeout(async () => {
     if (busy) return;
-    const links = [...document.querySelectorAll('a[data-did]')].filter(link => !link.closest('[hidden]'));
+    const links = [...document.querySelectorAll('a[data-did], #account[data-did]')].filter(link => !link.closest('[hidden]'));
     const remaining = [...new Set(links.map(link => link.dataset.did))].filter(did => !handles.has(did));
     if (!remaining.length) return;
     const dids = remaining.slice(0, 25);
     try {
       const profiles = await api('profiles', { dids });
       for (const did of dids) handles.set(did, profiles[did] ?? null);
-      for (const link of document.querySelectorAll('a[data-did]')) {
+      for (const link of document.querySelectorAll('a[data-did], #account[data-did]')) {
         const handle = handles.get(link.dataset.did);
         if (handle) link.textContent = '@' + handle;
       }
@@ -480,7 +551,8 @@ function showBatches(batches) {
 function showProgress({ paused, lastRun }) {
   latestRun = lastRun;
   $('schedule').textContent = paused ? 'Automation paused' : 'Automation unpaused';
-  $('schedule').hidden = hosted && !$('connect').hidden && !paused;
+  $('schedule').hidden = hosted && !paused;
+  $('schedule').classList.toggle('paused', paused);
   $('pause').textContent = paused ? 'Unpause automation' : 'Pause automation';
   const running = lastRun?.status === 'running';
   $('apply').disabled = busy || running;
@@ -626,7 +698,9 @@ function showHistory(data, before) {
     data.lastRun = latestStatus.lastRun;
   }
   history = data;
-  $('account').textContent = data.account;
+  $('account').dataset.did = data.account;
+  $('account').textContent = handles.get(data.account) ? '@' + handles.get(data.account) : data.account;
+  $('account-did').textContent = data.account;
   showProgress(data);
   showBatches(data.interruptedBatches);
 
@@ -750,7 +824,8 @@ async function refreshConnection() {
   $('connection').textContent = session.authorized ? 'Block automation connected' : 'Block automation disconnected';
   $('connect').hidden = session.authorized;
   $('disconnect').hidden = !session.authorized;
-  $('schedule').hidden = !session.authorized && !history?.paused;
+  $('schedule').hidden = !history?.paused;
+  $('connection').classList.toggle('connected', session.authorized);
 }
 
 function showSubmissionToken({ configured, token }) {
@@ -843,12 +918,19 @@ $('jump-lists').onclick = () => {
   $('list-name').focus();
   $('lists-heading').scrollIntoView({ block: 'start' });
 };
+$('back-rules').onclick = () => {
+  $('rules-heading').focus();
+  $('rules-heading').scrollIntoView({ block: 'start' });
+};
 $('from-post').onclick = () => {
+  clearFilters();
   const names = new Set(editedRules().rules.map(rule => rule.name));
   let n = 1;
   while (names.has('Post likes ' + n)) n++;
-  const card = addRule({ name: 'Post likes ' + n });
-  card.querySelector('.posts').focus();
+  const card = addRule({ name: 'Post likes ' + n }, { postFirst: true });
+  const posts = card.querySelector('.posts');
+  posts.focus();
+  posts.scrollIntoView({ block: 'center' });
   markDirty();
 };
 
@@ -955,6 +1037,7 @@ function validatedRules() {
       names.add(rule.name);
       continue;
     }
+    if (ruleList.children[i].hidden) clearFilters();
     ruleList.children[i].open = true;
     const field = ruleList.children[i].querySelector('.rule-name');
     const message = rule.name ? 'Choose a unique rule name.' : 'Enter a rule name.';
@@ -971,11 +1054,14 @@ function validatedRules() {
 }
 $('rules-view').addEventListener('input', event => {
   if (event.target.matches('.rule-name')) clearRuleError();
-  if (event.target.id !== 'list-name') markDirty();
+  if (event.target.id !== 'list-name' && !event.target.closest('#rule-tools')) markDirty();
 });
 $('close-result').addEventListener('click', closeResult);
 $('add-rule').addEventListener('click', () => {
-  addRule().querySelector('.rule-name').focus();
+  clearFilters();
+  const card = addRule();
+  card.querySelector('.rule-name').focus();
+  card.scrollIntoView({ block: 'center' });
   markDirty();
 });
 $('preview').addEventListener('click', () => task(async () => {
