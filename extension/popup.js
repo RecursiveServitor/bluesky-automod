@@ -4,7 +4,7 @@ import { blueskyContext } from './context.js';
 const api = globalThis.browser ?? chrome;
 const $ = id => document.getElementById(id);
 const panel = $('context');
-let device, context, status, busy;
+let device, context, status, busy, trigger;
 const launch = new URLSearchParams(location.hash.slice(1));
 let previewOnOpen = launch.get('preview') === '1';
 
@@ -69,7 +69,10 @@ async function task(work) {
 function button(label, work, primary = false) {
   const control = node('button', label, primary ? 'primary' : '');
   control.type = 'button';
-  control.onclick = () => task(work);
+  control.onclick = () => {
+    trigger = control;
+    task(work);
+  };
   return control;
 }
 
@@ -80,22 +83,28 @@ function row(...children) {
 }
 
 function ask(message, label, work) {
+  const confirm = $('confirm');
+  $('acting').textContent = 'Acting as ' + device.did;
+  const source = $('source-post');
+  source.hidden = context?.type !== 'post' || label === 'Unpair';
+  if (!source.hidden) source.href = 'https://bsky.app/profile/' + encodeURIComponent(context.actor) + '/post/' + encodeURIComponent(context.key);
   $('question').textContent = message;
   $('yes').textContent = label;
   $('yes').onclick = () => {
     closeQuestion();
     task(work);
   };
-  $('confirm').hidden = false;
-  panel.inert = $('status').inert = true;
-  $('confirm').scrollIntoView({ block: 'nearest' });
-  setTimeout(() => { if (!$('confirm').hidden) $('no').focus(); }, 0);
+  confirm.showModal();
+  setTimeout(() => { if (confirm.open) $('no').focus(); }, 0);
 }
 
 function closeQuestion() {
-  $('confirm').hidden = true;
-  panel.inert = $('status').inert = false;
+  $('confirm').close();
 }
+$('confirm').onclose = () => {
+  if (trigger?.isConnected) trigger.focus();
+  trigger = undefined;
+};
 $('no').onclick = closeQuestion;
 
 function dashboard(view, params = {}) {
@@ -106,6 +115,7 @@ function dashboard(view, params = {}) {
 async function forget() {
   await api.storage.local.remove('device');
   device = undefined;
+  $('owner').textContent = '';
   closeQuestion();
   panel.replaceChildren();
   $('status').replaceChildren();
@@ -123,6 +133,11 @@ async function request(path, body) {
   if (response.status === 401 && path === 'command') await forget();
   if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('Dashboard unavailable. Try again later.');
   const result = await response.json();
+  if ([400, 409, 422].includes(response.status) && ['candidates', 'queue'].includes(body.action) &&
+      /preview/i.test(result.error)) {
+    await refresh();
+    throw new Error('That preview is no longer available. Select Preview likers to review this post again.');
+  }
   if (!response.ok) throw new Error(result.error || 'Request failed.');
   return result;
 }
@@ -138,11 +153,14 @@ $('pair').onsubmit = event => {
     await refresh();
   });
 };
-$('disconnect').onclick = () => ask('Revoke access for this browser?', 'Unpair', async () => {
-  await command('disconnect');
-  await forget();
-  notice('Browser unpaired.');
-});
+$('disconnect').onclick = () => {
+  trigger = $('disconnect');
+  ask('Revoke access for this browser?', 'Unpair', async () => {
+    await command('disconnect');
+    await forget();
+    notice('Browser unpaired.');
+  });
+};
 
 function showStatus() {
   const bar = $('status');
@@ -162,8 +180,12 @@ function showStatus() {
 function save(label, action, data) {
   return button(label, () => {
     const input = data();
-    const warning = status.pending ? ' Saving cancels unfinished batches, as in the dashboard.' : '';
-    ask(label + '? This updates active rules.' + warning, 'Save and activate', async () => {
+    const destination = input.list ? ' in “' + input.list + '”' : '';
+    const description = action === 'watch' ? 'Create “' + input.name + '”' + destination +
+      ' for likes on ' + context.actor + ' / ' + input.key :
+      action === 'allow' ? 'Allowlist ' + input.actor : 'Include ' + input.actor + destination;
+    const warning = status.pending ? ' Pending batches keep their approvals and skip withdrawn matches.' : '';
+    ask(description + '? This updates active rules.' + warning, 'Save and activate', async () => {
       const result = await command(action, input);
       await refresh();
       notice(result.changed ? 'Saved. Changes apply on the next active check.' : 'Already saved.');
@@ -208,14 +230,14 @@ async function profile() {
   if (status.scope !== 'manage' || actor === device.did) return;
   const actions = row();
   function action(label, name, question) {
-    actions.append(button(label, () => ask(question, label, async () => {
+    actions.append(button(label, () => ask(actor + ' · ' + question, label, async () => {
       const result = await command(name, { actor });
       await refresh();
       notice(name !== 'block' ? 'Account checked. Status updated.' : result.created ? 'Blocked.' :
         result.held ? 'On hold.' : result.excluded ? 'Excluded.' : 'Already blocked.');
     }), true));
   }
-  if (!entry && !allowed && status.authorized && !status.paused) action('Block', 'block', 'Create a public individual block for ' + actor + '?');
+  if (!entry && !allowed && status.authorized && !status.paused) action('Block', 'block', 'Create a public individual block?');
   if (status.authorized && (['owned', 'creating'].includes(entry?.kind) || entry?.deleteMode === 'release')) {
     action('Release', 'release', 'Release this owned block and put the account on hold?');
   }
@@ -241,7 +263,7 @@ async function post() {
 
   async function preview() {
     const report = await command('preview', { actor: context.actor, key: context.key });
-    panel.replaceChildren(node('h1', report.creates + ' proposed blocks'), node('small', report.total + ' matching accounts'));
+    panel.replaceChildren(node('h1', report.creates + (report.creates === 1 ? ' proposed block' : ' proposed blocks')), node('small', report.total + (report.total === 1 ? ' matching account' : ' matching accounts')));
     panel.append(node('small', context.actor + ' · ' + context.key));
     if (report.creates) {
       const details = node('details');
@@ -261,7 +283,8 @@ async function post() {
       details.append(pager, list);
       panel.append(details);
       if (status.authorized) panel.append(row(button('Block once', () => ask(
-        'Queue ' + report.creates + ' public blocks?' + (status.paused ? ' Automation is paused.' : ''), 'Queue batch', async () => {
+        'Queue ' + report.creates + (report.creates === 1 ? ' public block' : ' public blocks') +
+          ' for likes on ' + context.actor + ' / ' + context.key + '?' + (status.paused ? ' Automation is paused.' : ''), 'Queue batch', async () => {
           await command('queue', { id: report.previewId });
           await refresh();
           notice('Queued. Follow progress in Block history.');
@@ -299,7 +322,7 @@ async function moderationList() {
 async function refresh() {
   $('pair').hidden = true;
   $('connected').hidden = $('device').hidden = false;
-  $('owner').textContent = device.did;
+  $('owner').textContent = 'Acting as ' + device.did;
   $('access').textContent = device.label + ' · ' + (device.scope === 'manage' ? 'Moderation' : 'Read only');
   panel.replaceChildren();
   status = await command('status');

@@ -38,19 +38,32 @@ async function request(path, body) {
 
 const api = (path, body) => request('/api/' + path, body);
 
-function notify(message, error = false) {
+function notify(message, error = false, batch = false) {
+  $('feedback').hidden = !message;
+  $('feedback').classList.toggle('error', error);
+  $('view-batch').hidden = !batch;
   const notice = $('notice');
   notice.classList.toggle('error', error);
   notice.textContent = message;
   notice.hidden = !message;
 }
 
+$('dismiss').onclick = () => notify('');
+$('view-batch').onclick = () => {
+  showTab('history');
+  const element = $('batches').hidden ? $('history-heading') : $('batches');
+  element.tabIndex = -1;
+  element.focus();
+  element.scrollIntoView({ block: 'start' });
+  notify('');
+};
+
 async function task(work, message = 'Working…') {
   if (busy) return;
   busy = true;
   notify(message);
   const buttons = [...document.querySelectorAll('[data-busy]')];
-  const fields = [...document.querySelectorAll('textarea, input')];
+  const fields = [...document.querySelectorAll('textarea:not([readonly]), input:not([readonly])')];
   for (const button of buttons) button.disabled = true;
   for (const field of fields) field.readOnly = true;
   try {
@@ -246,20 +259,28 @@ function editedRules() {
 function markDirty() {
   const dirty = baseline && JSON.stringify(editedRules()) !== JSON.stringify(baseline);
   $('dirty').textContent = dirty ? 'Unsaved changes' : '';
+  $('empty-rules').hidden = !!ruleList.childElementCount;
+  showImpact();
   closeResult();
   $('members').hidden = true;
 }
 
-function loadRules(policy) {
+function showImpact() {
+  const count = history?.interruptedBatches.length ?? 0;
+  $('batch-impact').hidden = !count || !$('dirty').textContent;
+  $('batch-impact').textContent = count + ' pending ' + (count === 1 ? 'batch' : 'batches') +
+    '. Saving keeps approvals and skips newly excluded or withdrawn matches.';
+}
+
+function loadRules(policy, restoring = false) {
   ruleList.replaceChildren();
-  baseline = policy;
+  if (!restoring) baseline = policy;
   renderLists(policy.lists ?? []);
   $('submission-settings').open = false;
   choices($('token-list'), policy.lists ?? [], 'Unlisted submissions', $('token-list').value);
   for (const rule of policy.rules) addRule(rule);
   $('allow').value = policy.allow.join('\n');
-  baseline = editedRules();
-  baseline.revision = policy.revision;
+  if (!restoring) baseline = editedRules();
   markDirty();
 }
 
@@ -382,7 +403,9 @@ function showPager(container, { page, pages, total, start, end }, go) {
 }
 
 function showBatches(batches) {
-  $('batch-count').textContent = batches.length ? ' · ' + batches.length + ' pending' : '';
+  showImpact();
+  $('batch-count').textContent = batches.length ? ' (' + batches.length + ')' : '';
+  $('history-tab').setAttribute('aria-label', 'Block history' + (batches.length ? ', ' + batches.length + ' pending' : ''));
   $('batches').hidden = !batches.length;
   const expanded = new Set([...$('batch-list').querySelectorAll('details[open]')].map(card => card.dataset.id));
   $('batch-list').replaceChildren(...batches.map(({ previewId, runId, startedAt, candidates, remaining, retryAt, suspended, error }) => {
@@ -425,6 +448,7 @@ function showBatches(batches) {
 function showProgress({ paused, lastRun }) {
   latestRun = lastRun;
   $('schedule').textContent = paused ? 'Automation paused' : 'Automation unpaused';
+  $('schedule').hidden = hosted && !$('connect').hidden && !paused;
   $('pause').textContent = paused ? 'Unpause automation' : 'Pause automation';
   const running = lastRun?.status === 'running';
   $('apply').disabled = busy || running;
@@ -482,8 +506,10 @@ function connectProgress() {
     latestStatus = status;
     showProgress(status);
     if (history.paused !== status.paused) {
+      const restoreFocus = rememberHistoryFocus();
       history.paused = status.paused;
       showBatches(history.interruptedBatches);
+      restoreFocus();
     }
     // Keep the editor intact. Only fetch detailed rows on a boundary or
     // when the user can see the history changing.
@@ -530,7 +556,7 @@ async function updateHistory() {
       scheduleProfiles();
       if (previous.interruptedBatches.length && !next.interruptedBatches.length &&
           next.lastRun?.kind === 'once' && next.lastRun.status === 'complete') {
-        notify('Batch complete. See Block history for details.');
+        notify('Batch complete. See Block history for details.', false, true);
       }
     }
   } catch {
@@ -542,7 +568,26 @@ async function updateHistory() {
   }
 }
 
+// Status events can arrive while a history control is focused. Match the
+// account or job and action, never a row index that can shift under the user.
+function rememberHistoryFocus() {
+  const active = document.activeElement;
+  const row = active.closest('#tracked tr, #events li, #batch-list details, #tracked-pages, #changes-pages');
+  if (!row) return () => {};
+  const identity = row.dataset.key ?? row.dataset.id ?? row.id;
+  const parent = row.parentElement;
+  const match = node => node.tagName === active.tagName &&
+    (node.tagName === 'SUMMARY' || (active.href ? node.href === active.href : node.textContent === active.textContent));
+  return () => {
+    if (active.isConnected && active === document.activeElement) return;
+    const updated = [...parent.children].find(item => (item.dataset.key ?? item.dataset.id ?? item.id) === identity);
+    const control = updated && [...updated.querySelectorAll('button,a,summary')].find(match);
+    (control ?? updated?.querySelector('summary,a,button') ?? $('refresh-history')).focus({ preventScroll: true });
+  };
+}
+
 function showHistory(data, before) {
+  const restoreFocus = rememberHistoryFocus();
   // A history response can be older than a stream event received in flight.
   if (latestStatus !== before) {
     data.paused = latestStatus.paused;
@@ -565,10 +610,18 @@ function showHistory(data, before) {
     delete query.through;
     navigateHistory(query, 'changes-pages');
   }));
+  $('action-help').hidden = data.entries.length === 0;
   $('tracked-empty').hidden = data.entries.length > 0;
   $('tracked-table').hidden = data.entries.length === 0;
-  $('tracked').replaceChildren(...data.entries.map(entry => {
+  const table = $('tracked');
+  const existing = new Map([...table.children].map(row => [row.dataset.key, row]));
+  const rows = data.entries.map(entry => {
+    const key = JSON.stringify([entry, baseline?.revision]);
+    const old = existing.get(entry.did);
+    if (old?.signature === key) return old;
     const row = element('tr');
+    row.dataset.key = entry.did;
+    row.signature = key;
     const who = element('td');
     who.append(profile(entry.did));
     const status = element('td', stateNames[entry.kind]);
@@ -595,12 +648,17 @@ function showHistory(data, before) {
     }
     row.append(who, status, why, controls);
     return row;
-  }));
+  });
+  rows.forEach((row, i) => {
+    if (table.children[i] !== row) table.insertBefore(row, table.children[i] ?? null);
+  });
+  while (table.childElementCount > rows.length) table.lastElementChild.remove();
 
   $('events-empty').hidden = data.events.length > 0;
   const displayedRuns = new Set();
   $('events').replaceChildren(...data.events.map(event => {
     const row = element('li');
+    row.dataset.key = JSON.stringify([event.provenance?.run, event.did, event.at, event.action]);
     const time = element('time', formatTime(event.at));
     time.dateTime = event.at;
     const detail = element('div');
@@ -621,6 +679,7 @@ function showHistory(data, before) {
     row.append(time, detail);
     return row;
   }));
+  restoreFocus();
 }
 
 async function refreshHistory(query = historyQuery()) {
@@ -651,12 +710,15 @@ async function refreshConnection() {
   const session = await api('session');
   if (!session.hosted) return;
   hosted = true;
+  $('settings-tab').hidden = false;
+  $('connection').hidden = false;
   $('hosted-controls').hidden = false;
   $('extension').hidden = false;
   $('submission-settings').hidden = false;
   $('connection').textContent = session.authorized ? 'Block automation connected' : 'Block automation disconnected';
   $('connect').hidden = session.authorized;
   $('disconnect').hidden = !session.authorized;
+  $('schedule').hidden = !session.authorized && !history?.paused;
 }
 
 function showSubmissionToken({ configured, token }) {
@@ -672,7 +734,10 @@ function showSubmissionToken({ configured, token }) {
 function showPlan(title, rows, id) {
   previewId = id;
   const creates = rows.filter(row => row.action === 'create').length;
+  $('once-top').hidden = !id;
   $('preview-actions').hidden = !id;
+  const label = 'Block once · ' + creates + (creates === 1 ? ' account' : ' accounts');
+  $('once-top').textContent = $('once').textContent = label;
   $('result-title').textContent = title;
   const removals = rows.filter(row => row.action === 'delete').length;
   const summary = removals ? removals + ' blocks eligible for removal' :
@@ -680,25 +745,38 @@ function showPlan(title, rows, id) {
   $('result-summary').textContent = rows.length === 0 ? 'No matching accounts.' :
     summary;
   $('result-table').hidden = rows.length === 0;
-  $('result-rows').replaceChildren(...rows.map(item => {
-    const row = element('tr');
-    const who = element('td');
-    who.append(profile(item.did));
-    const description = element('td', planNames[item.action] ?? item.action);
-    if (item.reason) description.append(element('span', item.reason, 'detail'));
-    const why = element('td');
-    why.append(ruleEvidence(item));
-    row.append(who, description, why);
-    return row;
-  }));
+  function page(number) {
+    const start = (number - 1) * 25;
+    const end = Math.min(start + 25, rows.length);
+    const pager = $('preview-pages');
+    showPager(pager, { page: number, pages: Math.ceil(rows.length / 25), total: rows.length, start, end }, n => {
+      page(n);
+      pager.focus();
+      pager.scrollIntoView({ block: 'center' });
+    });
+    $('result-rows').replaceChildren(...rows.slice(start, end).map(item => {
+      const row = element('tr');
+      const who = element('td');
+      who.append(profile(item.did));
+      const description = element('td', planNames[item.action] ?? item.action);
+      if (item.reason) description.append(element('span', item.reason, 'detail'));
+      const why = element('td');
+      why.append(ruleEvidence(item));
+      row.append(who, description, why);
+      return row;
+    }));
+    scheduleProfiles();
+  }
+  page(1);
   $('result-view').hidden = false;
   $('result-view').focus();
-  scheduleProfiles();
+  $('result-view').scrollIntoView({ block: 'start' });
 }
 
 function showTab(name) {
+  if ($(name + '-view').hidden && !busy) notify('');
   if (name === 'history') updateHistory();
-  for (const view of ['rules', 'imports', 'history']) {
+  for (const view of ['rules', 'imports', 'history', 'settings']) {
     $(view + '-view').hidden = view !== name;
     if (view === name) $(view + '-tab').setAttribute('aria-current', 'page');
     else $(view + '-tab').removeAttribute('aria-current');
@@ -727,6 +805,20 @@ async function changeBlock(action, entry) {
     else notify({ keep: 'Block kept manually.', release: 'Tool-owned block released.', resume: 'Hold cleared.' }[action]);
   });
 }
+
+$('settings-tab').addEventListener('click', () => showTab('settings'));
+$('jump-lists').onclick = () => {
+  $('list-name').focus();
+  $('lists-heading').scrollIntoView({ block: 'start' });
+};
+$('from-post').onclick = () => {
+  const names = new Set(editedRules().rules.map(rule => rule.name));
+  let n = 1;
+  while (names.has('Post likes ' + n)) n++;
+  const card = addRule({ name: 'Post likes ' + n });
+  card.querySelector('.posts').focus();
+  markDirty();
+};
 
 $('rules-tab').addEventListener('click', () => showTab('rules'));
 $('history-tab').addEventListener('click', () => showTab('history'));
@@ -816,19 +908,50 @@ $('copy-submission-token').addEventListener('click', () => task(async () => {
   await navigator.clipboard.writeText($('submission-token-value').textContent);
   notify('Token copied.');
 }));
-$('rules-view').addEventListener('input', event => { if (event.target.id !== 'list-name') markDirty(); });
+function clearRuleError() {
+  const invalid = ruleList.querySelector('[aria-invalid]');
+  invalid?.removeAttribute('aria-invalid');
+  invalid?.removeAttribute('aria-describedby');
+  $('rule-error')?.remove();
+}
+function validatedRules() {
+  clearRuleError();
+  const policy = editedRules();
+  const names = new Set();
+  for (const [i, rule] of policy.rules.entries()) {
+    if (rule.name && !names.has(rule.name)) {
+      names.add(rule.name);
+      continue;
+    }
+    const field = ruleList.children[i].querySelector('.rule-name');
+    const message = rule.name ? 'Choose a unique rule name.' : 'Enter a rule name.';
+    const error = element('span', message, 'field-error');
+    error.id = 'rule-error';
+    field.after(error);
+    field.setAttribute('aria-invalid', 'true');
+    field.setAttribute('aria-describedby', error.id);
+    field.focus();
+    field.scrollIntoView({ block: 'center' });
+    throw new Error(message);
+  }
+  return policy;
+}
+$('rules-view').addEventListener('input', event => {
+  if (event.target.matches('.rule-name')) clearRuleError();
+  if (event.target.id !== 'list-name') markDirty();
+});
 $('close-result').addEventListener('click', closeResult);
 $('add-rule').addEventListener('click', () => {
   addRule().querySelector('.rule-name').focus();
   markDirty();
 });
 $('preview').addEventListener('click', () => task(async () => {
-  const result = await api('rules/preview', editedRules());
+  const result = await api('rules/preview', validatedRules());
   showPlan('Rule preview', result.plan.filter(row => row.rules.length > 0), result.previewId);
   notify('');
 }));
 $('activate').addEventListener('click', () => task(async () => {
-  loadRules(await api('rules/activate', editedRules()));
+  loadRules(await api('rules/activate', validatedRules()));
   await refreshHistory();
   notify('Rules saved and activated.');
 }));
@@ -847,7 +970,7 @@ function blockOnce(id, runId) {
     }
     closeResult();
     if (result[0]?.queued) {
-      notify('Batch queued. Track progress in Block history.');
+      notify('Batch queued. Track progress in Block history.', false, true);
       await refreshHistory();
       return;
     }
@@ -856,6 +979,7 @@ function blockOnce(id, runId) {
     notify('Batch complete. Created ' + count + (count === 1 ? ' block' : ' blocks') + (runId ? ' on this attempt.' : '.'));
   }, 'Checking accounts from the original preview…');
 }
+$('once-top').addEventListener('click', () => blockOnce(previewId));
 $('once').addEventListener('click', () => blockOnce(previewId));
 $('refresh-history').addEventListener('click', () => task(async () => {
   await refreshHistory();
@@ -889,8 +1013,53 @@ $('apply').addEventListener('click', () => task(async () => {
   notify(created ? 'Check complete. New blocks: ' + created + '.' : 'Check complete. No new blocks.');
 }, 'Checking saved rules…'));
 
+// A single-use handoff for the same tab, account and authorization round trip.
+// Keep raw field text, including incomplete edits. Never activate on return.
+const handoffKey = 'automod-grant-editor';
+function rememberEditor() {
+  const policy = editedRules();
+  if (JSON.stringify(policy) === JSON.stringify(baseline) && !$('list-name').value) return;
+  const raw = [...ruleList.children].map(card => ['.rule-name', '.subjects', '.posts'].map(s => card.querySelector(s).value));
+  const members = [...$('list-cards').children].map(card => [card.querySelector('textarea').value, card.open]);
+  try {
+    sessionStorage.setItem(handoffKey, JSON.stringify({
+      account: history.account, policy, raw, members, allow: $('allow').value, list: $('list-name').value,
+    }));
+  } catch {
+    throw new Error('This tab could not preserve your edits. Copy them before connecting automation.');
+  }
+}
+function restoreEditor() {
+  let saved;
+  try {
+    const raw = sessionStorage.getItem(handoffKey);
+    sessionStorage.removeItem(handoffKey);
+    saved = JSON.parse(raw);
+  } catch { return ''; }
+  if (!saved || saved.account !== history.account) return '';
+  if (saved.policy.revision !== baseline.revision) {
+    $('prior-edits').value = JSON.stringify({ ...saved.policy, listName: saved.list }, null, 2);
+    $('recovered').hidden = false;
+    $('recovered').open = true;
+    return 'Saved rules changed. Review your earlier edits before continuing.';
+  }
+  loadRules(saved.policy, true);
+  [...ruleList.children].forEach((card, index) => {
+    ['.rule-name', '.subjects', '.posts'].forEach((s, j) => { card.querySelector(s).value = saved.raw[index][j]; });
+  });
+  [...$('list-cards').children].forEach((card, index) => {
+    card.querySelector('textarea').value = saved.members[index][0];
+    card.open = saved.members[index][1];
+  });
+  $('allow').value = saved.allow;
+  $('list-name').value = saved.list;
+  markDirty();
+  return 'Your unsaved edits were restored.';
+}
+
 $('connect').addEventListener('click', () => task(async () => {
   const { url } = await request('/auth/grant', {});
+  rememberEditor();
   window.location.assign(url);
 }, 'Opening Bluesky authorization…'));
 $('disconnect').addEventListener('click', () => task(async () => {
@@ -900,6 +1069,7 @@ $('disconnect').addEventListener('click', () => task(async () => {
     'Block automation disconnected here. Bluesky could not confirm revocation.');
 }));
 $('sign-out').addEventListener('click', () => task(async () => {
+  try { sessionStorage.removeItem(handoffKey); } catch { /* Storage is optional. */ }
   await request('/auth/logout', {});
   window.location.assign('/');
 }));
@@ -908,6 +1078,7 @@ task(async () => {
   await refreshConnection();
   loadRules(await api('rules'));
   await refreshHistory();
+  const restored = hosted ? restoreEditor() : '';
   const status = new URLSearchParams(location.search).get('auth');
   let destination = location.hash;
   try {
@@ -915,6 +1086,7 @@ task(async () => {
     sessionStorage.removeItem('automod-view');
   } catch { /* Browser storage is optional. */ }
   if (hosted && destination === '#extension') {
+    showTab('settings');
     $('extension').open = true;
     await refreshDevices();
     $('extension').scrollIntoView();
@@ -942,8 +1114,9 @@ task(async () => {
     }
   }
   if (status) window.history.replaceState(null, '', '/');
-  if (status === 'failed') notify('Bluesky authorization could not be completed. Try again.', true);
-  else notify(status === 'connected' ? 'Block automation connected.' : '');
+  const message = status === 'failed' ? 'Bluesky authorization could not be completed. Try again.' :
+    status === 'connected' ? 'Block automation connected.' : '';
+  notify([message, restored].filter(Boolean).join(' '), status === 'failed');
 }, 'Loading dashboard…');
 
 let importReview;

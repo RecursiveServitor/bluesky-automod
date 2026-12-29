@@ -22,71 +22,95 @@
     <nav class="tabs frame" aria-label="Dashboard">
       <button id="rules-tab" type="button" class="tab" aria-current="page">Rules</button>
       <button id="imports-tab" type="button" class="tab">Import</button>
-      <button id="history-tab" type="button" class="tab">Block history<span id="batch-count"></span></button>
+      <button id="history-tab" aria-label="Block history" type="button" class="tab"><span class="long-label">Block </span>history<span id="batch-count"></span></button>
+      <button id="settings-tab" type="button" class="tab" hidden>Settings</button>
     </nav>
   </header>
 
   <main class="frame">
     <div class="run-strip">
+      <span id="connection" hidden></span>
+      <button id="connect" type="button" class="button secondary" data-busy hidden>Enable automation</button>
       <span id="schedule">Loading schedule status…</span>
       <span id="last-run" role="status"></span>
       <span id="progress-warning" hidden>Live updates unavailable. Retrying…</span>
       <progress id="run-progress" aria-labelledby="last-run" hidden></progress>
       <span id="run-error" hidden></span>
     </div>
-    <div id="hosted-controls" class="hosted-controls" hidden>
-      <span id="connection"></span>
-      <div class="button-row">
-        <button id="connect" type="button" class="button secondary" data-busy>Enable automation</button>
-        <button id="disconnect" type="button" class="button secondary" data-busy hidden>Disconnect automation</button>
-        <button id="sign-out" type="button" class="button subtle" data-busy>Sign out</button>
-      </div>
+    <div id="feedback" hidden>
+      <p id="notice" role="status" aria-live="polite" hidden></p>
+      <button id="view-batch" class="button subtle" hidden>View batch</button>
+      <button id="dismiss" class="button subtle" aria-label="Dismiss message">×</button>
     </div>
-    <details id="extension" class="panel allow-panel" hidden>
-      <summary>Browser extension</summary>
-      <p>Download for <a href="/api/extension/firefox.zip" download>Firefox</a> or
-        <a href="/api/extension/chromium.zip" download>Chromium</a>. These builds connect only to this dashboard. Enable <b>Show Automod controls on bsky.app</b> in the toolbar popup to add shield buttons to posts, profiles and lists.</p>
-      <p>In Firefox, open <code>about:debugging#/runtime/this-firefox</code> and load the ZIP as a temporary add-on.
-        For Chromium, unzip it and choose Developer mode → Load unpacked in <code>chrome://extensions</code>.</p>
-      <form class="button-row" id="pair-browser">
-        <label>Device name<input id="device-label" required maxlength="80" placeholder="Home Firefox"></label>
-        <label>Access<select id="device-scope" data-busy>
-          <option value="read">Read only</option>
-          <option value="manage">Read and moderate</option>
-        </select></label>
-        <button class="button primary" data-busy>Create pairing code</button>
-      </form>
-      <p>Read access includes private history, list names and automation status. Moderation also allows individual block actions, one-time batches, rule additions and pausing or resuming automation.</p>
-      <div id="pair-secret" hidden>
-        <p>Paste this single-use code into the toolbar popup within 10 minutes. Treat it as a password.</p>
-        <code id="pair-code"></code>
-        <button type="button" class="button secondary" id="copy-code" data-busy>Copy code</button>
+    <section id="settings-view" aria-labelledby="settings-heading" hidden>
+      <h2 id="settings-heading">Settings</h2>
+      <div id="hosted-controls" class="hosted-controls" hidden>
+        <strong>Account and automation</strong>
+        <div class="button-row">
+          <button id="disconnect" type="button" class="button secondary" data-busy hidden>Disconnect automation</button>
+          <button id="sign-out" type="button" class="button subtle" data-busy>Sign out</button>
+        </div>
       </div>
-      <div class="button-row"><h3>Browser access</h3>
-        <button type="button" class="button subtle" id="devices-refresh" data-busy>Refresh</button></div>
-      <div id="devices"></div>
-    </details>
-    <details id="submission-settings" class="panel allow-panel" hidden>
-      <summary>Daemon integration</summary>
-      <p>Submit account DIDs to <code>POST /api/submissions</code> with a bearer token.</p>
-      <label>Token destination <select id="token-list" data-busy><option value="">Unlisted submissions</option></select></label>
-      <p id="submission-status"></p>
-      <div class="button-row">
-        <button id="rotate-submission-token" type="button" class="button secondary" data-busy hidden>Create token</button>
-        <button id="revoke-submission-token" type="button" class="button secondary" data-busy hidden>Revoke token</button>
-      </div>
-      <div id="submission-secret" hidden>
-        <p>Copy this token now. It is shown once.</p>
-        <code id="submission-token-value"></code>
-        <button id="copy-submission-token" type="button" class="button secondary" data-busy>Copy token</button>
-      </div>
-    </details>
-    <p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
+      <details id="extension" class="panel allow-panel" hidden>
+        <summary>Browser extension</summary>
+        <p>Download for <a href="/api/extension/firefox.zip" download>Firefox</a> or
+          <a href="/api/extension/chromium.zip" download>Chromium</a>. These builds connect only to this dashboard. Enable <b>Show Automod controls on bsky.app</b> in the toolbar popup to add shield buttons to posts, profiles and lists.</p>
+        <p>In Firefox, open <code>about:debugging#/runtime/this-firefox</code> and load the ZIP as a temporary add-on.
+          For Chromium, unzip it and choose Developer mode → Load unpacked in <code>chrome://extensions</code>.</p>
+        <form class="button-row" id="pair-browser">
+          <label>Device name<input id="device-label" required maxlength="80" placeholder="Home Firefox"></label>
+          <label>Access<select id="device-scope" data-busy>
+            <option value="read">Read only</option>
+            <option value="manage">Read and moderate</option>
+          </select></label>
+          <button class="button primary" data-busy>Create pairing code</button>
+        </form>
+        <p>Read access includes private history, list names and automation status. Moderation also allows individual block actions, one-time batches, rule additions and pausing or resuming automation.</p>
+        <div id="pair-secret" hidden>
+          <p>Paste this single-use code into the toolbar popup within 10 minutes. Treat it as a password.</p>
+          <code id="pair-code"></code>
+          <button type="button" class="button secondary" id="copy-code" data-busy>Copy code</button>
+        </div>
+        <div class="button-row"><h3>Browser access</h3>
+          <button type="button" class="button subtle" id="devices-refresh" data-busy>Refresh</button></div>
+        <div id="devices"></div>
+      </details>
+      <details id="submission-settings" class="panel allow-panel" hidden>
+        <summary>Daemon integration</summary>
+        <p>Submit account DIDs to <code>POST /api/submissions</code> with a bearer token.</p>
+        <label>Token destination <select id="token-list" data-busy><option value="">Unlisted submissions</option></select></label>
+        <p id="submission-status"></p>
+        <div class="button-row">
+          <button id="rotate-submission-token" type="button" class="button secondary" data-busy hidden>Create token</button>
+          <button id="revoke-submission-token" type="button" class="button secondary" data-busy hidden>Revoke token</button>
+        </div>
+        <div id="submission-secret" hidden>
+          <p>Copy this token now. It is shown once.</p>
+          <code id="submission-token-value"></code>
+          <button id="copy-submission-token" type="button" class="button secondary" data-busy>Copy token</button>
+        </div>
+      </details>
+    </section>
 
     <section id="rules-view" aria-labelledby="rules-heading">
+      <div class="section-head rule-actions">
+        <h2 id="rules-heading">Rules</h2>
+        <div class="button-row">
+          <button id="jump-lists" type="button" class="button subtle">Private lists</button>
+          <button id="add-rule" type="button" class="button secondary" data-busy>Add rule</button>
+          <button id="from-post" type="button" class="button primary" data-busy>From post</button>
+        </div>
+      </div>
+      <details class="panel allow-panel" id="recovered" hidden>
+        <summary>Review edits from before authorization</summary>
+        <p>Saved rules changed while you were away. Compare your earlier edits with the current rules below before saving.</p>
+        <label>Earlier edits<textarea readonly rows="8" id="prior-edits"></textarea></label>
+      </details>
+      <p id="empty-rules" class="empty" hidden>Use From post to preview people who liked a Bluesky post, or add a rule for specific accounts.</p>
+      <div id="rules-list" class="rule-list"></div>
       <div class="section-head">
         <div>
-          <h2>Private lists</h2>
+          <h2 id="lists-heading" tabindex="-1">Private lists</h2>
           <p>Group rules, accounts and daemon submissions. Only individual blocks appear on Bluesky.</p>
         </div>
       </div>
@@ -108,13 +132,6 @@
         </div>
         <button id="release-list" type="button" class="button secondary" data-busy>Release exclusive blocks</button>
       </section>
-      <div class="section-head">
-        <div>
-          <h2 id="rules-heading">Rules</h2>
-        </div>
-        <button id="add-rule" type="button" class="button secondary" data-busy>Add rule</button>
-      </div>
-      <div id="rules-list" class="rule-list"></div>
 
       <div class="panel allow-panel">
         <label for="allow">Allowlist</label>
@@ -122,7 +139,9 @@
         <textarea id="allow" rows="3" aria-describedby="allow-help" placeholder="@example.bsky.social"></textarea>
       </div>
       <div class="editor-footer">
-        <span id="dirty"></span>
+        <div><span id="dirty" role="status"></span>
+          <p id="batch-impact" hidden></p>
+        </div>
         <div class="button-row">
           <button id="preview" type="button" class="button secondary" data-busy>Preview</button>
           <button id="activate" type="button" class="button primary" data-busy>Save and activate</button>
@@ -229,7 +248,7 @@
 
       <div id="batches" class="panel history-panel" hidden>
         <h3>Pending batches</h3>
-        <p>Automatic retries check only the original accounts. Discarding leaves existing blocks alone. Changing active rules or lists clears unfinished batches.</p>
+        <p>Automatic retries check only the original accounts. Discarding leaves existing blocks alone. Edits keep approved batches. Newly excluded accounts and withdrawn matches are skipped.</p>
         <div id="batch-list"></div>
       </div>
 
@@ -238,6 +257,7 @@
           <h3>Tracked accounts</h3>
           <div class="button-row" id="tracked-pages" tabindex="-1" aria-live="polite"></div>
         </div>
+        <p id="action-help">Keep makes a block manual. Release removes a managed block and puts the account on hold.</p>
         <p id="tracked-empty" class="empty" hidden>Tracked accounts will appear after a run.</p>
         <div id="tracked-table" class="table-wrap">
           <table>
@@ -264,6 +284,10 @@
           <p id="result-summary"></p>
         </div>
         <button id="close-result" type="button" class="button secondary">Close</button>
+      </div>
+      <div class="button-row preview-toolbar">
+        <button id="once-top" type="button" class="button primary" data-busy hidden>Block once</button>
+        <div id="preview-pages" class="button-row" tabindex="-1" aria-live="polite"></div>
       </div>
       <div id="result-table" class="table-wrap">
         <table>

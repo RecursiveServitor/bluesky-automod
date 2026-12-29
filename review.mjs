@@ -122,3 +122,51 @@ export function undoPlan(runId, pds, state, snapshot, events = state.history ?? 
     return plan.length ? plan : [{ action: 'skipped', did, reason: 'The original create is pending' }];
   });
 }
+
+// A one-time approval can come from an unsaved policy. Never add candidates
+// when rebasing it. Only remove permissions explicitly withdrawn by this edit.
+export function retainApprovals(previews, previous, next, from, to) {
+  function selectors(policy) {
+    const keys = new Set();
+    for (const rule of policy.rules) {
+      for (const value of [...(rule.subjects ?? []), ...(rule.likesOf ?? [])]) {
+        keys.add(JSON.stringify([rule.list, value]));
+      }
+    }
+    for (const list of policy.lists ?? []) {
+      for (const did of list.subjects) keys.add(JSON.stringify([list.name, did, 'manual']));
+    }
+    return keys;
+  }
+  const removed = selectors(previous);
+  for (const key of selectors(next)) removed.delete(key);
+  const allow = new Set(next.allow);
+  const before = destinations(previous.lists ?? [], false);
+  const after = destinations(next.lists ?? [], false);
+
+  function retained(ref, did) {
+    if (ref.list) {
+      // Preserve list names that only exist in the one-time preview.
+      for (const name of [ref.source, ref.list]) {
+        if (after.has(name) ? !after.get(name).size : before.has(name)) return false;
+      }
+      if (before.get(ref.source)?.has(ref.list) && !after.get(ref.source)?.has(ref.list)) return false;
+    }
+    if (ref.kind === 'manual') return !removed.has(JSON.stringify([ref.source, did, 'manual']));
+    return !!ref.kind || !removed.has(JSON.stringify([ref.source, ref.post ?? did]));
+  }
+
+  const kept = {};
+  for (const [id, job] of Object.entries(previews)) {
+    if (!job.runId || job.editRevision !== from) continue;
+    const plan = job.plan.flatMap(row => {
+      if (allow.has(row.did)) return [];
+      if (!row.evidence?.length) return [row];
+      const evidence = row.evidence.filter(ref => retained(ref, row.did));
+      if (!evidence.length) return [];
+      return [{ ...row, evidence, rules: [...new Set(evidence.map(ref => ref.rule))] }];
+    });
+    if (plan.length || !job.plan.length) kept[id] = { ...job, plan, editRevision: to };
+  }
+  return kept;
+}

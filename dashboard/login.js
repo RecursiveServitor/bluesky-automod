@@ -1,3 +1,4 @@
+try { sessionStorage.removeItem('automod-grant-editor'); } catch { /* Storage is optional. */ }
 const form = document.getElementById('login');
 const signIn = document.getElementById('sign-in');
 const status = document.getElementById('sign-in-status');

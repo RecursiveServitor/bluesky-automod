@@ -7,7 +7,7 @@ import { pageRange, validHistoryArgs } from './history.mjs';
 import { normalizePolicy, policyOf, revisionOf } from './policy.mjs';
 import { execute, recordEvent } from './reconcile.mjs';
 import {
-  capture, editorRevision, idPattern, inspect, inspectList, policyRevision, remainingCandidates, releasePlan, reviewedPlan, undoPlan, validRuleArgs,
+  capture, editorRevision, idPattern, inspect, inspectList, policyRevision, remainingCandidates, releasePlan, retainApprovals, reviewedPlan, undoPlan, validRuleArgs,
 } from './review.mjs';
 import { readSubmission, SubmissionError, submissionReceipt, submittedPlan } from './submission.mjs';
 import { accountStore, openDatabase } from './state.mjs';
@@ -268,7 +268,8 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       await checkConfig();
       const policy = policyOf(updated);
       if (policyRevision(policy) !== activeRevision) {
-        delete state.previews;
+        state.previews = retainApprovals(state.previews, activePolicy, policy,
+          editRevision, editorRevision(revision, policy));
         state.importReview = null;
       }
       state.activePolicy = policy;

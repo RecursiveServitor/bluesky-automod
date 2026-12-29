@@ -21,6 +21,8 @@ On the hosted dashboard, **Run active rules now** starts a background check. You
 
 You can edit and preview after signing in. **Enable automation** grants permission to create and delete only your individual block records. Signing out ends the browser session. **Disconnect automation** stops scheduled writes and asks Bluesky to revoke the grant.
 
+Use **From post** to start a rule from a Bluesky post link. Large previews show 25 accounts per page. **Block once** applies to all proposed blocks across the preview. If you enable automation while editing, return in the same tab to recover the unsaved fields. If the saved rules changed during authorization, the dashboard shows the earlier edits separately for comparison.
+
 Rules match explicit accounts or people who liked a specified public post. The editor and CLI rule import accept handles, DIDs, Bluesky post links, and AT post URIs. The allowlist takes priority. Automod reads likes from the public Bluesky AppView without signing in. Cached results can lag.
 
 ### Run a hosted instance
@@ -54,7 +56,7 @@ The account must sign in once before you can manage its rules and history. The h
 
 ## Browser extension
 
-The hosted dashboard builds a Firefox or Chromium extension for its own HTTPS origin, including self-hosted instances. In **Browser extension**, download the ZIP for your browser.
+The hosted dashboard builds a Firefox or Chromium extension for its own HTTPS origin, including self-hosted instances. In **Settings → Browser extension**, download the ZIP for your browser.
 
 1. In Firefox desktop 140 or later, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select the Firefox ZIP. This unsigned development build needs to be loaded again after a restart.
 2. For Chromium, extract the Chromium ZIP, open `chrome://extensions`, enable **Developer mode**, and choose **Load unpacked**. Select the folder containing `manifest.json`. Keep that folder in place.
@@ -72,7 +74,7 @@ Actions use the account paired with the extension, even if you switch accounts o
 | Moderation list | Verify saved individual block coverage or open the dashboard with Snapshot or Mirror preselected. Review the membership and exceptions there before importing. |
 | Other pages | View automation status, pending batches and recent errors. Moderators can pause and resume automation. |
 
-Profile status comes from private history. An untracked profile may already have a manual block. Automod checks the repository before writing. Blocking requires the account's existing Bluesky automation grant. Saving an allowlist entry, a private list member or a recurring rule has the same effect as **Save and activate** in the dashboard, including clearing unfinished batches.
+Profile status comes from private history. An untracked profile may already have a manual block. Automod checks the repository before writing. Blocking requires the account's existing Bluesky automation grant. Saving an allowlist entry, a private list member or a recurring rule has the same effect as **Save and activate** in the dashboard. Approved batches continue with any newly excluded matches removed.
 
 The toolbar reads the current tab on demand. With site access enabled, a content script adds the buttons locally. Scrolling sends nothing to the dashboard. Choosing a profile, author or list sends its identifier to the paired server. A post identifier is sent when you request a preview. Query strings and fragments are discarded. The background script opens an extension window or tab for private details, pairing and confirmations. These stay outside the Bluesky page. Dashboard links use your regular sign-in. The device token lives in browser-local storage and stays valid across dashboard sign-outs. Unpair in the popup or revoke the device in the dashboard, especially before removing the extension. Revocation stops future requests. It leaves existing blocks, saved rules and queued work intact.
 
@@ -247,7 +249,7 @@ Open **Block history → Pending batches** to see remaining accounts and retry s
 
 Scheduled rule checks leave pending accounts to their approved batches. Overlapping batches respect an existing retry deadline for the same account and can still process other candidates. An explicit retry with `rules once` runs immediately.
 
-Pausing stops automatic retries after any write in progress. **Discard remaining** leaves existing blocks alone. **Undo this run** covers all attempts. Changing the active rules or list definitions invalidates unfinished previews. Preview alone never queues work.
+Pausing stops automatic retries after any write in progress. **Discard remaining** leaves existing blocks alone. **Undo this run** covers all attempts. Changing rules or lists expires unapproved previews. Queued and interrupted batches keep their original approvals, including after rule renames. Allowlisting an account, removing a matching source or disabling a list can narrow pending work. Edits never add accounts to an approved batch. Preview alone never queues work.
 
 From the CLI, find the `previewId` in `./automod history page` under `interruptedBatches`. Use `./automod history page batch=PREVIEW_ID` to inspect the remaining candidates. Run `./automod rules once PREVIEW_ID` again to resume, or `./automod rules discard PREVIEW_ID` to stop.
 
@@ -285,7 +287,7 @@ Pause applies to scheduled checks and new daemon submissions. Explicit actions s
 
 ## Daemon integration
 
-Your daemon can use its existing rules and send the resulting DIDs to automod for blocking, auditing, and undo. In hosted mode, enable automation, then use **Daemon integration → Create token**. Store the token in the daemon's secrets. It authorizes block submissions for that account.
+Your daemon can use its existing rules and send the resulting DIDs to automod for blocking, auditing, and undo. In hosted mode, enable automation, then use **Settings → Daemon integration → Create token**. Store the token in the daemon's secrets. It authorizes block submissions for that account.
 
 Save a payload as `candidates.json`, replacing the example DIDs with the accounts to block.
 

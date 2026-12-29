@@ -13,7 +13,8 @@ const operations = {
   edit: [() => true, async (m, f) => {
     m.active = !m.active;
     await f.command(['rules', 'activate', '-'], m.active ? policy : { rules: [] });
-    m.batch = undefined;
+    // Removing the active subject withdraws it. Adding it keeps the original approval.
+    if (!m.active) m.batch = undefined;
   }],
   queue: [m => eligible(m) && !m.batch, async (m, f) => {
     const id = await f.preview();

@@ -509,7 +509,7 @@ test('submission retries recover an interrupted create under the original run ID
   assert.equal(Object.keys(JSON.parse(readFileSync(repositoryPath, 'utf8')).records).length, 1);
 });
 
-test('standalone jobs survive process exits and policy changes cancel queued work', t => {
+test('standalone jobs survive process exits and disabling a list withdraws its queued candidates', t => {
   const { configPath, configure, run, repositoryPath } = fixture(t);
   configure([]);
   const draft = configPath + '.edit';

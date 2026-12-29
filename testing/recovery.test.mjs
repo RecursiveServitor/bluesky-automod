@@ -182,3 +182,45 @@ test('overlapping batches respect a shared retry deadline without stalling unrel
   assert.equal(repo.durable.entries[target].provenance.run, first.runId);
   assert.deepEqual((await run('history')).interruptedBatches, []);
 });
+
+test('policy edits narrow approved jobs without cancelling unrelated or renamed matches', async t => {
+  const { preview, run, repo, command } = fixture(t);
+  const save = policy => command(['rules', 'activate', '-'], policy);
+  const a = 'did:plc:a', b = 'did:plc:b', c = 'did:plc:c', d = 'did:plc:d', added = 'did:plc:added';
+  const one = { name: 'First', subjects: [a, b, c] };
+  const two = { name: 'Second', list: 'Saved', subjects: [c, d] };
+  const lists = [{ name: 'Saved' }];
+  await save({ lists, rules: [one, two] });
+  const first = await preview({ lists, rules: [one, two] });
+  const second = await preview();
+  const jobs = [];
+  for (const id of [first, second]) jobs.push((await run('rules', 'queue', id)).runId);
+  const fresh = await preview({ rules: [{ name: 'Unapproved', subjects: [added] }] });
+  await save({ lists: [{ name: 'Saved', enabled: false }], allow: [b],
+    rules: [{ name: 'Renamed', subjects: [b, c, added] }, two] });
+  const pending = (await run('history')).interruptedBatches.reverse();
+  assert.deepEqual(pending.map(batch => batch.runId), jobs);
+  assert.deepEqual(pending.map(batch => batch.remaining.map(row => row.did)), [[c], [target]]);
+  assert.equal(pending[0].remaining[0].evidence.length, 1);
+  await assert.rejects(run('rules', 'queue', fresh), /Rules have changed/);
+  await run('recover');
+  assert.deepEqual([...repo.snapshot().subjects.keys()].sort(), [target, c].sort());
+});
+
+test('policy edits preserve retry deadlines and interrupted ownership', async t => {
+  const { preview, run, repo, command, makeDue } = fixture(t);
+  const id = await preview();
+  const job = await run('rules', 'queue', id);
+  repo.fault = { number: 0, phase: 'after' };
+  await assert.rejects(run('rules', 'once', id), /Interrupted write/);
+  const [before] = (await run('history')).interruptedBatches;
+  await command(['rules', 'activate', '-'], { rules: [], lists: [{ name: 'Unrelated' }] });
+  assert.deepEqual((await run('history')).interruptedBatches, [before]);
+  await run('recover');
+  assert.equal(repo.writes, 1);
+  makeDue(id);
+  await run('recover');
+  assert.equal(repo.writes, 1);
+  assert.equal((await run('history')).entries[0].provenance.run, job.runId);
+  assert.deepEqual((await run('history')).interruptedBatches, []);
+});

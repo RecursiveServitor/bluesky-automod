@@ -87,7 +87,7 @@ export async function extensionRequest({ store, operate, findAccount, token, bod
       if (members.includes(actor)) return { changed: false };
       members.push(actor);
     }
-    // Apply the same editor revision check and invalidation as Save and activate.
+    // Use the dashboard's revision check and pending batch policy.
     await run(['rules', 'activate', '-'], policy);
     return { changed: true };
   }
@@ -100,20 +100,21 @@ export async function extensionRequest({ store, operate, findAccount, token, bod
       allow: policy.allow, lists: [], rules: [{ name: 'Likes on ' + key, likesOf: [post] }] });
     const matches = report.plan.filter(row => row.evidence?.some(item => item.post === post));
     const creates = matches.filter(row => row.action === 'create');
-    store.extensionPreview(id, report.previewId ?? null);
+    if (report.previewId) store.extensionPreview(id, report.previewId);
     return { subject, previewId: report.previewId, total: matches.length, creates: creates.length,
       lists: (policy.lists ?? []).map(list => list.name), ...candidatePage(creates, 1) };
   }
-  if (action === 'candidates') {
-    if (!device.preview || body.id !== device.preview || !Number.isSafeInteger(body.page) || body.page < 1) invalid();
-    const preview = store.accounts.preview(did, device.preview);
-    if (!preview || preview.runId) throw new RequestError(409, 'Preview the post again.');
-    return candidatePage(preview.plan, body.page);
-  }
-  if (action === 'queue') {
-    if (typeof body.id !== 'string' || !idPattern.test(body.id) || device.preview !== body.id) invalid();
+  if (action === 'candidates' || action === 'queue') {
+    if (typeof body.id !== 'string' || !idPattern.test(body.id)) invalid();
+    if (!store.ownsPreview(id, body.id)) throw new RequestError(400, 'Preview unavailable. Preview this post again.');
+    const preview = store.accounts.preview(did, body.id);
+    if (!preview || preview.runId) throw new RequestError(409, 'Preview this post again.');
+    if (action === 'candidates') {
+      if (!Number.isSafeInteger(body.page) || body.page < 1) invalid();
+      return candidatePage(preview.plan, body.page);
+    }
     const [result] = await run(['rules', 'queue', body.id]);
-    store.extensionPreview(id, null);
+    store.consumePreview(did, body.id);
     return result;
   }
   if (!['block', 'release', 'keep', 'resume'].includes(action) ||

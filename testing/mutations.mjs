@@ -10,6 +10,10 @@ const host = 'hosted/app.test.mjs';
 const recovery = 'testing/recovery.test.mjs';
 const browsers = 'testing/browsers.mjs';
 const cases = [
+  ['preview-ownership', 'hosted/extensions.mjs', '!store.ownsPreview(id, body.id)', 'false',
+    host, 'extension panels independently'],
+  ['preserve-approvals', 'review.mjs', 'return kept;', 'return {};',
+    recovery, 'policy edits narrow approved jobs'],
   ['recycled-post', 'extension/inline.js', 'target(anchor) !== original', 'false',
     browsers, 'chromium inline controls'],
   ['list-assignment', 'hosted/extensions.mjs', 'rule.list === list', 'true',

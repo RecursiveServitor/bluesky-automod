@@ -45,3 +45,9 @@ li + li { margin-top: 6px; }
 #inline-setting label { display: flex; gap: 7px; align-items: center; margin: 0 0 4px; cursor: pointer; }
 #inline { margin: 0; width: 16px; height: 16px; accent-color: var(--accent); }
 body.panel { width: auto; max-width: 480px; margin: auto; }
+#confirm { margin: auto; width: min(94%, 25rem); color: inherit; max-height: 92vh; overflow-y: auto; }
+#confirm::backdrop { background: #1019338c; }
+#acting, #owner { overflow-wrap: anywhere; }
+#acting { display: block; color: var(--accent); margin-bottom: .75rem; }
+#source-post { font-size: .9rem; display: inline-block; margin-top: .5rem; }
+#notice:not(:empty) { position: sticky; top: 0; background: #f3f5f9; padding: 6px 0; }

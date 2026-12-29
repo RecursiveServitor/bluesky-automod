@@ -31,6 +31,17 @@ export function openStore(directory) {
       label TEXT NOT NULL, scope TEXT NOT NULL, created INTEGER NOT NULL,
       code TEXT UNIQUE, expires INTEGER, token TEXT UNIQUE, preview TEXT
     );
+    CREATE TABLE IF NOT EXISTS extension_previews (
+      device TEXT NOT NULL REFERENCES extension_devices(id) ON DELETE CASCADE,
+      account TEXT NOT NULL, preview TEXT NOT NULL, PRIMARY KEY(device,preview),
+      FOREIGN KEY(account,preview) REFERENCES state_previews(account,id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS extension_previews_owner ON extension_previews(account,preview);
+    INSERT OR IGNORE INTO extension_previews(device,account,preview)
+      SELECT d.id,d.did,d.preview FROM extension_devices d
+      JOIN state_previews p ON p.account=d.did AND p.id=d.preview
+      WHERE d.preview IS NOT NULL AND json_extract(p.value, '$.runId') IS NULL;
+    UPDATE extension_devices SET preview=NULL WHERE preview IS NOT NULL;
     CREATE TABLE IF NOT EXISTS submission_tokens (
       did TEXT PRIMARY KEY NOT NULL, id TEXT UNIQUE NOT NULL
     );
@@ -56,9 +67,13 @@ export function openStore(directory) {
       WHERE code=? AND expires>? RETURNING id,did,scope,label`),
     devices: query(`SELECT id,label,scope,created,expires FROM extension_devices
       WHERE did=? AND (expires IS NULL OR expires>?) ORDER BY rowid DESC`),
-    device: query('SELECT id,did,scope,label,preview FROM extension_devices WHERE token=?'),
+    device: query('SELECT id,did,scope,label FROM extension_devices WHERE token=?'),
     revoke: query('DELETE FROM extension_devices WHERE did=? AND id=?'),
-    remember: query('UPDATE extension_devices SET preview=? WHERE id=?'),
+    remember: query(`INSERT OR IGNORE INTO extension_previews(device,account,preview)
+      SELECT d.id,d.did,p.id FROM extension_devices d JOIN state_previews p ON p.account=d.did
+      WHERE d.id=? AND p.id=? AND json_extract(p.value, '$.runId') IS NULL`),
+    ownsPreview: query('SELECT 1 FROM extension_previews WHERE device=? AND preview=?'),
+    consumed: query('DELETE FROM extension_previews WHERE account=? AND preview=?'),
     pruneDevices: query('DELETE FROM extension_devices WHERE expires<=?'),
     submissionToken: query('SELECT id FROM submission_tokens WHERE did = ?'),
     submissionAccount: query(`SELECT t.did FROM submission_tokens t JOIN invites i ON i.did = t.did
@@ -126,7 +141,9 @@ export function openStore(directory) {
     extensions: did => statement.devices.all(did, now()),
     extension: value => statement.device.get(tokenId(value)),
     revokeExtension: (did, id) => statement.revoke.run(did, id).changes === 1,
-    extensionPreview: (id, preview) => statement.remember.run(preview, id),
+    extensionPreview: (id, preview) => statement.remember.run(id, preview),
+    ownsPreview: (id, preview) => !!statement.ownsPreview.get(id, preview),
+    consumePreview: (did, preview) => statement.consumed.run(did, preview),
     admitted: did => !!statement.admitted.get(did),
     invite: did => statement.invite.run(did),
     uninvite(did) {

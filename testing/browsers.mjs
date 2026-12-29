@@ -105,7 +105,7 @@ for (const engine of [chromium, firefox]) {
     await page.fill('#account', alice);
     await page.click('#sign-in');
     await page.click('#connect');
-    await page.locator('#disconnect').waitFor();
+    await page.getByText('Block automation connected', { exact: true }).waitFor();
     await page.click('#add-rule');
     await page.fill('.rule-name', 'Quiet threads');
     await page.fill('.subjects', 'did:plc:newsubject');
@@ -117,6 +117,7 @@ for (const engine of [chromium, firefox]) {
     await page.reload();
     await page.locator('.rule-name').waitFor();
     assert.equal(await page.inputValue('.rule-name'), 'Quiet threads');
+    await page.click('#settings-tab');
     await page.click('#extension summary');
     await page.fill('#device-label', 'Test browser');
     await page.selectOption('#device-scope', 'manage');
@@ -138,6 +139,8 @@ for (const engine of [chromium, firefox]) {
     await popup.click('#pair button');
     const action = label => popup.locator('#context').getByRole('button', { name: label, exact: true }).click();
     await action('Block');
+    assert.ok((await popup.textContent('#acting')).includes(alice));
+    assert.ok((await popup.textContent('#question')).includes(target));
     await popup.click('#no');
     assert.equal(repo.records.size, 0);
     await action('Block');
@@ -182,7 +185,7 @@ for (const engine of [chromium, firefox]) {
     await page.fill('#account', alice);
     await page.click('#sign-in');
     await page.click('#connect');
-    await page.locator('#disconnect').waitFor();
+    await page.getByText('Block automation connected', { exact: true }).waitFor();
     await page.click('#add-rule');
     await page.fill('.rule-name', 'Test');
     await page.fill('.subjects', 'did:plc:a\ndid:plc:b\ndid:plc:c');
@@ -274,10 +277,20 @@ for (const engine of [chromium, firefox]) {
     assert.deepEqual(await sent(), []);
     assert.equal(requests.length, 1);
     const preview = page.getByRole('button', { name: 'Preview likers' });
+    assert.match(await shields.first().getAttribute('aria-label'), /a-by-b.test/);
+    await page.evaluate(() => { document.body.style.height = '2000px'; document.body.style.paddingTop = '200px'; });
     await shields.first().focus();
     await page.keyboard.press('Enter');
     await preview.waitFor();
     await page.keyboard.press('Escape');
+    await preview.waitFor({ state: 'hidden' });
+    await shields.first().click();
+    await preview.waitFor();
+    await page.evaluate(() => window.scrollBy(0, 100));
+    await preview.waitFor({ state: 'hidden' });
+    await shields.first().click();
+    await preview.waitFor();
+    await page.setViewportSize({ width: 390, height: 790 });
     await preview.waitFor({ state: 'hidden' });
     await shields.first().click();
     await preview.click();
@@ -333,7 +346,7 @@ test('installed Chromium extension opens a private panel and saves a named rule 
   await dash.fill('#account', alice);
   await dash.click('#sign-in');
   await dash.click('#connect');
-  await dash.locator('#disconnect').waitFor();
+  await dash.getByText('Block automation connected', { exact: true }).waitFor();
   const admin = (...args) => app.admin({ did: alice, args });
   await app.admin({ did: alice, args: ['rules', 'activate', '-'], draft: { lists: [{ name: 'Private group' }], rules: [] } });
   const [pair] = await admin('extension', 'pair', 'manage', 'Inline browser');
@@ -353,11 +366,27 @@ test('installed Chromium extension opens a private panel and saves a named rule 
   const next = ctx.waitForEvent('page');
   await feed.getByRole('button', { name: 'Preview likers' }).click();
   const panel = await next;
-  await panel.getByText('1 proposed blocks').waitFor();
+  await panel.getByText('1 proposed block', { exact: true }).waitFor();
+  // Expire the unapproved preview from another dashboard, then retry in place.
+  await app.admin({ did: alice, args: ['rules', 'activate', '-'], draft: {
+    lists: [{ name: 'Private group' }], allow: ['did:plc:elsewhere'], rules: [],
+  } });
+  await panel.getByText('Block once').click();
+  await panel.click('#yes');
+  await panel.getByText(/That preview is no longer available/).waitFor();
+  await panel.getByRole('button', { name: 'Preview likers' }).click();
+  await panel.getByText('1 proposed block', { exact: true }).waitFor();
   assert.ok(panel.url().startsWith(new URL('popup.html', worker.url()).href));
   assert.equal(await feed.evaluate(() => document.body.innerText.includes('Private group')), false);
   await panel.getByLabel('Private list').selectOption('Private group');
   await panel.getByLabel('Recurring rule name').fill('From the feed');
+  await panel.getByText('Create recurring rule').click();
+  assert.ok((await panel.textContent('#acting')).includes(alice));
+  assert.match(await panel.textContent('#question'), /From the feed.*Private group.*liked/);
+  assert.ok((await panel.getAttribute('#source-post', 'href')).endsWith('/post/liked'));
+  await panel.keyboard.press('Escape');
+  await panel.locator('#confirm').waitFor({ state: 'hidden' });
+  await panel.waitForFunction(() => document.activeElement.textContent === 'Create recurring rule');
   await panel.getByText('Create recurring rule').click();
   await panel.click('#yes');
   await panel.getByText(/Saved. Changes/).waitFor();
@@ -375,4 +404,108 @@ test('installed Chromium extension opens a private panel and saves a named rule 
   await profile.click('#yes');
   await profile.getByText(/Saved. Changes/).waitFor();
   assert.deepEqual((await admin('rules', 'show'))[0].lists[0].subjects, [target]);
+});
+
+for (const engine of [chromium, firefox]) {
+  test(engine.name() + ' keeps edits through authorization, pages a large preview and preserves live history focus', { timeout: 45000 }, async t => {
+    const { app, origin } = await host(t);
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 375, height: 812 }, ignoreHTTPSErrors: true });
+    page.setDefaultTimeout(6000);
+    const errors = [];
+    page.on('pageerror', err => errors.push(err.message));
+    const admin = (...args) => app.admin({ did: alice, args });
+    const checkVisible = async selector => {
+      const box = await page.locator(selector).boundingBox();
+      assert.ok(box && box.y >= 0 && box.y + box.height <= page.viewportSize().height, selector + ' out of view');
+    };
+    await page.goto(origin);
+    await page.fill('#account', alice);
+    await page.click('#sign-in');
+    await page.click('#from-post');
+    assert.equal(await page.evaluate(() => document.activeElement.className), 'posts');
+    await page.fill('.posts', 'at://' + target + '/app.bsky.feed.post/liked');
+    await page.fill('.rule-name', 'Unsaved rule');
+    await page.click('#connect');
+    await page.getByText('Your unsaved edits were restored.', { exact: false }).waitFor();
+    assert.equal(await page.inputValue('.rule-name'), 'Unsaved rule');
+    assert.equal(await page.inputValue('.posts'), 'at://' + target + '/app.bsky.feed.post/liked');
+    assert.equal((await admin('rules', 'show'))[0].rules.length, 0);
+    assert.equal(await page.evaluate(() => sessionStorage.getItem('automod-grant-editor')), null);
+    await page.click('#add-rule');
+    await page.locator('.rule-name').last().fill('Unsaved rule');
+    await page.click('#activate');
+    await page.locator('#rule-error').waitFor();
+    await checkVisible('#rule-error');
+    await checkVisible('#notice');
+    assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-invalid')), 'true');
+    await page.locator('.rule-name').last().fill('Second rule');
+    await page.locator('.subjects').last().fill(Array.from({ length: 199 }, (_, i) => 'did:plc:longidentifieraccountno' + i).join('\n'));
+    await page.click('#preview');
+    await page.locator('#once-top').waitFor();
+    assert.equal(await page.locator('#result-rows tr').count(), 25);
+    await checkVisible('#once-top');
+    assert.match(await page.textContent('#once-top'), /200 accounts/);
+    await page.locator('#preview-pages').getByText('Next').click();
+    assert.match(await page.textContent('#preview-pages'), /26–50 of 200/);
+    await page.click('#once-top');
+    await page.locator('#view-batch').waitFor();
+    await checkVisible('#notice');
+    await page.locator('.rule-name').first().fill('New name');
+    await page.locator('#batch-impact').waitFor();
+    await page.click('#activate');
+    await page.getByText('Rules saved and activated.').waitFor();
+    const [history] = await admin('history', 'page');
+    assert.equal(history.interruptedBatches[0].candidates.total, 200);
+    await admin('rules', 'discard', history.interruptedBatches[0].previewId);
+    await app.admin({ did: alice, args: ['submit', '-'], draft: { dids: [target] } });
+    await page.click('#history-tab');
+    const keep = page.locator('#tracked').getByRole('button', { name: 'Keep', exact: true });
+    await keep.waitFor();
+    for (const width of [320, 375, 420]) {
+      await page.setViewportSize({ width, height: 812 });
+      assert.ok(await page.evaluate(() => {
+        const table = document.getElementById('tracked-table');
+        return table.scrollWidth <= table.clientWidth && document.documentElement.scrollWidth <= innerWidth &&
+          [...table.querySelectorAll('a,button')].every(e => e.getBoundingClientRect().right <= innerWidth);
+      }), 'mobile history overflows at ' + width);
+    }
+    await keep.focus();
+    await app.admin({ did: alice, args: ['submit', '-'], draft: { dids: ['did:plc:later'] } });
+    await page.locator('#tracked tr').nth(1).waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement.closest('tr')?.dataset.key), target);
+    assert.deepEqual(errors, []);
+  });
+}
+
+test('authorization cancellation restores only same-account edits and keeps newer saved rules', async t => {
+  const { app, origin } = await host(t);
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ ignoreHTTPSErrors: true });
+  page.setDefaultTimeout(6000);
+  await page.goto(origin);
+  await page.fill('#account', alice);
+  await page.click('#sign-in');
+  await page.click('#add-rule');
+  await page.fill('.rule-name', 'Earlier');
+  await page.route('**/oauth/callback*', route => route.fulfill({ status: 303, headers: { location: '/?auth=failed' } }));
+  await page.click('#connect');
+  await page.getByText(/could not be completed.*unsaved edits were restored/).waitFor();
+  assert.equal(await page.inputValue('.rule-name'), 'Earlier');
+  await app.admin({ did: alice, args: ['rules', 'activate', '-'], draft: {
+    rules: [{ name: 'Newer', subjects: [target] }],
+  } });
+  await page.click('#connect');
+  await page.locator('#prior-edits').waitFor();
+  assert.match(await page.inputValue('#prior-edits'), /Earlier/);
+  assert.equal(await page.inputValue('.rule-name'), 'Newer');
+  await page.evaluate(() => sessionStorage.setItem('automod-grant-editor',
+    JSON.stringify({ account: 'did:plc:other', policy: { rules: [{ name: 'Other' }] } })));
+  await page.reload();
+  await page.locator('.rule-name').waitFor();
+  assert.equal(await page.inputValue('.rule-name'), 'Newer');
+  assert.equal(await page.locator('#recovered').isVisible(), false);
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('automod-grant-editor')), null);
 });

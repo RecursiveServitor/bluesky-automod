@@ -9,6 +9,7 @@ import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { runCommand } from '../commands.mjs';
 import { migrateHostedAccounts } from '../migration.mjs';
+import { openDatabase } from '../state.mjs';
 import { revisionOf } from '../policy.mjs';
 import { createHostedApp } from './app.mjs';
 import { blockScope, hasBlockGrant } from './oauth.mjs';
@@ -1176,3 +1177,62 @@ for (const mode of ['dashboard', 'operator', 'scheduled', 'submission']) {
     assert.ok(lastRun.finishedAt);
   });
 }
+
+test('extension panels independently page and consume their own previews in reverse order', async t => {
+  const { app, store, newBrowser } = await fixture(t);
+  const dashboard = newBrowser(), device = newBrowser();
+  await app.admin({ did: alice, args: ['invite'] });
+  await signIn(dashboard, alice);
+  function pair(label) {
+    const { token } = store.redeemExtension(store.pairExtension(alice, label, 'manage').code);
+    return async (action, params, expected = 200) => (await device.send('/api/extension/command', {
+      authorization: 'Bearer ' + token, body: { action, ...params }, expected,
+    })).data;
+  }
+  const call = pair('One'), other = pair('Two');
+  t.mock.method(globalThis, 'fetch', async url => {
+    const did = url.searchParams.get('uri').endsWith('/first') ? target : outsider;
+    return Response.json({ likes: [{ actor: { did } }] });
+  });
+  const { previewId: first } = await call('preview', { actor: alice, key: 'first' });
+  const { previewId: second } = await call('preview', { actor: alice, key: 'second' });
+  await other('candidates', { id: first, page: 1 }, 400);
+  await other('queue', { id: second }, 400);
+  for (const [id, did] of [[second, outsider], [first, target]]) {
+    assert.deepEqual((await call('candidates', { id, page: 1 })).candidates, [did]);
+    assert.ok((await call('queue', { id })).queued);
+    await call('queue', { id }, 400);
+  }
+  const [history] = await app.admin({ did: alice, args: ['history'] });
+  assert.deepEqual(history.interruptedBatches.map(job => job.remaining[0].did).sort(), [target, outsider].sort());
+});
+
+test('upgrading extension previews keeps only outstanding previews for their original device', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'automod-upgrade-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const old = openStore(directory);
+  old.invite(alice);
+  const devices = ['pending', 'queued', 'missing'].map(label =>
+    old.redeemExtension(old.pairExtension(alice, label, 'manage').code));
+  old.close();
+  const db = openDatabase(join(directory, 'host.sqlite3'));
+  try {
+    db.exec('DROP TABLE extension_previews');
+    db.prepare("INSERT INTO state_accounts(did,metadata) VALUES (?,'{}')").run(alice);
+    for (const { id, label } of devices) {
+      db.prepare('UPDATE extension_devices SET preview=? WHERE id=?').run(label, id);
+      if (label !== 'missing') db.prepare('INSERT INTO state_previews VALUES (?,?,?)')
+        .run(alice, label, JSON.stringify(label === 'queued' ? { runId: 'running' } : {}));
+    }
+  } finally { db.close(); }
+  for (let pass = 0; pass < 2; pass++) {
+    const store = openStore(directory);
+    try {
+      for (const { id, label, token } of devices) {
+        assert.equal(store.extension(token).id, id);
+        assert.equal(store.ownsPreview(id, label), label === 'pending');
+      }
+      assert.equal(store.ownsPreview(devices[1].id, 'pending'), false);
+    } finally { store.close(); }
+  }
+});

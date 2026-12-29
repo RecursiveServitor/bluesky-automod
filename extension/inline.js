@@ -48,7 +48,8 @@ function button(label, run) {
 }
 
 function install(anchor) {
-  if (controls.has(anchor) || !anchor.isConnected || !target(anchor)) return;
+  if (controls.has(anchor)) return controls.get(anchor).updateLabel();
+  if (!anchor.isConnected || !target(anchor)) return;
   const host = document.createElement('span');
   host.setAttribute('data-automod-control', '');
   const shadow = host.attachShadow({ mode: 'open' });
@@ -68,6 +69,18 @@ function install(anchor) {
   `;
   const menu = document.createElement('div');
   menu.popover = 'auto';
+  let watch;
+  function checkPosition() {
+    if (!menu.matches(':popover-open') || !host.isConnected) return;
+    if (shield.getBoundingClientRect().top !== position.top ||
+        shield.getBoundingClientRect().left !== position.left ||
+        innerWidth !== position.width || innerHeight !== position.height) {
+      menu.hidePopover();
+      return;
+    }
+    watch = requestAnimationFrame(checkPosition);
+  }
+  let position;
   const shield = button('', () => {
     if (menu.matches(':popover-open')) return menu.hidePopover();
     const href = target(anchor);
@@ -81,6 +94,9 @@ function install(anchor) {
       button('Manage author', () => open(href)));
     menu.showPopover();
     const rect = shield.getBoundingClientRect();
+    position = { top: rect.top, left: rect.left, width: innerWidth, height: innerHeight };
+    cancelAnimationFrame(watch);
+    watch = requestAnimationFrame(checkPosition);
     menu.style.left = Math.max(6, Math.min(rect.right - menu.offsetWidth, innerWidth - menu.offsetWidth - 6)) + 'px';
     menu.style.top = (rect.bottom + menu.offsetHeight + 8 < innerHeight ?
       rect.bottom + 4 : Math.max(6, rect.top - menu.offsetHeight - 4)) + 'px';
@@ -103,7 +119,18 @@ function install(anchor) {
   const label = anchor.dataset.testid === 'postDropdownBtn' ? 'Post' :
     anchor.dataset.testid === 'profileHeaderDropdownBtn' ? 'Profile' : 'List';
   shield.title = label + ' · Bluesky automod';
-  shield.setAttribute('aria-label', shield.title);
+  function labelTarget() {
+    const href = target(anchor);
+    const context = blueskyContext(href);
+    if (!context) return;
+    const link = [...(anchor.closest(postItem)?.querySelectorAll('a[aria-label]') ?? [])]
+      .find(a => a.origin + a.pathname === href);
+    const detail = context.type === 'post' ? ' · ' + (link?.getAttribute('aria-label') || context.key) : '';
+    shield.setAttribute('aria-label', shield.title + ' · ' + context.actor + detail);
+  }
+  labelTarget();
+  shield.addEventListener('focus', labelTarget);
+  host.updateLabel = labelTarget;
   shield.className = 'shield';
   shield.innerHTML = '<svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 2 3.5 5.5V11c0 5 4 9 8.5 11 4.5-2 8.5-6 8.5-11V5.5Z"/><path d="m8 11 3 3 5-5"/></svg>';
   shadow.append(style, shield, menu);
