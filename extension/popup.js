@@ -8,7 +8,7 @@ const $ = id => document.getElementById(id);
 const panel = $('context');
 let storage, device, context, status, busy, trigger;
 const launch = new URLSearchParams(location.hash.slice(1));
-let previewOnOpen = launch.get('preview') === '1';
+let previewOnOpen = launch.get('preview');
 
 if (launch.has('target')) {
   document.body.classList.add('panel');
@@ -315,20 +315,26 @@ async function post() {
   panel.append(node('h1', 'Post likes'), node('small', context.actor + ' · ' + context.key));
   if (status.scope !== 'manage') return panel.append(node('p', 'Pair with moderation access to manage likers.'));
   const choice = chooseAction();
-  choice.onchange = () => task(preview);
-  panel.append(row(button('Preview likers', preview, true)));
-  if (previewOnOpen) {
-    previewOnOpen = false;
-    await preview();
+  choice.onchange = () => task(() => preview());
+  panel.append(previewButtons());
+  if (['1', 'list'].includes(previewOnOpen)) {
+    const focusList = previewOnOpen === 'list';
+    previewOnOpen = null;
+    await preview(focusList);
   }
 
-  async function preview() {
+  function previewButtons() {
+    return row(button('Preview likers', () => preview(), true),
+      button('Add likers to list', () => preview(true)));
+  }
+
+  async function preview(focusList = false) {
     const moderation = choice.value;
     const blocking = moderation === 'block';
     const control = choice.parentElement;
     choice.disabled = true;
     panel.replaceChildren(control);
-    const retry = row(button('Preview likers', preview, true));
+    const retry = previewButtons();
     let report;
     try {
       report = await command('preview', { actor: context.actor, key: context.key, moderation });
@@ -366,17 +372,26 @@ async function post() {
           notice('Queued. Follow progress in Moderation history.');
         }), true)));
     }
-    panel.append(node('h2', 'Future checks'));
+    panel.append(node('h2', 'Recurring rule'), node('small', 'Matches current and future likers.'));
     const label = node('label', 'Recurring rule name');
     const input = node('input');
     input.value = 'Likes on ' + context.key;
     label.append(input);
     panel.append(label);
     const select = report.lists?.length ? privateList(report.lists, true) : null;
-    panel.append(save('Create recurring rule', 'watch', () => ({
+    const saveRule = save('Create recurring rule', 'watch', () => ({
       actor: report.subject, key: context.key, moderation, name: input.value.trim(),
       ...(select?.value && { list: select.value }),
-    })));
+    }));
+    panel.append(saveRule);
+    if (select) {
+      select.onchange = () => { saveRule.textContent = select.value ? 'Add likers to list' : 'Create recurring rule'; };
+      if (focusList) select.focus();
+    } else if (focusList) {
+      const createList = button('Create a private list in the dashboard', () => dashboard('rules'));
+      panel.append(row(createList));
+      createList.focus();
+    }
   }
 }
 

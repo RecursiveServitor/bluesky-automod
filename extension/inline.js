@@ -91,6 +91,7 @@ function install(anchor) {
     author.textContent = context.actor;
     menu.replaceChildren(author,
       button('Preview likers', () => open(href, true)),
+      button('Add likers to list', () => open(href, 'list')),
       button('Manage author', () => open(href)));
     menu.showPopover();
     const rect = shield.getBoundingClientRect();

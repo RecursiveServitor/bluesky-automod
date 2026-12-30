@@ -409,6 +409,8 @@ for (const engine of [chromium, firefox]) {
     await shields.nth(1).click();
     await preview.click();
     await shields.nth(1).click();
+    await page.getByRole('button', { name: 'Add likers to list' }).click();
+    await shields.nth(1).click();
     await page.getByRole('button', { name: 'Manage author' }).click();
     const navigate = (url, html) => page.evaluate(({ url, html }) => {
       history.pushState({}, '', url);
@@ -421,7 +423,8 @@ for (const engine of [chromium, firefox]) {
     await page.getByRole('button', { name: 'List · Bluesky automod' }).click();
     const open = (href, preview = false) => ({ type: 'automod-open', href, preview });
     assert.deepEqual(await sent(), [open(root, true), open(base + '/post/reply', true),
-      open(base + '/post/reused', true), open(base), open(base), open(base + '/lists/key')]);
+      open(base + '/post/reused', true), open(base + '/post/reused', 'list'),
+      open(base), open(base), open(base + '/lists/key')]);
     await page.evaluate(() => window.revoke({ type: 'automod-remove' }));
     assert.equal(await page.locator('[data-automod-control]').count(), 0);
     assert.equal(requests.length, 1);
@@ -471,9 +474,11 @@ test('installed Chromium extension opens a private panel and saves a named rule 
   const shield = feed.getByRole('button', { name: 'Post · Bluesky automod' });
   await shield.click();
   const next = ctx.waitForEvent('page');
-  await feed.getByRole('button', { name: 'Preview likers' }).click();
+  await feed.getByRole('button', { name: 'Add likers to list' }).click();
   const panel = await next;
   await panel.getByText('1 proposed block', { exact: true }).waitFor();
+  await panel.getByLabel('Private list').and(panel.locator(':focus')).waitFor();
+  assert.equal((await admin('rules', 'show'))[0].rules.length, 0);
   // Expire the unapproved preview from another dashboard, then retry in place.
   await app.admin({ did: alice, args: ['rules', 'activate', '-'], draft: {
     lists: [{ name: 'Private group' }], allow: ['did:plc:elsewhere'], rules: [],
@@ -489,14 +494,15 @@ test('installed Chromium extension opens a private panel and saves a named rule 
   await panel.getByText('1 proposed mute', { exact: true }).waitFor();
   await panel.getByLabel('Private list').selectOption('Private group');
   await panel.getByLabel('Recurring rule name').fill('From the feed');
-  await panel.getByText('Create recurring rule').click();
+  const addLikers = panel.getByRole('button', { name: 'Add likers to list' });
+  await addLikers.click();
   assert.ok((await panel.textContent('#acting')).includes(alice));
   assert.match(await panel.textContent('#question'), /From the feed.*Private group.*liked/);
   assert.ok((await panel.getAttribute('#source-post', 'href')).endsWith('/post/liked'));
   await panel.keyboard.press('Escape');
   await panel.locator('#confirm').waitFor({ state: 'hidden' });
-  await panel.waitForFunction(() => document.activeElement.textContent === 'Create recurring rule');
-  await panel.getByText('Create recurring rule').click();
+  await panel.waitForFunction(() => document.activeElement.textContent === 'Add likers to list');
+  await addLikers.click();
   await panel.click('#yes');
   await panel.getByText(/Saved. Changes/).waitFor();
   const [policy] = await admin('rules', 'show');
@@ -515,6 +521,47 @@ test('installed Chromium extension opens a private panel and saves a named rule 
   await profile.getByText(/Saved. Changes/).waitFor();
   assert.deepEqual((await admin('rules', 'show'))[0].lists[0].subjects, [target]);
 });
+
+for (const engine of [chromium, firefox]) {
+  test(engine.name() + ' toolbar offers the same private-list shortcut on a post', async t => {
+    const { origin, app } = await host(t);
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ ignoreHTTPSErrors: true });
+    page.setDefaultTimeout(5000);
+    await page.goto(origin);
+    await page.fill('#account', alice);
+    await page.click('#sign-in');
+    await page.locator('#rules-tab').waitFor();
+    const admin = (...args) => app.admin({ did: alice, args });
+    const [pair] = await admin('extension', 'pair', 'manage', 'Toolbar browser');
+    const popup = await openPopup(browser, page, origin, engine.name(), '/post/liked');
+    popup.setDefaultTimeout(5000);
+    await popup.fill('#code', pair.code);
+    await popup.click('#pair button');
+    const addLikers = popup.getByRole('button', { name: 'Add likers to list' });
+    await addLikers.click();
+    const createList = popup.getByRole('button', { name: 'Create a private list in the dashboard' });
+    await createList.and(popup.locator(':focus')).waitFor();
+    await createList.click();
+    assert.match(await popup.evaluate(() => window.lastTabURL), /#view=rules/);
+    await app.admin({ did: alice, args: ['rules', 'activate', '-'], draft: {
+      lists: [{ name: 'Private group' }], rules: [],
+    } });
+    await popup.reload();
+    await addLikers.click();
+    const list = popup.getByLabel('Private list');
+    await list.and(popup.locator(':focus')).waitFor();
+    await list.selectOption('Private group');
+    await addLikers.click();
+    await popup.getByRole('button', { name: 'Save and activate' }).click();
+    await popup.getByText(/Saved. Changes/).waitFor();
+    const [policy] = await admin('rules', 'show');
+    assert.equal(policy.rules[0].list, 'Private group');
+    assert.deepEqual(policy.rules[0].likesOf, ['at://' + target + '/app.bsky.feed.post/liked']);
+    assert.deepEqual(policy.lists[0].subjects, []);
+  });
+}
 
 for (const engine of [chromium, firefox]) {
   test(engine.name() + ' keeps edits through authorization, pages a large preview and preserves live history focus', { timeout: 45000 }, async t => {

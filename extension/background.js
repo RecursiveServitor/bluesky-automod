@@ -47,9 +47,10 @@ async function openPanel(message, sender) {
   if (sender.id !== api.runtime.id || !sender.tab || sender.frameId !== 0 ||
       new URL(sender.url).origin !== 'https://bsky.app' || !await enabled()) return false;
   const target = blueskyContext(message.href);
-  if (!target || (message.preview && target.type !== 'post')) return false;
+  const preview = message.preview === true ? '1' : message.preview;
+  if (!target || (preview && (target.type !== 'post' || !['1', 'list'].includes(preview)))) return false;
   const params = new URLSearchParams({ target: 'https://bsky.app' + new URL(message.href).pathname });
-  if (message.preview === true) params.set('preview', '1');
+  if (preview) params.set('preview', preview);
   const url = api.runtime.getURL('popup.html') + '#' + params;
   if (api.windows?.create) {
     try {

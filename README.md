@@ -123,7 +123,7 @@ The hosted dashboard builds a Firefox or Chromium extension for its own HTTPS or
 3. In the dashboard, give the browser a name and choose **Read only** or **Read and moderate**. Create a pairing code and paste it into the toolbar popup within ten minutes. Each code works once.
 4. Optionally open **Extension settings** in the toolbar popup, select **Show Automod controls on bsky.app** and grant site access. Turn it off there to remove the controls and revoke site access. The toolbar still works without this permission.
 
-Select the shield next to a post’s menu to **Preview likers** or **Manage author**. Choose the action and use **Block once** or **Mute once** for the reviewed accounts, or name a recurring rule, optionally choose a private list, and save it. A profile shield opens that account’s moderation history and controls. A list shield shows coverage or opens the dashboard to review a Snapshot or Mirror.
+Choose **Add likers to list** from the shield next to a post’s menu or from the toolbar popup on the post. Both preview the matches and open the same private list picker. Choose a list and save to match current and future likers. Use **Preview likers** to review candidates for a one-time block or mute. **Manage author** opens the post author’s moderation controls. A moderation-list shield shows coverage or opens the dashboard to review a Snapshot or Mirror.
 
 Actions use the account paired with the extension, even if you switch accounts on Bluesky. Check the account shown in the extension before confirming. The controls work on the Bluesky website. If the site layout changes or a post has no identifiable link, open it and use the toolbar popup.
 

@@ -149,9 +149,12 @@ test('inline registration follows site permission and accepts only local top-fra
   assert.equal(await open({}, { url: 'https://bsky.app.example/' }), false);
   assert.equal(await open({ href: 'https://example.com/profile/b.test' }), false);
   assert.equal(await open({ preview: true }), false);
+  assert.equal(await open({ preview: 'list' }), false);
   assert.equal(panels.length, 0);
   assert.equal(await open(), true);
   assert.equal(panels[0], 'moz-extension://device/popup.html#target=https%3A%2F%2Fbsky.app%2Fprofile%2Fa.example');
+  assert.equal(await open({ href: 'https://bsky.app/profile/a.example/post/key?private=1#x', preview: 'list' }), true);
+  assert.equal(panels[1], 'moz-extension://device/popup.html#target=https%3A%2F%2Fbsky.app%2Fprofile%2Fa.example%2Fpost%2Fkey&preview=list');
   granted = false;
   listeners.removed({ origins: [site] });
   await listeners.startup();
