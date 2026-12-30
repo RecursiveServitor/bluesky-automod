@@ -843,3 +843,64 @@ for (const engine of [chromium, firefox]) {
     assert.deepEqual(errors, []);
   });
 }
+
+for (const engine of [chromium, firefox]) {
+  test(engine.name() + ' settings panels load quietly and keep session failures local', { timeout: 30000 }, async t => {
+    const { origin } = await host(t);
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ ignoreHTTPSErrors: true });
+    page.setDefaultTimeout(6000);
+    await page.goto(origin);
+    await page.fill('#account', alice);
+    await page.click('#sign-in');
+    await page.click('#settings-tab');
+    await page.locator('#feedback').waitFor({ state: 'hidden' });
+
+    // A final visibility assertion alone misses a banner shown for one frame.
+    await page.evaluate(() => {
+      window.notices = [];
+      const notice = document.getElementById('notice');
+      new MutationObserver(records => {
+        for (const record of records) {
+          for (const node of record.addedNodes) window.notices.push(node.textContent);
+        }
+      }).observe(notice, { childList: true });
+    });
+    let requests = 0;
+    await page.route('**/api/sessions', route => {
+      requests++;
+      return route.continue();
+    });
+    await page.click('#extension summary');
+    await page.fill('#device-label', 'Laptop');
+    await page.click('#sessions summary');
+    await page.locator('#browsers').getByText(/This session/).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.notices), []);
+    assert.equal(requests, 1, 'Only the sessions panel needs session data');
+
+    // Hold one read open across a newer refresh. Other settings remain usable
+    // and the older response must not clear the new request's error.
+    const { promise: pending, resolve: hold } = Promise.withResolvers();
+    await page.route('**/api/sessions', route => hold(route), { times: 1 });
+    await page.click('#devices-refresh');
+    const stale = await pending;
+    assert.equal(await page.isEditable('#device-label'), true);
+    assert.equal(await page.isEnabled('#devices-refresh'), true);
+    const failure = 'Could not load sessions.';
+    await page.route('**/api/sessions', route => route.fulfill({ status: 503, json: { error: failure } }), { times: 1 });
+    await page.click('#devices-refresh');
+    await page.locator('#sessions').getByText(failure).waitFor();
+    const finished = page.waitForEvent('requestfinished', request => request === stale.request());
+    await stale.fulfill({ json: { browsers: [], extensions: [] } });
+    await finished;
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    assert.equal(await page.getByText(failure).isVisible(), true);
+    assert.equal(await page.locator('#browsers').getByText(/This session/).isVisible(), true);
+    await page.click('#devices-refresh');
+    await page.getByText(failure).waitFor({ state: 'hidden' });
+    assert.equal(await page.getByText(failure).isVisible(), false);
+    assert.deepEqual(await page.evaluate(() => window.notices), []);
+    assert.equal(await page.inputValue('#device-label'), 'Laptop');
+  });
+}

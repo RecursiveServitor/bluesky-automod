@@ -1124,8 +1124,29 @@ function hidePairing() {
   $('pair-secret').hidden = true;
 }
 
+let deviceRequest = 0;
 async function refreshDevices() {
-  const { browsers, extensions: devices } = await api('sessions');
+  // A slow read must not undo the results of a newer pairing or revocation.
+  const current = ++deviceRequest;
+  const panel = $('sessions');
+  const error = $('sessions-error');
+  panel.setAttribute('aria-busy', 'true');
+  try {
+    const data = await api('sessions');
+    if (current !== deviceRequest) return;
+    renderDevices(data);
+    error.hidden = true;
+    error.textContent = '';
+  } catch (failure) {
+    if (current !== deviceRequest) return;
+    error.textContent = failure.message;
+    error.hidden = false;
+  } finally {
+    if (current === deviceRequest) panel.setAttribute('aria-busy', 'false');
+  }
+}
+
+function renderDevices({ browsers, extensions: devices }) {
   const times = item => 'Created ' + formatTime(item.created * 1000) +
     (item.lastUsed ? ' · Last used ' + formatTime(item.lastUsed * 1000) : '');
   $('browsers').replaceChildren(...browsers.map(item => {
@@ -1157,7 +1178,8 @@ async function refreshDevices() {
   if (!devices.length) $('devices').textContent = 'No paired extensions.';
 }
 $('manage-devices').addEventListener('click', () => {
-  $('sessions').open = true;
+  if ($('sessions').open) refreshDevices();
+  else $('sessions').open = true;
   $('sessions').scrollIntoView();
 });
 $('sign-out-all').addEventListener('click', () => {
@@ -1168,13 +1190,12 @@ $('sign-out-all').addEventListener('click', () => {
   });
 });
 $('sessions').addEventListener('toggle', () => {
-  if ($('sessions').open) task(async () => { await refreshDevices(); notify(''); });
+  if ($('sessions').open) refreshDevices();
 });
 $('extension').addEventListener('toggle', () => {
-  if ($('extension').open) task(async () => { await refreshDevices(); notify(''); });
-  else hidePairing();
+  if (!$('extension').open) hidePairing();
 });
-$('devices-refresh').addEventListener('click', () => task(async () => { await refreshDevices(); notify(''); }));
+$('devices-refresh').addEventListener('click', refreshDevices);
 $('pair-browser').addEventListener('submit', event => {
   event.preventDefault();
   task(async () => {
@@ -1447,7 +1468,6 @@ task(async () => {
   if (hosted && destination === '#extension') {
     showTab('settings');
     $('extension').open = true;
-    await refreshDevices();
     $('extension').scrollIntoView();
   }
   const link = new URLSearchParams(destination.slice(1));
