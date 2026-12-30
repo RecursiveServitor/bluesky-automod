@@ -468,7 +468,7 @@ test('list tokens, membership, overlapping releases and request IDs are isolated
   const a = newBrowser();
   const b = newBrowser();
   const daemon = newBrowser();
-  const first = 'Gentle Willow';
+  const first = 'Example List';
   const second = 'Quiet Lake';
   const manual = 'did:plc:manual';
   const single = 'did:plc:single';
@@ -490,7 +490,7 @@ test('list tokens, membership, overlapping releases and request IDs are isolated
   const rotate = async list => (await a.send('/api/submission-token', { body: { list, action: 'rotate' } })).data.token;
   const one = await rotate(first);
   const two = (await app.admin({ did: alice, args: ['submission-token', 'rotate', second] }))[0].token;
-  assert.equal((await b.send('/api/submission-token?list=Gentle%20Willow')).data.configured, false);
+  assert.equal((await b.send('/api/submission-token?list=' + encodeURIComponent(first))).data.configured, false);
   assert.equal((await a.send('/api/submission-token')).data.configured, false);
   const send = async (token, dids, expected = 200, extra) => (await daemon.send('/api/submissions', {
     authorization: 'Bearer ' + token, expected, body: { requestId: 'batch', dids, ...extra },

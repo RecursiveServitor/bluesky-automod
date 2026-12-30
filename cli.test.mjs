@@ -568,7 +568,7 @@ test('standalone jobs survive process exits and disabling a list withdraws its q
   const draft = configPath + '.edit';
   const save = policy => writeFileSync(draft, JSON.stringify(policy));
   const later = 'did:plc:later';
-  const list = 'Gentle Willow';
+  const list = 'Example List';
   save({ lists: [{ name: list, subjects: [automated] }], rules: [] });
   const [{ previewId }] = plan(run('rules', 'preview', draft));
   const [job] = plan(run('rules', 'queue', previewId));

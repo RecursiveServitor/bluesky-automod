@@ -181,10 +181,10 @@ For the CLI, start with `./automod rules show > edited-rules.json`. Keep the exp
 {
   "allow": [],
   "lists": [
-    { "name": "Gentle Willow", "action": "mute-reposts", "enabled": true, "subjects": ["did:plc:example"], "includes": [] }
+    { "name": "Example List", "action": "mute-reposts", "enabled": true, "subjects": ["did:plc:example"], "includes": [] }
   ],
   "rules": [
-    { "name": "Post likes", "list": "Gentle Willow", "action": "mute-quotes", "likesOf": ["at://did:plc:author/app.bsky.feed.post/3jzfcijpj2z2a"] }
+    { "name": "Post likes", "list": "Example List", "action": "mute-quotes", "likesOf": ["at://did:plc:author/app.bsky.feed.post/3jzfcijpj2z2a"] }
   ]
 }
 ```
@@ -238,8 +238,8 @@ To mute instead, put the action before the source, e.g. `./automod imports previ
 | View sources, counts, last copy times and errors | `./automod imports` |
 | Refresh memberships without writing blocks | `./automod imports sync [LIST]` |
 | Check block and mute coverage | `./automod imports verify [LIST]` |
-| Freeze a mirror | `./automod imports disconnect "Gentle Willow"` |
-| Remove a snapshot membership | `./automod imports remove "Gentle Willow" DID` |
+| Freeze a mirror | `./automod imports disconnect "Example List"` |
+| Remove a snapshot membership | `./automod imports remove "Example List" DID` |
 
 Use `all`, `create`, `blocked`, `held`, `excluded`, `overlap`, a handle or a DID as the inspection filter. Page numbers start at 1. Both `snapshot` and `mirror` accept `except` after a preview ID, including with `disabled`.
 
@@ -315,10 +315,10 @@ In standalone mode the examples use the default `rules.json`. To select another 
 | Run due jobs without evaluating active rules | `./automod recover` |
 | Discard an unfinished preview | `./automod rules discard PREVIEW_ID` |
 | Show list definitions and rule assignments | `./automod lists` |
-| Inspect membership and preview release | `./automod lists inspect "Gentle Willow"` |
+| Inspect membership and preview release | `./automod lists inspect "Example List"` |
 | Explain an account's current and original sources | `./automod lists why DID` |
-| Release exclusive actions, optionally checking the inspection revision | `./automod lists release "Gentle Willow" [REVISION]` |
-| Remove a daemon membership without releasing a block | `./automod lists remove "Gentle Willow" DID` |
+| Release exclusive actions, optionally checking the inspection revision | `./automod lists release "Example List" [REVISION]` |
+| Remove a daemon membership without releasing a block | `./automod lists remove "Example List" DID` |
 | Save and activate | `./automod rules activate edited-rules.json` |
 | Preview active rules | `./automod plan` |
 | Run active rules now | `./automod apply` |
