@@ -1,36 +1,46 @@
 # Bluesky automod
 
-Automate individual Bluesky blocks and private mutes from your own rules or from a batch of account DIDs supplied by another tool. Use the dashboard to preview matches, apply a batch once, or activate rules for recurring checks. The CLI exposes the same rules, actions and history.
+Bluesky automod lets you mute or block a group of accounts without publishing a list. You can also hide someone’s reposts or quote posts while keeping their original posts in your feed.
 
-**Bluesky publishes the individual block records.** Your list names, memberships, rules, matched posts, ownership history, and daemon receipts stay in automod's private state.
+Enter a few usernames, paste a post link to find people who liked it, or [import a Bluesky moderation list](#import-from-bluesky). Preview who would be affected, then apply the changes once or let Automod check for new matches automatically.
 
-- Sign in with Bluesky or run an invite-only instance. [Hosted dashboard](#hosted-dashboard)
-- Inspect and manage blocks and mutes from the [Firefox and Chromium toolbar popup](#browser-extension).
-- Group rules, people and submissions. [Private lists](#private-lists)
-- Migrate public moderation lists in bulk. [Import from Bluesky](#import-from-bluesky)
-- Run the CLI for one account or open a dashboard over SSH. [Standalone mode](#standalone-mode)
-- Keep your own automation and send automod the DIDs to moderate. [Daemon integration](#daemon-integration)
+**Mutes are private. Individual blocks are public on Bluesky.** Automod keeps your rules, [private lists](#private-lists) and moderation history on the computer running the dashboard. Choose a host you trust.
 
-## Moderation actions
+[Use the dashboard](#hosted-dashboard) · [Browser extension](#browser-extension) · [Host your own](#run-a-hosted-instance) · [Run locally](#standalone-mode) · [CLI](#cli-reference) · [Daemon integration](#daemon-integration)
 
-Choose an action on a rule, a private list, an import or a daemon submission. Use the same values in JSON and the CLI.
-
-| Action | `action` value | What changes on Bluesky |
-| --- | --- | --- |
-| Block | `block` | Creates a public individual block. This remains the default. |
-| Mute | `mute` | Privately mutes the account. |
-| Mute reposts | `mute-reposts` | Privately hides posts this account reposts. |
-| Mute quote posts | `mute-quotes` | Privately hides this account's quote posts. |
-
-An explicit rule action overrides its private list's default. Without a list, an unspecified action means Block. Included lists keep their source actions. The allowlist and your own account are always excluded. When several active rules match one DID, Block wins, then Mute. Matching both partial mutes hides reposts and quote posts while keeping original posts visible.
-
-**Changing a rule does not remove existing blocks.** If you want to switch an already blocked account to a mute, save the mute rule, release the managed block in **Moderation history**, then run the rules. A block hold and a mute hold are independent. Changing a list default affects future checks. The action on a previously approved batch cannot silently change.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/rules-dark.png">
+  <img src="docs/screenshots/rules.png" alt="Four rules in the dashboard mute book club reposts, mute accounts to avoid spoilers, hide match day quote posts, and block repeat spammers.">
+</picture>
 
 ## Hosted dashboard
 
-1. Ask the operator to invite your Bluesky account, then open the dashboard and sign in with Bluesky.
-2. Open a rule and choose **Preview this rule** to inspect its matches in isolation. Use the footer **Preview** to check the entire editor, including manual list members, imports, and daemon memberships. Public blocks, private mutes, holds and exclusions are counted separately.
-3. Choose **Block once**, **Mute once** or **Apply once** (mixed actions) to queue the changes from that preview, or **Save and activate** to make the editor contents the active rules. Saving takes effect for future checks. **Run saved rules** starts an immediate check.
+Ask the person running the dashboard to invite your Bluesky account and send you the link. Open it and choose **Sign in with Bluesky**. You can also [run your own dashboard](#run-a-hosted-instance).
+
+### Try your first rule
+
+A rule tells Automod which accounts to look for and what to do when it finds them. Say you enjoy your book club’s reviews, but you’d like to hide the members’ reposts.
+
+1. Go to **Settings → Enable muting** and approve the permissions on Bluesky.
+2. On the **Rules** tab, choose **Add rule**. Name it *Book club reposts* and set **Action** to **Mute reposts (private)**.
+3. Enter the members’ Bluesky handles under **Accounts**, one per line. To make an exception across all rules, add that person’s handle to the **Allowlist**.
+4. Choose **Preview this rule**. You can review the results without changing anything on Bluesky.
+
+In this example, the rule matches three accounts. Automod skips `@bookmark.example` because it’s on the allowlist.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/preview-dark.png">
+  <img src="docs/screenshots/preview.png" alt="The preview proposes muting reposts from @ink.example and @pen.example. It marks @bookmark.example as excluded and offers a Mute once button for two accounts.">
+</picture>
+
+- **Mute once** applies the changes in this preview without saving a new rule. The mutes don’t expire.
+- **Save and activate** saves all your rules for regular checks. Use **Preview** at the bottom of the page to review everything first, including other rules and list members.
+
+Open **Moderation history** to see which rule matched each account and [restore a previous mute](#mute-ownership-and-recovery) or [undo a block](#block-ownership-and-recovery).
+
+### Previews and saved rules
+
+The one-time button reads **Block once** for blocks or **Apply once** for a mix of blocks and mutes. The full preview counts public blocks, private mutes, holds and exclusions separately. It includes manual list members, imports and daemon submissions.
 
 On the hosted dashboard, **Run saved rules** starts a background check. You can close the tab or reload it. The status bar shows when accounts are being checked, then counts confirmed changes for this attempt against the planned total. Already blocked, held and excluded accounts do not count as new blocks. Read-only operations such as browsing history and inspecting lists remain available. Concurrent writes, including saving a preview, still require exclusive access to the account.
 
@@ -50,7 +60,22 @@ Use **From post** to start a rule from a Bluesky post link. Large previews show 
 
 Rules match explicit accounts or people who liked a specified public post. The editor and CLI rule import accept handles, DIDs, Bluesky post links, and AT post URIs. The allowlist takes priority. Automod reads likes from the public Bluesky AppView without signing in. Cached results can lag.
 
-### Run a hosted instance
+## Moderation actions
+
+Choose an action on a rule, a private list, an import or a daemon submission. Use the same values in JSON and the CLI.
+
+| Action | `action` value | What changes on Bluesky |
+| --- | --- | --- |
+| Block | `block` | Creates a public individual block. This remains the default. |
+| Mute | `mute` | Privately mutes the account. |
+| Mute reposts | `mute-reposts` | Privately hides posts this account reposts. |
+| Mute quote posts | `mute-quotes` | Privately hides this account's quote posts. |
+
+An explicit rule action overrides its private list's default. Without a list, an unspecified action means Block. Included lists keep their source actions. The allowlist and your own account are always excluded. When several active rules match one DID, Block wins, then Mute. Matching both partial mutes hides reposts and quote posts while keeping original posts visible.
+
+**Changing a rule does not remove existing blocks.** If you want to switch an already blocked account to a mute, save the mute rule, release the managed block in **Moderation history**, then run the rules. A block hold and a mute hold are independent. Changing a list default affects future checks. The action on a previously approved batch cannot silently change.
+
+## Run a hosted instance
 
 You’ll need Linux, Node.js 22.13 or later, Bash, and `flock` from util-linux. Run the app as a service user with a persistent state directory owned by that user with mode `0700`.
 
@@ -249,6 +274,13 @@ Automod reads your own moderation lists from your repository. For other creators
 
 ## Mute ownership and recovery
 
+Open **Moderation history** to see the accounts Automod muted and why. In the book club example, select **Restore previous mute** next to either account to see its reposts again. Automod puts that mute on hold so the next check won’t reapply it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/history-dark.png">
+  <img src="docs/screenshots/history.png" alt="Moderation history shows two accounts managed by the Book club reposts rule. Each has controls to keep the mute manually or restore its previous setting.">
+</picture>
+
 Automod checks private viewer settings before writing. A sufficient manual mute remains yours. When extending a narrower manual mute, automod saves the original scope so **Restore previous mute** can restore it. **Keep mute manually** gives up ownership and leaves the setting in place. **Clear mute hold** lets future checks manage the account again. Undo restores an earlier managed scope when the run extended it. Pruning can narrow a managed mute to the remaining matches plus its manual baseline.
 
 Bluesky replaces the mute setting for an account and provides no per-write record ID. Automod checks again immediately before changing it. An observed outside edit or uncertain write puts the mute on hold for review. A mute hidden by a Bluesky list is skipped. Identical manual re-mutes and changes in the interval between the last read and write cannot be distinguished reliably.
@@ -304,7 +336,7 @@ From the CLI, find the `previewId` in `./automod history page` under `interrupte
 
 ## CLI reference
 
-In standalone mode the examples use the default `rules.json`. To select another configuration, put `--config FILE` before the command. In hosted mode, replace `./automod` with `./automod remote DID`.
+The command line gives you access to the same rules, actions and history as the dashboard. In standalone mode the examples use the default `rules.json`. To select another configuration, put `--config FILE` before the command. In hosted mode, replace `./automod` with `./automod remote DID`.
 
 | Operation | Command |
 | --- | --- |
@@ -378,7 +410,7 @@ Use `./automod submit candidates.json [LIST]` or `./automod remote DID submit ca
 | Hosted | `host.sqlite3` in `BSKY_AUTOMOD_HOST_DIR`, which defaults to the standalone state directory's `hosted` subdirectory |
 | Standalone | `state.sqlite3` in `BSKY_AUTOMOD_STATE_DIR`, which defaults to `${XDG_STATE_HOME:-$HOME/.local/state}/bluesky-automod` |
 
-Keep state directories private. Hosted OAuth grants, temporary authorization values and client signing keys are encrypted individually with AES-256-GCM. Each record is bound to its namespace and key. Rules, history, account IDs, memberships and other app state remain readable in SQLite. Browser, extension and daemon credentials are stored as hashes.
+Automod stores list names and memberships, matched posts, ownership history and daemon receipts locally. Keep state directories private. Hosted OAuth grants, temporary authorization values and client signing keys are encrypted individually with AES-256-GCM. Each record is bound to its namespace and key. Rules, history, account IDs, memberships and other app state remain readable in SQLite. Browser, extension and daemon credentials are stored as hashes.
 
 ### State key
 
