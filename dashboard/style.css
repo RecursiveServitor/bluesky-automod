@@ -33,6 +33,36 @@ a { color: var(--accent-dark); text-underline-offset: .15em; }
 button, input, textarea, select { font: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: wait; opacity: .58; }
+
+/* Delay the local progress line. It never takes up space or moves a control. */
+:is(button[data-pending], #history-view[aria-busy=true] #refresh-history,
+    #imports-view[aria-busy=true] #imports-heading, details[aria-busy=true] > summary,
+    #imports-view:has(#discovered[aria-busy=true]) #discover,
+    #history-view:has(+ #result-view[aria-busy=true]) #preview-prune,
+    #rules-view:has(#members[aria-busy=true]) #lists-heading,
+    #import-members[aria-busy=true] h4, #import-status[aria-busy=true] #verify-all,
+    #events summary:has(~ [aria-busy=true]), #tracked button:has(+ [aria-busy=true]),
+    #imported [aria-busy=true] > button:first-of-type, #imported article[aria-busy=true] > strong) {
+  position: relative;
+  cursor: progress;
+  &::after {
+    content: "";
+    position: absolute;
+    pointer-events: none;
+    inset: auto 5% 0;
+    height: 2px;
+    background: currentColor;
+    animation: pending 1s .35s ease-in-out infinite alternate backwards;
+    @media (prefers-reduced-motion: reduce) {
+      animation: waiting 0s .35s backwards;
+    }
+  }
+}
+@keyframes pending {
+  from { opacity: 0; transform: scaleX(.2); }
+  to { opacity: 1; transform: scaleX(1); }
+}
+@keyframes waiting { from { opacity: 0; } to { opacity: 1; } }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
 .frame { max-width: 76rem; margin-inline: auto; padding-inline: clamp(1rem, 3vw, 2.5rem); }
 .masthead { color: #fff; background: linear-gradient(110deg, var(--nav) 20%, #1a3360); }

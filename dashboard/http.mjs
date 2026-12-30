@@ -10,6 +10,7 @@ const assets = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/badges.js': ['badges.js', 'text/javascript; charset=utf-8'],
   '/badges.css': ['badges.css', 'text/css; charset=utf-8'],
+  '/operations.js': ['operations.js', 'text/javascript; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
   '/login.js': ['login.js', 'text/javascript; charset=utf-8'],

@@ -354,7 +354,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           if (path === '/oauth/jwks.json') return send(response, 200, oauth.jwks);
           if (path === '/oauth/callback') return await finishFlow(clientCookies, browser, url.searchParams, response, request.headers['user-agent']);
           if (path === '/') return await serveAsset(response, browser ? '/' : '/login.html');
-          if (path === '/style.css' || path === '/login.js' || (browser && ['/app.js', '/badges.js', '/badges.css'].includes(path))) {
+          if (path === '/style.css' || path === '/login.js' || (browser && ['/app.js', '/operations.js', '/badges.js', '/badges.css'].includes(path))) {
             return await serveAsset(response, path);
           }
           if (path === '/api/events' && browser) return events.subscribe(browser, response);
@@ -363,7 +363,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           }
           if (path === '/api/sessions' && browser) return send(response, 200, sessions(browser.did, ['sessions', 'list'], browser));
           if (path === '/api/session' && browser) {
-            return send(response, 200, { hosted: true, authorized: await oauth.hasGrant(browser.did), ...await muteAccess(browser.did) });
+            return send(response, 200, { hosted: true, account: browser.did, authorized: await oauth.hasGrant(browser.did), ...await muteAccess(browser.did) });
           }
           if (path === '/api/submission-token' && browser) {
             const list = url.searchParams.get('list');

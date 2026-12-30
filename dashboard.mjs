@@ -56,6 +56,16 @@ async function main() {
   const config = resolve(values.config);
   await runCli(config, ['rules', 'show']);
 
+  // The standalone CLI takes one exclusive lock, even for reads. Queue this
+  // dashboard's subprocesses in arrival order so independent panels do not
+  // cause each other to fail with 409. External lock conflicts still surface.
+  let pending = Promise.resolve();
+  function invoke(args, input) {
+    const result = pending.then(() => runCli(config, args, input));
+    pending = result.then(() => {}, () => {});
+    return result;
+  }
+
   const server = createServer(async (request, response) => {
     responseHeaders(response);
     try {
@@ -86,7 +96,7 @@ async function main() {
         if (await serveAsset(response, url.pathname)) return;
       }
       const body = request.method === 'POST' ? await bodyOf(request) : undefined;
-      send(response, 200, await api((args, input) => runCli(config, args, input), request.method, url, body));
+      send(response, 200, await api(invoke, request.method, url, body));
     } catch (error) {
       if (!response.destroyed) {
         send(response, error.status ?? 500, { error: error.status ? error.message : 'Dashboard request failed.' });

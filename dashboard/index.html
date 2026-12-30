@@ -21,10 +21,10 @@
         <p id="account">Loading account…</p></div>
       </div>
       <div class="run-controls" role="group" aria-label="Automation controls">
-        <button id="pause" type="button" class="button quiet" data-busy aria-label="Pause automation" title="Pause automation">
+        <button id="pause" type="button" class="button quiet" aria-label="Pause automation" title="Pause automation" data-command="pause" disabled>
           <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path id="pause-icon" d="M8 5v14M16 5v14"/></svg><span id="pause-label">Pause</span>
         </button>
-        <button id="apply" title="Run saved rules now" type="button" class="button light" data-busy><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16l13-8z"/></svg><span>Run saved<span class="long-label"> rules</span></span></button>
+        <button id="apply" title="Run saved rules now" type="button" class="button light" data-command="apply" disabled><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16l13-8z"/></svg><span>Run saved<span class="long-label"> rules</span></span></button>
       </div>
     </div>
     <nav class="tabs frame" aria-label="Dashboard">
@@ -39,7 +39,7 @@
     <div class="live-banner">
       <div class="run-strip">
         <span id="connection" hidden></span>
-        <button id="connect" type="button" class="button secondary" data-busy hidden>Enable automation</button>
+        <button id="connect" type="button" class="button secondary" hidden data-command="authorization">Enable automation</button>
         <span id="schedule">Loading schedule status…</span>
         <span id="last-run" role="status"></span>
         <span id="progress-warning" hidden>Live updates unavailable. Retrying…</span>
@@ -57,21 +57,21 @@
       <div id="hosted-controls" class="hosted-controls" hidden>
         <div><strong>Account and automation</strong><p id="account-did"></p><p id="mute-access"></p></div>
         <div class="button-row">
-          <button id="enable-mutes" type="button" class="button secondary" data-busy hidden>Enable muting</button>
-          <button id="disconnect" type="button" class="button secondary" data-busy hidden>Disconnect automation</button>
-          <button id="sign-out" type="button" class="button subtle" data-busy>Sign out</button>
+          <button id="enable-mutes" type="button" class="button secondary" hidden data-command="authorization">Enable muting</button>
+          <button id="disconnect" type="button" class="button secondary" hidden data-command="authorization">Disconnect automation</button>
+          <button id="sign-out" type="button" class="button subtle" data-command="logout">Sign out</button>
         </div>
       </div>
       <details id="sessions" class="panel allow-panel" hidden>
         <summary>Sessions and devices</summary>
         <div class="button-row"><h3>Dashboard sessions</h3>
-          <button type="button" class="button subtle" id="devices-refresh" data-busy>Refresh</button></div>
+          <button type="button" class="button subtle" id="devices-refresh">Refresh</button></div>
         <p id="sessions-error" class="notice error" role="alert" hidden></p>
         <div id="browsers"></div>
         <h3>Browser extensions</h3>
         <div id="devices"></div>
         <p>Signing out everywhere ends all dashboard sessions and revokes paired extensions and pending codes. Automation and daemon tokens stay active.</p>
-        <button type="button" class="button secondary" id="sign-out-all" data-busy>Sign out everywhere</button>
+        <button type="button" class="button secondary" id="sign-out-all" data-command="logout">Sign out everywhere</button>
       </details>
       <details id="extension" class="panel allow-panel" hidden>
         <summary>Browser extension</summary>
@@ -80,48 +80,48 @@
         <p>In Firefox, open <code>about:debugging#/runtime/this-firefox</code> and load the ZIP as a temporary add-on.
           For Chromium, unzip it and choose Developer mode → Load unpacked in <code>chrome://extensions</code>.</p>
         <form class="button-row" id="pair-browser">
-          <label>Device name<input id="device-label" required maxlength="80" placeholder="Home Firefox"></label>
-          <label>Access<select id="device-scope" data-busy>
+          <label>Device name<input data-command="pair" id="device-label" required maxlength="80" placeholder="Home Firefox"></label>
+          <label>Access<select data-command="pair" id="device-scope">
             <option value="read">Read only</option>
             <option value="manage">Read and moderate</option>
           </select></label>
-          <button class="button primary" data-busy>Create pairing code</button>
+          <button class="button primary" data-command="pair">Create pairing code</button>
         </form>
         <p>Read access includes private history, list names and automation status. Moderation also allows individual blocks and mutes, one-time batches, rule additions and pausing or resuming automation.</p>
         <div id="pair-secret" hidden>
           <p>Paste this single-use code into the toolbar popup within 10 minutes. Treat it as a password.</p>
           <code id="pair-code"></code>
-          <button type="button" class="button secondary" id="copy-code" data-busy>Copy code</button>
+          <button type="button" class="button secondary" id="copy-code" data-command="copy-code">Copy code</button>
         </div>
         <button type="button" class="button subtle" id="manage-devices">Manage sessions and devices</button>
       </details>
       <details id="submission-settings" class="panel allow-panel" hidden>
         <summary>Daemon integration</summary>
         <p>Submit account DIDs to <code>POST /api/submissions</code> with a bearer token. Set <code>action</code> to <code>block</code>, <code>mute</code>, <code>mute-reposts</code> or <code>mute-quotes</code>. Omitting it uses the list default, or Block for unlisted submissions.</p>
-        <label>Token destination <select id="token-list" data-busy><option value="">Unlisted submissions</option></select></label>
-        <fieldset id="token-actions">
+        <label>Token destination <select id="token-list" data-command="token"><option value="">Unlisted submissions</option></select></label>
+        <fieldset id="token-actions" data-command="token">
           <legend>Allowed actions for the next token</legend>
           <div class="button-row">
-            <label><input data-busy type="checkbox" value="block" checked>Block</label>
-            <label><input data-busy type="checkbox" value="mute" checked>Mute</label>
-            <label><input data-busy type="checkbox" value="mute-reposts" checked>Mute reposts</label>
-            <label><input data-busy type="checkbox" value="mute-quotes" checked>Mute quotes</label>
+            <label><input type="checkbox" value="block" checked>Block</label>
+            <label><input type="checkbox" value="mute" checked>Mute</label>
+            <label><input type="checkbox" value="mute-reposts" checked>Mute reposts</label>
+            <label><input type="checkbox" value="mute-quotes" checked>Mute quotes</label>
           </div>
         </fieldset>
         <p id="submission-status"></p>
         <div class="button-row">
-          <button id="rotate-submission-token" type="button" class="button secondary" data-busy hidden>Create token</button>
-          <button id="revoke-submission-token" type="button" class="button secondary" data-busy hidden>Revoke token</button>
+          <button id="rotate-submission-token" type="button" class="button secondary" hidden data-command="token">Create token</button>
+          <button id="revoke-submission-token" type="button" class="button secondary" hidden data-command="token">Revoke token</button>
         </div>
         <div id="submission-secret" hidden>
           <p>Copy this token now. It is shown once.</p>
           <code id="submission-token-value"></code>
-          <button id="copy-submission-token" type="button" class="button secondary" data-busy>Copy token</button>
+          <button id="copy-submission-token" type="button" class="button secondary" data-command="copy-token">Copy token</button>
         </div>
       </details>
     </section>
 
-    <section id="rules-view" aria-labelledby="rules-heading">
+    <section id="rules-view" inert aria-labelledby="rules-heading">
       <div class="workspace">
         <div class="rule-editor">
           <div class="section-head rule-actions">
@@ -131,8 +131,8 @@
             </div>
             <div class="button-row">
               <button id="jump-lists" type="button" class="button subtle">Private lists</button>
-              <button id="add-rule" type="button" class="button secondary" data-busy><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Add rule</button>
-              <button id="from-post" type="button" class="button primary" data-busy><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 15l6-6M7 10l-2 2a5 5 0 0 0 7 7l2-2M10 7l2-2a5 5 0 0 1 7 7l-2 2"/></svg>From post</button>
+              <button id="add-rule" type="button" class="button secondary"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Add rule</button>
+              <button id="from-post" type="button" class="button primary"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 15l6-6M7 10l-2 2a5 5 0 0 0 7 7l2-2M10 7l2-2a5 5 0 0 1 7 7l-2 2"/></svg>From post</button>
             </div>
           </div>
           <details class="panel allow-panel" id="recovered" hidden>
@@ -167,7 +167,7 @@
             </div>
             <form class="button-row" id="new-list">
               <input id="list-name" aria-label="New list name" placeholder="List name" required>
-              <button type="submit" class="button secondary" data-busy>Add list</button>
+              <button type="submit" class="button secondary">Add list</button>
             </form>
             <div id="list-cards" class="rule-list"></div>
           </section>
@@ -190,15 +190,15 @@
             <tbody id="member-rows"></tbody>
           </table>
         </div>
-        <button id="release-list" type="button" class="button secondary" data-busy>Release exclusive actions</button>
+        <button id="release-list" type="button" class="button secondary" data-command="list-members">Release exclusive actions</button>
       </section>
       <div class="editor-footer">
         <div><span id="dirty" role="status"></span><span id="scope-note" hidden>Saving includes hidden rules.</span>
           <p id="batch-impact" hidden></p>
         </div>
         <div class="button-row">
-          <button id="preview" type="button" class="button secondary" data-busy>Preview</button>
-          <button id="activate" type="button" class="button primary" data-busy>Save and activate</button>
+          <button id="preview" type="button" class="button secondary" data-command="preview">Preview</button>
+          <button id="activate" type="button" class="button primary" data-command="policy">Save and activate</button>
         </div>
       </div>
     </section>
@@ -209,20 +209,20 @@
           <h2 id="imports-heading">Import from Bluesky</h2>
           <p>Copy public moderation lists into private lists. The public originals stay unchanged.</p>
         </div>
-        <button id="discover" type="button" class="button secondary" data-busy>Find my lists</button>
+        <button id="discover" type="button" class="button secondary">Find my lists</button>
       </div>
       <div class="panel history-panel">
         <div id="discovered" hidden>
           <div class="button-row">
             <h3>Your moderation lists</h3>
-            <button type="button" id="select-lists" class="button subtle" data-busy>Select all</button>
+            <button type="button" id="select-lists" class="button subtle">Select all</button>
           </div>
           <div id="public-lists"></div>
         </div>
-        <label>Action for imported lists<select id="import-action" data-busy></select></label>
+        <label>Action for imported lists<select id="import-action"></select></label>
         <label for="import-links">Public list links or AT URIs</label>
         <textarea id="import-links" rows="2" placeholder="One link per line"></textarea>
-        <button id="preview-import" type="button" class="button secondary" data-busy>Preview import</button>
+        <button id="preview-import" type="button" class="button secondary" data-command="import-preview">Preview import</button>
         <section id="import-review" tabindex="-1" hidden>
           <h3>Import preview</h3>
           <div id="import-names"></div>
@@ -232,7 +232,7 @@
               <h4 id="import-members-heading">Review accounts</h4>
               <p>Skip an account across these imports, including future mirror updates. Other rules and existing blocks and mutes are unaffected.</p>
               <form id="import-search" class="button-row">
-                <select id="import-filter" aria-label="Filter preview" data-busy>
+                <select id="import-filter" aria-label="Filter preview">
                   <option value="all">All accounts</option>
                   <option value="create">Would apply</option>
                   <option value="blocked">Already covered</option>
@@ -241,8 +241,8 @@
                   <option value="overlap">On multiple lists</option>
                 </select>
                 <input id="import-account" type="search" aria-label="Find account in preview" placeholder="@handle or DID" maxlength="2048" autocapitalize="none" spellcheck="false">
-                <button class="button secondary" type="submit" data-busy>Find account</button>
-                <button class="button subtle" type="button" id="import-reset" data-busy>Show all</button>
+                <button class="button secondary" type="submit">Find account</button>
+                <button class="button subtle" type="button" id="import-reset">Show all</button>
               </form>
               <div id="import-pages" class="button-row" tabindex="-1" aria-live="polite"></div>
               <div id="import-rows"></div>
@@ -252,15 +252,15 @@
               </details>
             </section>
             <label for="import-mode">Membership source</label>
-            <select id="import-mode" data-busy>
+            <select id="import-mode">
               <option value="snapshot">Snapshot · Copy once</option>
               <option value="mirror">Mirror · Keep in sync</option>
             </select>
             <p id="mode-help"></p>
-            <label><input id="import-enable" type="checkbox" checked data-busy> Enable automation and queue missing actions</label>
+            <label><input id="import-enable" type="checkbox" checked> Enable automation and queue missing actions</label>
             <strong id="import-estimate" role="status"></strong>
             <p>Blocks are public. Mutes are private. The app respects saved allowlists, holds and automation pause.</p>
-            <button id="commit-import" type="button" class="button primary" data-busy>Import snapshot</button>
+            <button id="commit-import" type="button" class="button primary" data-command="policy">Import snapshot</button>
           </div>
         </section>
       </div>
@@ -271,8 +271,8 @@
             <p>Verify coverage before retiring a public list. Check any holds and exclusions separately.</p>
           </div>
           <div class="button-row">
-            <button id="sync-all" type="button" class="button secondary" data-busy>Sync mirrors</button>
-            <button id="verify-all" type="button" class="button secondary" data-busy>Verify all</button>
+            <button id="sync-all" type="button" class="button secondary" data-command="mirrors">Sync mirrors</button>
+            <button id="verify-all" type="button" class="button secondary">Verify all</button>
           </div>
         </div>
         <div id="imported"></div>
@@ -286,8 +286,8 @@
           <p>Tracked blocks and mutes, manual overrides, and the rules that matched.</p>
         </div>
         <div class="button-row">
-          <button id="refresh-history" type="button" class="button secondary" data-busy>Refresh</button>
-          <button id="preview-prune" type="button" class="button secondary" data-busy>Review obsolete actions</button>
+          <button id="refresh-history" type="button" class="button secondary">Refresh</button>
+          <button id="preview-prune" type="button" class="button secondary">Review obsolete actions</button>
         </div>
       </div>
 
@@ -295,8 +295,8 @@
         <label for="history-account">Find an account</label>
         <div class="button-row">
           <input id="history-account" type="search" placeholder="@handle or DID" maxlength="2048" autocapitalize="none" spellcheck="false">
-          <button type="submit" class="button primary" data-busy>Search</button>
-          <button type="button" class="button secondary" id="history-clear" data-busy hidden>Show all</button>
+          <button type="submit" class="button primary">Search</button>
+          <button type="button" class="button secondary" id="history-clear" hidden>Show all</button>
         </div>
         <p id="history-filter" class="detail" role="status"></p>
       </form>
@@ -342,7 +342,7 @@
         <button id="close-result" type="button" class="button secondary">Close</button>
       </div>
       <div class="button-row preview-toolbar">
-        <button id="once-top" type="button" class="button primary" data-busy hidden>Block once</button>
+        <button id="once-top" type="button" class="button primary" hidden>Block once</button>
         <div id="preview-pages" class="button-row" tabindex="-1" aria-live="polite"></div>
       </div>
       <div id="result-table" class="table-wrap">
@@ -353,7 +353,7 @@
       </div>
       <div id="preview-actions" class="button-row" hidden>
         <div id="bottom-summary" class="outcomes"></div>
-        <button id="once" type="button" class="button primary" data-busy>Block once</button>
+        <button id="once" type="button" class="button primary">Block once</button>
       </div>
     </section>
   </main>
@@ -363,16 +363,16 @@
       <summary><span class="rule-title"></span><span class="rule-meta"><span class="rule-info"></span><span class="disabled-list" hidden>List disabled</span></span><span class="rule-moderation"></span></summary>
       <div class="rule-head">
         <label>Rule name <input class="rule-name" type="text" placeholder="Personal exclusions"></label>
-        <label>Private list <select class="rule-list-name" data-busy></select></label>
-        <label>Action <select class="rule-action" data-busy></select></label>
+        <label>Private list <select class="rule-list-name"></select></label>
+        <label>Action <select class="rule-action"></select></label>
       </div>
       <div class="rule-fields">
         <label>Accounts <textarea class="subjects" rows="3" placeholder="One handle or DID per line"></textarea></label>
         <label>People who liked these posts <textarea class="posts" rows="3" placeholder="One Bluesky post link per line"></textarea></label>
       </div>
       <div class="button-row rule-buttons">
-        <button type="button" class="button secondary preview-rule" data-busy>Preview this rule</button>
-        <button type="button" class="button subtle remove-rule" data-busy>Remove rule</button>
+        <button type="button" class="button secondary preview-rule">Preview this rule</button>
+        <button type="button" class="button subtle remove-rule">Remove rule</button>
       </div>
     </details>
   </template>

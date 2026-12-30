@@ -193,6 +193,9 @@ for (const engine of [chromium, firefox]) {
     await page.locator('#notice').getByText('Hold cleared.').waitFor();
     await page.click('#pause');
     await page.locator('#schedule.paused').waitFor();
+    // An unrelated pause must not clear the user's previous confirmation.
+    assert.equal(await page.textContent('#notice'), 'Hold cleared.');
+    await page.click('#dismiss');
     assert.equal(await page.isVisible('#feedback'), false);
     await page.setViewportSize({ width: 375, height: 812 });
     await page.click('#settings-tab');
@@ -828,7 +831,15 @@ for (const engine of [chromium, firefox]) {
     const group = page.locator('#events details[open]');
     await group.locator('.run-pages').getByText('1–25 of 28').waitFor();
     assert.equal(await group.locator('.event-row').count(), 25);
-    await group.getByText('Next', { exact: true }).click();
+    const next = group.getByText('Next', { exact: true });
+    const details = request => Boolean(request.postDataJSON()?.run);
+    const original = await group.locator('.event-row').allTextContents();
+    const pageTwo = await holdRequest(page, 'history/page', () => next.click(), details);
+    assert.deepEqual(await group.locator('.event-row').allTextContents(), original);
+    assert.equal(await group.getByText('1–25 of 28').isVisible(), true);
+    await pageTwo({ status: 503, json: { error: 'Detail read failed' } });
+    assert.deepEqual(await group.locator('.event-row').allTextContents(), original);
+    await group.getByText('Try again', { exact: true }).click();
     await group.getByText('26–28 of 28').waitFor();
     assert.equal(await group.locator('.event-row').count(), 3);
     await page.click('#refresh-history');
@@ -902,5 +913,261 @@ for (const engine of [chromium, firefox]) {
     assert.equal(await page.getByText(failure).isVisible(), false);
     assert.deepEqual(await page.evaluate(() => window.notices), []);
     assert.equal(await page.inputValue('#device-label'), 'Laptop');
+  });
+}
+
+// Hold only the selected browser request. SSE and independent panels keep running.
+async function holdRequest(page, path, start, matches = () => true) {
+  const { promise, resolve } = Promise.withResolvers();
+  const url = '**/api/' + path;
+  let held = false;
+  const intercept = route => {
+    if (held || !matches(route.request())) return route.continue();
+    held = true;
+    resolve(route);
+  };
+  await page.route(url, intercept);
+  await start();
+  const route = await promise;
+  return async response => {
+    const finished = page.waitForEvent('requestfinished', request => request === route.request());
+    if (response) await route.fulfill(response);
+    else await route.continue();
+    await finished;
+    await page.unroute(url, intercept);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  };
+}
+
+async function dashboardFixture(t, engine) {
+  const { app, origin } = await host(t);
+  const browser = await engine.launch();
+  t.after(() => browser.close());
+  const admin = (args, draft) => app.admin({ did: alice, args, draft });
+  const errors = [];
+  async function signIn() {
+    const page = await browser.newPage({ ignoreHTTPSErrors: true });
+    page.setDefaultTimeout(6000);
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(origin);
+    await page.fill('#account', alice);
+    await page.click('#sign-in');
+    await page.locator('#pause:enabled').waitFor();
+    return page;
+  }
+  const page = await signIn();
+  await admin(['rules', 'activate', '-'], {
+    lists: [{ name: 'Quiet', subjects: [target] }],
+    rules: [{ name: 'Example', subjects: ['did:plc:example'] }],
+  });
+  await page.click('#connect');
+  await page.getByText('Blocks enabled', { exact: true }).waitFor();
+  await page.locator('#pause:enabled').waitFor();
+  t.after(() => assert.deepEqual(errors, []));
+  return { page, admin, signIn };
+}
+
+async function watchFeedback(page) {
+  await page.evaluate(() => {
+    window.notices = [];
+    new MutationObserver(records => {
+      for (const record of records) {
+        for (const node of record.addedNodes) window.notices.push(node.textContent);
+      }
+    }).observe(document.getElementById('notice'), { childList: true });
+  });
+}
+
+for (const engine of [chromium, firefox]) {
+  const check = (name, work) => test(engine.name() + ' ' + name, { timeout: 35000 }, async t => {
+    await work(await dashboardFixture(t, engine));
+  });
+
+  check('token choices survive late status, destination changes and stale errors', async ({ page }) => {
+    await page.click('#settings-tab');
+    const destination = '#token-list';
+    const block = '#token-actions [value="block"]';
+    const rotate = '#rotate-submission-token';
+    const delayed = await holdRequest(page, 'submission-token', () => page.click('#submission-settings summary'));
+    assert.equal(await page.isVisible(rotate), false);
+    await page.uncheck(block);
+    await delayed();
+    await page.locator(rotate).waitFor();
+    assert.equal(await page.isChecked(block), false);
+    const sent = page.waitForRequest(r => r.url().endsWith('/api/submission-token') && r.method() === 'POST');
+    await page.click(rotate);
+    assert.deepEqual((await sent).postDataJSON().actions, ['mute', 'mute-reposts', 'mute-quotes']);
+    await page.locator('#submission-secret').waitFor();
+
+    const quiet = () => page.selectOption(destination, 'Quiet');
+    const unlisted = () => page.selectOption(destination, '');
+    const older = await holdRequest(page, 'submission-token?list=Quiet', quiet);
+    const failed = await holdRequest(page, 'submission-token', unlisted);
+    await quiet();
+    await page.locator(rotate).waitFor();
+    await page.uncheck(block);
+    await older({ json: { configured: true, actions: ['block'] } });
+    await failed({ status: 503, json: { error: 'Superseded token error' } });
+    assert.equal(await page.isChecked(block), false);
+    assert.equal(await page.textContent('#submission-status'), 'No submission token.');
+    assert.equal(await page.textContent(rotate), 'Create token');
+  });
+
+  check('overlapping reads load imports and allow a newly rendered session revoke', async ({ page, admin, signIn }) => {
+    await page.click('#imports-tab');
+    await page.fill('#import-links', 'at://' + target + '/app.bsky.graph.list/source');
+    await page.click('#preview-import');
+    await page.uncheck('#import-enable');
+    await page.click('#commit-import');
+    await page.getByText(/Imported 1 list/).waitFor();
+    await signIn();
+    await page.reload();
+    await page.locator('#pause:enabled').waitFor();
+    await watchFeedback(page);
+    await page.click('#history-tab');
+    await page.fill('#history-account', target);
+    const search = await holdRequest(page, 'history/page',
+      () => page.click('#history-search button[type=submit]'), r => r.postDataJSON().account === target);
+    const imports = await holdRequest(page, 'imports', () => page.click('#imports-tab'));
+    assert.equal(await page.isEditable('#import-links'), true);
+    assert.equal(await page.isEnabled('#pause'), true);
+    await imports();
+    await page.locator('#imported article').waitFor();
+    await page.click('#settings-tab');
+    await page.click('#sessions summary');
+    const revoke = page.locator('#browsers button').nth(1);
+    await revoke.waitFor();
+    const revocations = [];
+    page.on('request', r => {
+      if (r.url().endsWith('/api/sessions') && r.method() === 'POST') revocations.push(r.postDataJSON());
+    });
+    assert.deepEqual(await page.evaluate(() => window.notices), []);
+    const finishRevoke = await holdRequest(page, 'sessions', () => revoke.click(), r => r.method() === 'POST');
+    assert.equal(await revoke.isDisabled(), true);
+    // Refresh recreates these buttons while the revoke is still pending.
+    const before = await revoke.elementHandle();
+    await page.click('#devices-refresh');
+    await before.waitForElementState('hidden');
+    assert.equal(await revoke.isDisabled(), true);
+    assert.equal(await page.locator('#browsers button').first().isEnabled(), true);
+    await finishRevoke();
+    await page.getByText('Session signed out.', { exact: true }).waitFor();
+    assert.equal(revocations.length, 1);
+    assert.equal(revocations[0].action, 'revoke');
+    assert.equal((await admin(['sessions', 'list']))[0].browsers.length, 1);
+    await search();
+    assert.equal(await page.textContent('#notice'), 'Session signed out.');
+    assert.equal(await page.isVisible('#settings-view'), true);
+  });
+
+  check('late previews cannot steal focus or revive an edited selection', async ({ page }) => {
+    await page.click('#rules-list summary');
+    const preview = await holdRequest(page, 'rules/preview', () => page.click('#preview'));
+    await page.click('#settings-tab');
+    await page.click('#extension summary');
+    await page.fill('#device-label', 'Still typing');
+    // Firefox can finish scrolling the newly focused input on its next frame.
+    const scroll = await page.evaluate(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return scrollY;
+    });
+    await preview();
+    assert.equal(await page.isVisible('#result-view'), false);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'device-label');
+    assert.equal(await page.evaluate(() => scrollY), scroll);
+    await page.click('#rules-tab');
+    const one = await holdRequest(page, 'rules/preview-one', () => page.click('.preview-rule'));
+    await page.fill('.subjects', 'did:plc:changed');
+    await one();
+    assert.equal(await page.isVisible('#result-view'), false);
+    assert.equal(await page.inputValue('.subjects'), 'did:plc:changed');
+    const save = await holdRequest(page, 'rules/activate', () => page.click('#activate'));
+    assert.equal(await page.isDisabled('#activate'), true);
+    assert.equal(await page.isEnabled('#refresh-history'), true);
+    await page.fill('.rule-name', 'Later edit');
+    await save();
+    await page.getByText(/Newer edits are still unsaved/).waitFor();
+    assert.equal(await page.inputValue('.rule-name'), 'Later edit');
+    assert.equal(await page.textContent('#dirty'), 'Unsaved changes');
+  });
+
+  check('routine reads never flash feedback or lock unrelated controls', async ({ page }) => {
+    await watchFeedback(page);
+    for (const width of [1200, 375]) {
+      await page.setViewportSize({ width, height: 812 });
+      await page.click('#history-tab');
+      const top = () => page.locator('#history-heading').evaluate(h => h.getBoundingClientRect().top + scrollY);
+      const start = await top();
+      const finish = await holdRequest(page, 'history/page', () => page.click('#refresh-history'));
+      assert.ok(Math.abs(start - await top()) < 1);
+      assert.equal(await page.isEditable('#history-account'), true);
+      assert.equal(await page.isEnabled('#pause'), true);
+      await page.click('#rules-tab');
+      assert.equal(await page.isEditable('#rule-search'), true);
+      assert.equal(await page.isEditable('#allow'), true);
+      assert.equal(await page.isEnabled('#add-rule'), true);
+      await finish();
+      await page.click('#imports-tab');
+      await page.locator('#imports-view:not([aria-busy])').waitFor();
+    }
+    await page.click('#rules-tab');
+    await page.locator('#list-cards summary').first().click();
+    await page.getByText('Inspect saved members').first().click();
+    await page.locator('#members').waitFor();
+    await page.click('#imports-tab');
+    await page.fill('#import-links', 'at://' + target + '/app.bsky.graph.list/source');
+    await page.click('#preview-import');
+    await page.locator('#import-members').waitFor();
+    const filter = await holdRequest(page, 'imports/inspect', () => page.selectOption('#import-filter', 'create'));
+    await page.fill('#import-account', 'unfinished');
+    await filter();
+    assert.equal(await page.inputValue('#import-account'), 'unfinished');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'import-account');
+    assert.deepEqual(await page.evaluate(() => window.notices), []);
+    await page.click('#rules-tab');
+    await page.click('#add-rule');
+    await page.click('#activate');
+    await page.locator('#rule-error').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.notices), ['Enter a rule name.']);
+  });
+
+  check('slow initial history cannot lock the editor or undo newer navigation', async ({ page }) => {
+    const initial = await holdRequest(page, 'history/page', () => page.reload());
+    await page.click('#rules-list summary');
+    await page.fill('.rule-name', 'Already editing');
+    await page.click('#history-tab');
+    await page.fill('#history-account', target);
+    await page.click('#history-search button[type=submit]');
+    await page.locator('#history-filter').getByText(new RegExp(target)).waitFor();
+    await initial({ status: 503, json: { error: 'Stale initial read' } });
+    assert.equal(await page.isEnabled('#pause'), true);
+    assert.equal(await page.isVisible('#feedback'), false);
+    assert.equal(await page.getByText('Stale initial read', { exact: true }).count(), 0);
+    assert.ok((await page.textContent('#history-filter')).includes(target));
+    await page.click('#rules-tab');
+    assert.equal(await page.inputValue('.rule-name'), 'Already editing');
+  });
+
+  check('history keeps errors local and ignores superseded successes and failures', async ({ page }) => {
+    await page.click('#history-tab');
+    const refresh = () => page.click('#refresh-history');
+    const fail = { status: 503, json: { error: 'History fixture failure' } };
+    const delayed = await holdRequest(page, 'history/page', refresh);
+    await page.click('#rules-tab');
+    await delayed(fail);
+    const message = page.getByText(fail.json.error);
+    assert.equal(await message.isVisible(), false);
+    await page.click('#history-tab');
+    await message.waitFor();
+    const older = await holdRequest(page, 'history/page', refresh);
+    const stale = await holdRequest(page, 'history/page', refresh);
+    await page.fill('#history-account', target);
+    await page.click('#history-search button[type=submit]');
+    await page.locator('#history-filter').getByText(new RegExp(target)).waitFor();
+    await older();
+    await stale(fail);
+    assert.equal(await message.isVisible(), false);
+    assert.ok((await page.textContent('#history-filter')).includes(target));
+    assert.equal(await page.isVisible('#feedback'), false);
   });
 }

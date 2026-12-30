@@ -11,6 +11,14 @@ const recovery = 'testing/recovery.test.mjs';
 const browsers = 'testing/browsers.mjs';
 const moderation = 'testing/moderation.test.mjs';
 const cases = [
+  ['token-edits', 'dashboard/app.js', 'if (!edited.has(box)) box.checked', 'box.checked',
+    browsers, 'chromium token choices survive'],
+  ['late-preview', 'dashboard/app.js', "invalidate($('result-view'));", '',
+    browsers, 'chromium late previews'],
+  ['stale-read-error', 'dashboard/operations.js', 'catch (error) {\n    if (reads.get(region) !== current || !region.isConnected) return;', 'catch (error) {',
+    browsers, 'chromium history keeps errors local'],
+  ['run-page-flash', 'dashboard/app.js', 'return readPanel(content,', 'content.replaceChildren(); return readPanel(content,',
+    browsers, 'chromium previews exactly one filtered rule'],
   ['token-action', 'commands.mjs', 'allowedActions && !allowedActions.includes(moderation)', 'false', host, 'daemon permissions apply'],
   ['pinned-members', 'commands.mjs', 'allowedActions ? moderation : requested', 'requested', host, 'daemon permissions apply'],
   ['session-owner', 'hosted/store.mjs', 'WHERE did=? AND public_id=? AND expires>? RETURNING id', 'WHERE ? IS NOT NULL AND public_id=? AND expires>? RETURNING id',

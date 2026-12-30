@@ -1,5 +1,7 @@
 import { actionNames, actionLabel, actionName, badge, muteStates } from './badges.js';
 
+import { bind, focusGuard, invalidate, reading, readPanel, write, writing } from './operations.js';
+
 const $ = id => document.getElementById(id);
 const ruleList = $('rules-list');
 const singleDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
@@ -27,12 +29,15 @@ const planNames = {
 };
 let baseline;
 let history;
-let busy = false;
+let view = 'rules';
+let editorVersion = 0;
+let navigation = 0;
 let previewId;
 let previewTrigger;
 let profileTimer;
 let tokenConfigured = false;
 let hosted = false;
+let sessionAccount;
 let inspected;
 let latestRun;
 const handles = new Map();
@@ -51,45 +56,50 @@ async function request(path, body) {
 
 const api = (path, body) => request('/api/' + path, body);
 
-function notify(message, error = false, batch = false) {
-  $('feedback').hidden = !message;
-  $('feedback').classList.toggle('error', error);
-  $('view-batch').hidden = !batch;
-  const notice = $('notice');
-  notice.classList.toggle('error', error);
-  notice.textContent = message;
-  notice.hidden = !message;
+// Keep outcomes with the operation that produced them, even if the user
+// switched tabs in the meantime. Background reads never own this banner.
+const notices = new Map();
+let displayed;
+function renderNotice() {
+  const next = [...notices.values()].reverse().find(item => !item.view || item.view === view);
+  if (displayed === next) return;
+  displayed = next;
+  $('feedback').hidden = !next;
+  $('feedback').classList.toggle('error', !!next?.error);
+  $('view-batch').hidden = !next?.batch;
+  $('notice').textContent = next?.message ?? '';
+  $('notice').hidden = !next;
 }
 
-$('dismiss').onclick = () => notify('');
+function report(key, owner, message, error = false, batch = false) {
+  notices.delete(key);
+  if (message) notices.set(key, { key, view: owner, message, error, batch });
+  renderNotice();
+}
+
+$('dismiss').onclick = () => report(displayed?.key);
 $('view-batch').onclick = () => {
+  report('batch');
   showTab('history');
   const element = $('batches').hidden ? $('history-heading') : $('batches');
   element.tabIndex = -1;
   element.focus();
   element.scrollIntoView({ block: 'start' });
-  notify('');
 };
 
-async function task(work, message = 'Working…') {
-  if (busy) return;
-  busy = true;
-  notify(message);
-  const buttons = [...document.querySelectorAll('[data-busy]')];
-  const fields = [...document.querySelectorAll('textarea:not([readonly]), input:not([readonly])')];
-  for (const button of buttons) button.disabled = true;
-  for (const field of fields) field.readOnly = true;
+async function command(key, work, owner = view) {
+  const noticeKey = key === 'policy' ? owner + '-policy' : key;
+  const prior = notices.get(noticeKey);
+  const current = focusGuard();
+  const outcome = (message, error) => report(noticeKey, owner, message, error);
   try {
-    await work();
+    await write(key, () => work(outcome, current));
+    if (prior?.error && notices.get(noticeKey) === prior) report(noticeKey);
   } catch (error) {
-    notify(error.message, true);
+    outcome(error.message, true);
   } finally {
-    busy = false;
-    for (const button of buttons) button.disabled = false;
-    $('apply').disabled = latestRun?.status === 'running';
-    for (const field of fields) field.readOnly = false;
+    if (key === 'apply') $('apply').disabled = writing('apply') || latestRun?.status === 'running';
     scheduleProfiles();
-    updateHistory();
   }
 }
 
@@ -118,7 +128,6 @@ function checkbox(text, className, checked) {
   field.type = 'checkbox';
   field.checked = checked;
   field.value = text;
-  field.dataset.busy = '';
   label.append(field, text);
   return label;
 }
@@ -131,7 +140,6 @@ function renderLists(lists, open) {
     const title = element('summary');
     const action = element('label', 'Default action');
     const select = element('select', undefined, 'list-action');
-    select.dataset.busy = '';
     fillActions(select, list.action);
     action.append(select);
     const enabled = checkbox('Enable automation', 'enabled', list.enabled);
@@ -170,7 +178,7 @@ function renderLists(lists, open) {
     }
     const controls = element('div', undefined, 'button-row');
     if (baseline?.lists?.some(saved => saved.name === list.name)) {
-      controls.append(button('Inspect saved members', () => task(() => inspectMembers(list.name))));
+      controls.append(button('Inspect saved members', () => inspectMembers(list.name)));
     }
     controls.append(button('Remove list', () => {
       const assigned = [...ruleList.querySelectorAll('.rule-list-name')].filter(select => select.value === list.name);
@@ -196,9 +204,16 @@ function renderLists(lists, open) {
   filterRules();
 }
 
-async function inspectMembers(name) {
-  const report = await api('lists/inspect', { name });
-  inspected = report;
+function inspectMembers(name, focus = true) {
+  return readPanel($('members'), () => api('lists/inspect', { name }), (data, current) => {
+    inspected = data;
+    renderMembers(name, data);
+    if (focus && view === 'rules' && current()) $('members').focus();
+    scheduleProfiles();
+  }, $('rules-view'));
+}
+
+function renderMembers(name, report) {
   $('member-title').textContent = name + ' · Saved membership';
   $('member-summary').textContent = report.members.length + ' members · ' + report.releasable +
     ' eligible for release. Shared actions stay in place. Released accounts go on hold.';
@@ -210,25 +225,25 @@ async function inspectMembers(name) {
     const why = element('td');
     why.append(ruleEvidence(member));
     if (member.evidence.some(item => item.source === name && item.kind === 'daemon')) {
-      why.append(button('Remove daemon membership', () => task(async () => {
+      why.append(button('Remove daemon membership', () => command('list-members', async notify => {
         await api('lists/remove', { name, did: member.did });
-        await inspectMembers(name);
+        if (inspected === report && !reading($('members'))) await inspectMembers(name, false);
         notify('Daemon membership removed. Existing blocks and mutes are unchanged.');
-      })));
+      }), 'list-members'));
     }
     if (member.evidence.some(item => item.source === name && ['mirror', 'snapshot'].includes(item.kind))) {
-      why.append(button('Skip for this import', () => task(async () => {
+      why.append(button('Skip for this import', () => command('list-members', async notify => {
         await api('imports/skip', { name, did: member.did });
-        await inspectMembers(name);
+        if (inspected === report && !reading($('members'))) await inspectMembers(name, false);
         notify('Skipped for this import. Other sources and existing settings are unchanged.');
-      })));
+      }), 'list-members'));
     }
     if (member.evidence.some(item => item.source === name && item.kind === 'snapshot')) {
-      why.append(button('Remove from snapshot', () => task(async () => {
+      why.append(button('Remove from snapshot', () => command('list-members', async notify => {
         await api('imports/remove', { name, did: member.did });
-        await inspectMembers(name);
+        if (inspected === report && !reading($('members'))) await inspectMembers(name, false);
         notify('Snapshot membership removed. Existing blocks and mutes are unchanged.');
-      })));
+      }), 'list-members'));
     }
     row.append(who, why, element('td', member.excluded ? 'Excluded' : member.shared ? 'Shared' :
       member.release || member.releaseMute ? 'Would release' : 'No change'));
@@ -236,29 +251,33 @@ async function inspectMembers(name) {
   }));
   $('members').hidden = false;
   $('release-list').hidden = !report.releasable;
-  $('members').focus();
-  notify('');
 }
 
 $('new-list').addEventListener('submit', event => {
   event.preventDefault();
-  if (busy) return;
   const name = $('list-name').value.trim();
   const lists = editedLists();
-  if (!name || name.startsWith('-') || lists.some(item => item.name === name)) return notify('Choose a unique list name.', true);
+  if (importing.has(name)) return report('new-list', 'rules', 'This list is currently being imported.', true);
+  if (!name || name.startsWith('-') || lists.some(item => item.name === name)) return report('new-list', 'rules', 'Choose a unique list name.', true);
   renderLists([...lists, { name, enabled: true, subjects: [], includes: [] }], name);
   $('list-name').value = '';
   markDirty();
-  notify('Use Save and activate to save the new list.');
+  report('new-list', 'rules', 'Use Save and activate to save the new list.');
 });
-$('close-members').addEventListener('click', () => { $('members').hidden = true; });
+$('close-members').addEventListener('click', closeMembers);
+function closeMembers() {
+  invalidate($('members'));
+  $('members').hidden = true;
+  inspected = undefined;
+}
 $('release-list').addEventListener('click', () => {
   const { name, revision, releasable } = inspected;
   if (!confirm('Release ' + releasable + ' exclusive actions from “' + name + '” and put those accounts on hold?')) return;
-  task(async () => {
+  command('list-members', async notify => {
+    const original = inspected;
     const result = await api('lists/release', { name, revision });
     await refreshHistory();
-    await inspectMembers(name);
+    if (inspected === original && !reading($('members'))) await inspectMembers(name, false);
     notify('Released ' + result.filter(row => row.applied === 'release').length + ' actions.');
   });
 });
@@ -359,7 +378,7 @@ function addRule(rule = {}, { open = true, postFirst = !!rule.likesOf?.length } 
   card.querySelector('.subjects').value = (rule.subjects ?? []).join('\n');
   card.querySelector('.posts').value = (rule.likesOf ?? []).join('\n');
   if (postFirst) card.querySelector('.rule-fields').prepend(card.querySelector('.posts').parentElement);
-  card.querySelector('.preview-rule').onclick = () => previewRules(card);
+  bind(card.querySelector('.preview-rule'), 'preview').onclick = () => previewRules(card);
   card.querySelector('.remove-rule').addEventListener('click', () => {
     card.remove();
     filterRules();
@@ -389,13 +408,14 @@ function editedRules() {
 }
 
 function markDirty() {
+  editorVersion++;
   const dirty = baseline && JSON.stringify(editedRules()) !== JSON.stringify(baseline);
   $('dirty').textContent = dirty ? 'Unsaved changes' : '';
   $('empty-rules').hidden = !!ruleList.childElementCount;
   updateFoldButton();
   showImpact();
   closeResult();
-  $('members').hidden = true;
+  closeMembers();
 }
 
 function showImpact() {
@@ -413,8 +433,7 @@ function loadRules(policy, { restoring = false, expanded = [] } = {}) {
   ruleList.replaceChildren();
   if (!restoring) baseline = policy;
   renderLists(policy.lists ?? []);
-  $('submission-settings').open = false;
-  choices($('token-list'), policy.lists ?? [], 'Unlisted submissions', $('token-list').value);
+  updateTokenLists(policy.lists);
   policy.rules.forEach((rule, i) => addRule(rule, { open: expanded[i] ?? false }));
   filterRules();
   $('allow').value = policy.allow.join('\n');
@@ -442,7 +461,6 @@ function profile(did) {
 function scheduleProfiles() {
   clearTimeout(profileTimer);
   profileTimer = setTimeout(async () => {
-    if (busy) return;
     const links = [...document.querySelectorAll('a[data-did], #account[data-did]')].filter(link => !link.closest('[hidden]'));
     const remaining = [...new Set(links.map(link => link.dataset.did))].filter(did => !handles.has(did));
     if (!remaining.length) return;
@@ -502,10 +520,10 @@ function ruleEvidence(row, explain = false) {
   return evidence;
 }
 
-function button(label, work) {
+function button(label, work, key) {
   const control = element('button', label, 'button secondary');
   control.type = 'button';
-  control.dataset.busy = '';
+  if (key) bind(control, key);
   control.addEventListener('click', work);
   return control;
 }
@@ -531,11 +549,7 @@ function historyQuery() {
 }
 
 function navigateHistory(query, focus) {
-  task(async () => {
-    await refreshHistory(query);
-    $(focus)?.focus();
-    notify('');
-  });
+  return refreshHistory(query, focus);
 }
 
 function pageControls(container, key, range) {
@@ -581,12 +595,12 @@ function showBatches(batches) {
     }
     const controls = element('div', undefined, 'button-row');
     const running = history.lastRun?.id === runId && history.lastRun.status === 'running';
-    if (!running) controls.append(button(count ? 'Resume batch' : 'Finish batch', () => blockOnce(previewId, runId)));
-    controls.append(button('Discard remaining', () => task(async () => {
+    if (!running) controls.append(button(count ? 'Resume batch' : 'Finish batch', () => blockOnce(previewId, runId), 'batch-' + previewId));
+    controls.append(button('Discard remaining', () => command('batch-' + previewId, async notify => {
       await api('rules/discard', { id: previewId });
       await refreshHistory();
       notify('Remaining batch discarded. Existing blocks and mutes are unchanged.');
-    })));
+    }), 'batch-' + previewId));
     const status = running ? 'Running' : history.paused ? 'Automation paused' : suspended === 'authorization' ? 'Reconnect automation to retry' :
       suspended ? 'Manual retry needed' : retryAt ? 'Next retry after ' + formatTime(retryAt) :
       hosted && !$('connection').classList.contains('connected') ? 'Enable automation to start' :
@@ -606,7 +620,7 @@ function showProgress({ paused, lastRun }) {
   $('pause').ariaLabel = $('pause').title = paused ? 'Resume automation' : 'Pause automation';
   $('pause-icon').setAttribute('d', paused ? 'M6 4v16l13-8z' : 'M8 5v14M16 5v14');
   const running = lastRun?.status === 'running';
-  $('apply').disabled = busy || running;
+  $('apply').disabled = writing('apply') || running;
   const bar = $('run-progress');
   const progress = lastRun?.progress;
   bar.hidden = !running;
@@ -696,15 +710,15 @@ window.addEventListener('pageshow', connectProgress);
 document.addEventListener('visibilitychange', () => document.hidden ? disconnectProgress() : connectProgress());
 
 async function updateHistory() {
-  if (!historyPending || busy || refreshing || historyTimer || !stream) return;
+  if (!historyPending || reading($('history-view')) || refreshing || historyTimer || !stream) return;
   historyPending = false;
   refreshing = true;
   const previous = history;
   const before = latestStatus;
   try {
     const next = await api('history/page', { group: 'runs', ...historyQuery() });
-    if (history !== previous) return;
-    if (busy) {
+    if (history !== previous || !previous) return;
+    if (reading($('history-view'))) {
       historyPending = true;
       return;
     }
@@ -714,7 +728,7 @@ async function updateHistory() {
       scheduleProfiles();
       if (previous.interruptedBatches.length && !next.interruptedBatches.length &&
           next.lastRun?.kind === 'once' && next.lastRun.status === 'complete') {
-        notify('Batch complete. See Moderation history for details.', false, true);
+        report('batch', null, 'Batch complete. See Moderation history for details.', false, true);
       }
     }
   } catch {
@@ -752,6 +766,7 @@ function showHistory(data, before) {
     data.lastRun = latestStatus.lastRun;
   }
   history = data;
+  $('pause').disabled = writing('pause');
   $('account').dataset.did = data.account;
   $('account').textContent = handles.get(data.account) ? '@' + handles.get(data.account) : data.account;
   $('account-did').textContent = data.account;
@@ -790,11 +805,11 @@ function showHistory(data, before) {
       entry.kind === 'held' ? '' : element('div', stateNames[entry.kind]));
     if (entry.reason) status.append(element('span', entry.reason, 'detail'));
     const controls = element('td');
-    if (['external', 'owned'].includes(entry.kind)) controls.append(button('Keep manually', () => changeBlock('keep', entry)));
+    if (['external', 'owned'].includes(entry.kind)) controls.append(button('Keep manually', () => changeBlock('keep', entry), 'moderate-' + entry.did));
     if (['owned', 'creating'].includes(entry.kind) || entry.deleteMode === 'release') {
-      controls.append(button('Unblock and hold', () => changeBlock('release', entry)));
+      controls.append(button('Unblock and hold', () => changeBlock('release', entry), 'moderate-' + entry.did));
     }
-    if (entry.kind === 'held') controls.append(button('Clear hold', () => changeBlock('resume', entry)));
+    if (entry.kind === 'held') controls.append(button('Clear hold', () => changeBlock('resume', entry), 'moderate-' + entry.did));
     const why = element('td');
     if (entry.kind !== 'mute') why.append(ruleEvidence(entry, true));
     if (entry.mute) {
@@ -802,20 +817,19 @@ function showHistory(data, before) {
       status.append(badge(mute.moderation), element('div', muteStates[mute.kind]));
       if (mute.reason) status.append(element('span', mute.reason, 'detail'));
       why.append(ruleEvidence(mute, true));
-      if (['external', 'owned'].includes(mute.kind)) controls.append(button('Keep mute manually', () => changeBlock('keep-mute', entry)));
-      if (mute.kind === 'owned') controls.append(button('Restore previous mute', () => changeBlock('release-mute', entry)));
-      if (['held', 'pending'].includes(mute.kind)) controls.append(button('Clear mute hold', () => changeBlock('resume-mute', entry)));
+      if (['external', 'owned'].includes(mute.kind)) controls.append(button('Keep mute manually', () => changeBlock('keep-mute', entry), 'moderate-' + entry.did));
+      if (mute.kind === 'owned') controls.append(button('Restore previous mute', () => changeBlock('release-mute', entry), 'moderate-' + entry.did));
+      if (['held', 'pending'].includes(mute.kind)) controls.append(button('Clear mute hold', () => changeBlock('resume-mute', entry), 'moderate-' + entry.did));
     }
     if (baseline?.lists?.length) {
       const current = element('div');
-      why.append(button('Check membership', () => task(async () => {
-        const info = await api('lists/why?did=' + encodeURIComponent(entry.did));
+      why.append(button('Check membership', () => readPanel(current,
+        () => api('lists/why?did=' + encodeURIComponent(entry.did)), info => {
         current.replaceChildren(element('strong', info.excluded ? 'Excluded' : 'Current matches'),
           info.evidence.length ? ruleEvidence(info) : element('span', 'No current matches', 'detail'));
         for (const list of info.lists.filter(item => !item.enabled)) {
           current.append(element('span', list.name + ' · Disabled', 'detail'));
         }
-        notify('');
       })), current);
     }
     row.append(who, status, why, controls);
@@ -868,29 +882,23 @@ function runDetails({ subject, account, undoableRuns }, event, expanded, page) {
   pages.tabIndex = -1;
   const content = element('div');
   details.append(summary, info, pages, content);
-  if (undoableRuns.includes(run)) details.append(button('Undo entire run', () => undo(run)));
+  if (undoableRuns.includes(run)) details.append(button('Undo entire run', () => undo(run), 'undo-' + run));
 
-  async function load(number, focus = false) {
-    content.textContent = 'Loading changes…';
-    pages.replaceChildren();
-    try {
-      const result = await api('history/page', {
-        run, changes: number, through: total, ...(subject && { account: subject }),
-      });
-      if (!details.isConnected) return;
+  function load(number, focus = false) {
+    return readPanel(content, () => api('history/page', {
+      run, changes: number, through: total, ...(subject && { account: subject }),
+    }), (result, current) => {
       if (result.account !== account) return location.reload();
       details.dataset.page = result.changes.page;
       content.replaceChildren(...result.events.map(eventDetail));
       if (result.changes.pages > 1) showPager(pages, result.changes, n => load(n, true));
-      if (focus) pages.focus();
+      if (focus && details.open && current()) pages.focus();
       scheduleProfiles();
-    } catch (error) {
-      content.replaceChildren(element('p', error.message, 'field-error'), button('Try again', () => load(number, true)));
-    }
+    }, content, () => load(number, true));
   }
   if (total === 1) content.append(eventDetail(event));
   else details.ontoggle = () => {
-    if (details.open && !content.hasChildNodes()) load(page);
+    if (details.open && !details.dataset.page && !reading(content)) load(page);
   };
   details.open = expanded;
   return details;
@@ -918,13 +926,23 @@ function renderChanges(data) {
   while ($('events').childElementCount > rows.length) $('events').lastElementChild.remove();
 }
 
-async function refreshHistory(query = historyQuery()) {
+let historyDestination;
+async function refreshHistory(query = historyDestination ?? historyQuery(), focus) {
   const before = latestStatus;
-  const data = await api('history/page', { group: 'runs', ...query });
-  if (history && data.account !== history.account) return location.reload();
-  if (latestStatus === before) historyPending = false;
-  showHistory(data, before);
-  connectProgress();
+  const panel = $('history-view');
+  historyDestination = query;
+  await readPanel(panel, () => api('history/page', { group: 'runs', ...query }), (data, current) => {
+    if ((sessionAccount && data.account !== sessionAccount) || (history && data.account !== history.account)) return location.reload();
+    if (latestStatus === before) historyPending = false;
+    showHistory(data, before);
+    connectProgress();
+    if (focus && view === 'history' && current()) $(focus)?.focus();
+    scheduleProfiles();
+  });
+  if (!reading(panel)) {
+    historyDestination = undefined;
+    updateHistory();
+  }
 }
 
 $('history-search').addEventListener('submit', event => {
@@ -938,6 +956,7 @@ $('history-clear').addEventListener('click', () => {
 });
 
 function closeResult() {
+  invalidate($('result-view'));
   previewId = undefined;
   previewTrigger = undefined;
   $('activate').classList.replace('secondary', 'primary');
@@ -947,6 +966,8 @@ function closeResult() {
 async function refreshConnection() {
   const session = await api('session');
   if (!session.hosted) return;
+  if (sessionAccount && sessionAccount !== session.account) return location.reload();
+  sessionAccount = session.account;
   hosted = true;
   $('settings-tab').hidden = false;
   $('connection').hidden = false;
@@ -965,8 +986,10 @@ async function refreshConnection() {
 }
 
 const tokenChoices = [...$('token-actions').querySelectorAll('input')];
-function showSubmissionToken({ configured, token, actions }) {
-  for (const box of tokenChoices) box.checked = !actions || actions.includes(box.value);
+function showSubmissionToken({ configured, token, actions }, edited = new Set()) {
+  for (const box of tokenChoices) {
+    if (!edited.has(box)) box.checked = !actions || actions.includes(box.value);
+  }
   tokenConfigured = configured;
   $('submission-status').textContent = configured ?
     'Current token allows ' + (actions ? actions.map(item => actionName(item)).join(', ') : 'all actions') + '. Rotate to change access.' :
@@ -1000,8 +1023,12 @@ function outcomeSummary(rows, reviewOnly) {
   return counts;
 }
 
-function showPlan(title, rows, id, scope) {
+function showPlan(title, rows, id, scope, current) {
   previewId = id;
+  if (id) {
+    bind($('once'), 'batch-' + id);
+    bind($('once-top'), 'batch-' + id);
+  }
   const creates = rows.filter(row => row.action === 'create').length;
   $('once-top').hidden = !id;
   $('preview-actions').hidden = !id || rows.length < 4;
@@ -1054,12 +1081,16 @@ function showPlan(title, rows, id, scope) {
   }
   page(1);
   $('result-view').hidden = false;
-  $('result-view').focus();
-  $('result-view').scrollIntoView({ block: 'start' });
+  if (current()) {
+    $('result-view').focus();
+    $('result-view').scrollIntoView({ block: 'start' });
+  }
 }
 
 function showTab(name) {
-  if ($(name + '-view').hidden && !busy) notify('');
+  if (view !== name) navigation++;
+  view = name;
+  renderNotice();
   if (name === 'history') updateHistory();
   for (const view of ['rules', 'imports', 'history', 'settings']) {
     $(view + '-view').hidden = view !== name;
@@ -1072,17 +1103,17 @@ function showTab(name) {
 
 function undo(id) {
   if (!confirm('Undo this entire run, including accounts outside the current view? Released accounts go on hold. Actions shared with other active lists stay in place.')) return;
-  task(async () => {
+  command('undo-' + id, async notify => {
     const result = await api('undo', { id });
     await refreshHistory();
     const count = result.filter(row => row.applied === 'release').length;
     const skipped = result.filter(row => row.action === 'skipped').length;
     notify('Released ' + count + (count === 1 ? ' action.' : ' actions.') + (skipped ? ' Skipped ' + skipped + '.' : ''));
-  }, 'Checking which actions this run still owns…');
+  });
 }
 
 async function changeBlock(action, entry) {
-  await task(async () => {
+  await command('moderate-' + entry.did, async notify => {
     const result = await api(action, { did: entry.did });
     await refreshHistory();
     const held = result.find(item => item.action === 'hold');
@@ -1128,13 +1159,14 @@ let deviceRequest = 0;
 async function refreshDevices() {
   // A slow read must not undo the results of a newer pairing or revocation.
   const current = ++deviceRequest;
+  const previousPairing = pairing;
   const panel = $('sessions');
   const error = $('sessions-error');
   panel.setAttribute('aria-busy', 'true');
   try {
     const data = await api('sessions');
     if (current !== deviceRequest) return;
-    renderDevices(data);
+    renderDevices(data, previousPairing);
     error.hidden = true;
     error.textContent = '';
   } catch (failure) {
@@ -1146,7 +1178,7 @@ async function refreshDevices() {
   }
 }
 
-function renderDevices({ browsers, extensions: devices }) {
+function renderDevices({ browsers, extensions: devices }, previousPairing) {
   const times = item => 'Created ' + formatTime(item.created * 1000) +
     (item.lastUsed ? ' · Last used ' + formatTime(item.lastUsed * 1000) : '');
   $('browsers').replaceChildren(...browsers.map(item => {
@@ -1154,25 +1186,25 @@ function renderDevices({ browsers, extensions: devices }) {
     const label = element('div', item.label + (item.current ? ' · This session' : ''));
     label.append(element('span', times(item), 'detail'),
       element('span', 'Expires ' + formatTime(item.expires * 1000), 'detail'));
-    row.append(label, button('Sign out', () => task(async () => {
+    row.append(label, button('Sign out', () => command('session-' + item.id, async notify => {
       const result = await api('sessions', { action: 'revoke', id: item.id });
       if (result.signedOut) return leaveDashboard();
       await refreshDevices();
       notify('Session signed out.');
-    })));
+    }), 'session-' + item.id));
     return row;
   }));
-  if (!devices.some(item => item.id === pairing && item.expires)) hidePairing();
+  if (previousPairing === pairing && !devices.some(item => item.id === pairing && item.expires)) hidePairing();
   $('devices').replaceChildren(...devices.map(item => {
     const row = element('div', undefined, 'button-row');
     const label = element('div', item.label);
     label.append(element('span', (item.scope === 'manage' ? 'Read and moderate' : 'Read only') +
       (item.expires ? ' · Pending until ' + formatTime(item.expires * 1000) : ' · Paired'), 'detail'), element('span', times(item), 'detail'));
-    row.append(label, button(item.expires ? 'Cancel code' : 'Revoke', () => task(async () => {
+    row.append(label, button(item.expires ? 'Cancel code' : 'Revoke', () => command('device-' + item.id, async notify => {
       await api('extension/devices', { action: 'revoke', id: item.id });
       await refreshDevices();
       notify('Browser access removed.');
-    })));
+    }), 'device-' + item.id));
     return row;
   }));
   if (!devices.length) $('devices').textContent = 'No paired extensions.';
@@ -1184,7 +1216,7 @@ $('manage-devices').addEventListener('click', () => {
 });
 $('sign-out-all').addEventListener('click', () => {
   if (!confirm('Sign out on every browser and revoke all paired extensions and pairing codes? Automation stays active.')) return;
-  task(async () => {
+  command('logout', async () => {
     await api('sessions', { action: 'revoke-all' });
     leaveDashboard();
   });
@@ -1198,7 +1230,7 @@ $('extension').addEventListener('toggle', () => {
 $('devices-refresh').addEventListener('click', refreshDevices);
 $('pair-browser').addEventListener('submit', event => {
   event.preventDefault();
-  task(async () => {
+  command('pair', async () => {
     hidePairing();
     const result = await api('extension/devices', { action: 'pair', label: $('device-label').value.trim(), scope: $('device-scope').value });
     if ($('extension').open) {
@@ -1207,53 +1239,75 @@ $('pair-browser').addEventListener('submit', event => {
       $('pair-secret').hidden = false;
       expiryTimer = setTimeout(hidePairing, 600000);
     }
-    await refreshDevices();
-    notify('');
+    if ($('sessions').open) await refreshDevices();
   });
 });
-$('copy-code').addEventListener('click', () => task(async () => {
+$('copy-code').addEventListener('click', () => command('copy-code', async notify => {
   await navigator.clipboard.writeText($('pair-code').textContent);
   notify('Pairing code copied.');
 }));
+function updateTokenLists(lists = []) {
+  const selected = $('token-list').value;
+  choices($('token-list'), lists, 'Unlisted submissions', selected);
+  if ($('token-list').value !== selected) refreshToken();
+}
+
+let tokenRead;
+$('token-actions').addEventListener('input', event => tokenRead?.edited.add(event.target));
+
 async function refreshToken() {
+  const panel = $('submission-settings');
   const name = $('token-list').value;
+  tokenRead = undefined;
+  panel.removeAttribute('aria-busy');
   $('submission-token-value').textContent = '';
   $('submission-secret').hidden = true;
-  if ($('submission-settings').open) {
-    $('rotate-submission-token').hidden = true;
-    $('revoke-submission-token').hidden = true;
-    try {
-      const status = await api('submission-token' + (name ? '?list=' + encodeURIComponent(name) : ''));
-      if ($('token-list').value === name && $('submission-settings').open) showSubmissionToken(status);
-    } catch (error) {
-      $('submission-status').textContent = error.message;
+  $('rotate-submission-token').hidden = $('revoke-submission-token').hidden = true;
+  $('submission-status').textContent = '';
+  if (!panel.open || writing('token')) return;
+  // A → B → A still creates three separate reads. Preserve explicit changes
+  // made after this destination was selected, including an unchecked Block.
+  const read = tokenRead = { edited: new Set() };
+  const relevant = () => tokenRead === read && panel.open && $('token-list').value === name;
+  panel.setAttribute('aria-busy', 'true');
+  try {
+    const status = await api('submission-token' + (name ? '?list=' + encodeURIComponent(name) : ''));
+    if (relevant()) showSubmissionToken(status, read.edited);
+  } catch (error) {
+    if (relevant()) $('submission-status').textContent = error.message;
+  } finally {
+    if (tokenRead === read) {
+      tokenRead = undefined;
+      panel.removeAttribute('aria-busy');
     }
   }
 }
 $('submission-settings').addEventListener('toggle', refreshToken);
 $('token-list').addEventListener('change', refreshToken);
 function tokenAction(action) {
+  const list = $('token-list').value;
   const actions = action === 'rotate' ? tokenChoices.filter(box => box.checked).map(box => box.value) : undefined;
-  if (actions?.length === 0) throw new Error('Choose at least one action for the token.');
-  return api('submission-token', { action, actions, list: $('token-list').value || undefined });
+  if (actions?.length === 0) return report('token', 'settings', 'Choose at least one action for the token.', true);
+  command('token', async () => {
+    const result = await api('submission-token', { action, actions, list: list || undefined });
+    if ($('submission-settings').open && $('token-list').value === list) showSubmissionToken(result);
+  }).then(() => {
+    if ($('submission-settings').open && $('rotate-submission-token').hidden) refreshToken();
+  });
 }
 $('rotate-submission-token').addEventListener('click', () => {
   if (tokenConfigured && !confirm('Rotate the token? The current token will stop working immediately.')) return;
-  task(async () => {
-    const result = await tokenAction('rotate');
-    showSubmissionToken($('submission-settings').open ? result : { configured: result.configured });
-    notify('');
-  });
+  tokenAction('rotate');
 });
 $('revoke-submission-token').addEventListener('click', () => {
-  if (!confirm('Revoke the daemon’s submission token?')) return;
-  task(async () => { showSubmissionToken(await tokenAction('revoke')); notify(''); });
+  if (confirm('Revoke the daemon’s submission token?')) tokenAction('revoke');
 });
-$('copy-submission-token').addEventListener('click', () => task(async () => {
+$('copy-submission-token').addEventListener('click', () => command('copy-token', async notify => {
   await navigator.clipboard.writeText($('submission-token-value').textContent);
   notify('Token copied.');
 }));
 function clearRuleError() {
+  report('validation');
   const invalid = ruleList.querySelector('[aria-invalid]');
   invalid?.removeAttribute('aria-invalid');
   invalid?.removeAttribute('aria-describedby');
@@ -1280,7 +1334,8 @@ function validatedRules(only) {
     field.setAttribute('aria-describedby', error.id);
     field.focus();
     field.scrollIntoView({ block: 'center' });
-    throw new Error(message);
+    report('validation', 'rules', message, true);
+    return;
   }
   if (only) {
     policy.rules = [policy.rules[[...ruleList.children].indexOf(only)]];
@@ -1307,77 +1362,93 @@ $('add-rule').addEventListener('click', () => {
   markDirty();
 });
 function previewRules(only) {
-  task(async () => {
-    closeResult();
-    const policy = validatedRules(only);
-    const result = only
-      ? await api('rules/preview-one', { rule: policy.rules[0].name, policy })
-      : await api('rules/preview', policy);
-    const count = policy.rules.length;
-    const title = only ? 'Only “' + result.rule + '”' :
-      count === 1 ? 'One rule and all list members' : count ? 'All ' + count + ' rules and list members' : 'All list members';
-    const scope = only ? (disabledLists.has(policy.rules[0].list)
-      ? 'This rule belongs to a disabled list.'
-      : 'Only this rule supplies matches. Your allowlist still applies.') :
-      'Includes every enabled source, even when filtered.';
-    previewTrigger = only ? only.querySelector('.preview-rule') : $('preview');
-    showPlan(title, result.plan.filter(row => row.rules.length > 0), result.previewId, scope);
-    notify('');
-  }, only ? 'Checking this rule…' : 'Checking all rules and list members…');
+  const policy = validatedRules(only);
+  if (!policy) return;
+  closeResult();
+  command('preview', () => readPanel($('result-view'),
+    () => only
+      ? api('rules/preview-one', { rule: policy.rules[0].name, policy })
+      : api('rules/preview', policy),
+    (result, current) => {
+      const count = policy.rules.length;
+      const title = only ? 'Only “' + result.rule + '”' :
+        count === 1 ? 'One rule and all list members' : count ? 'All ' + count + ' rules and list members' : 'All list members';
+      const scope = only ? (disabledLists.has(policy.rules[0].list)
+        ? 'This rule belongs to a disabled list.'
+        : 'Only this rule supplies matches. Your allowlist still applies.') :
+        'Includes every enabled source, even when filtered.';
+      previewTrigger = only ? only.querySelector('.preview-rule') : $('preview');
+      showPlan(title, result.plan.filter(row => row.rules.length > 0), result.previewId, scope, current);
+    }, $('rules-view')));
 }
 $('preview').onclick = () => previewRules();
-$('activate').addEventListener('click', () => task(async () => {
-  loadRules(await api('rules/activate', validatedRules()), { expanded: openRules() });
-  await refreshHistory();
-  notify('Rules saved and activated.');
-}));
+$('activate').addEventListener('click', () => {
+  const policy = validatedRules();
+  if (!policy) return;
+  const version = editorVersion;
+  command('policy', async notify => {
+    const saved = await api('rules/activate', policy);
+    // Saving a snapshot does not take ownership of subsequent local edits.
+    if (editorVersion === version) {
+      loadRules(saved, { expanded: openRules() });
+      report('new-list');
+    } else {
+      baseline = { ...policy, revision: saved.revision };
+      updateTokenLists(saved.lists);
+      markDirty();
+    }
+    notify($('dirty').textContent ? 'Rules saved. Newer edits are still unsaved.' : 'Rules saved and activated.');
+    await refreshHistory();
+  });
+});
 function blockOnce(id, runId) {
-  task(async () => {
+  const key = 'batch-' + id;
+  command(key, async (notify, current) => {
+    if (hosted && !history) {
+      await refreshHistory();
+      if (!history) throw new Error('Refresh moderation history to check whether automation is paused.');
+    }
     let result;
     try {
       result = await api(hosted && !history.paused ? 'rules/queue' : 'rules/once', { id });
     } catch (error) {
       await refreshHistory();
-      if (history.interruptedBatches.some(batch => batch.previewId === id)) {
+      if (current() && history?.interruptedBatches.some(batch => batch.previewId === id)) {
         showTab('history');
         $('batches').scrollIntoView({ block: 'nearest' });
       }
       throw error;
     }
-    closeResult();
+    if (id === previewId) closeResult();
     if (result[0]?.queued) {
-      notify('Batch queued. Track progress in Moderation history.', false, true);
+      report('batch', null, 'Batch queued. Track progress in Moderation history.', false, true);
       await refreshHistory();
       return;
     }
     await refreshHistory();
     const count = result.filter(row => row.applied === 'create').length;
     notify('Batch complete. Applied ' + count + (count === 1 ? ' change' : ' changes') + (runId ? ' on this attempt.' : '.'));
-  }, 'Checking accounts from the original preview…');
+  });
 }
 $('once-top').addEventListener('click', () => blockOnce(previewId));
 $('once').addEventListener('click', () => blockOnce(previewId));
-$('refresh-history').addEventListener('click', () => task(async () => {
-  await refreshHistory();
-  notify('');
-}));
-$('preview-prune').addEventListener('click', () => task(async () => {
-  const plan = await api('plan', { prune: true });
-  previewTrigger = $('preview-prune');
-  showPlan('Review obsolete actions', plan.filter(row => row.action === 'delete' || row.narrowing));
-  notify('');
-}));
-$('pause').addEventListener('click', () => task(async () => {
-  if (!history) return;
+$('refresh-history').addEventListener('click', () => refreshHistory());
+$('preview-prune').addEventListener('click', () => {
+  closeResult();
+  readPanel($('result-view'), () => api('plan', { prune: true }), (plan, current) => {
+    previewTrigger = $('preview-prune');
+    showPlan('Review obsolete actions', plan.filter(row => row.action === 'delete' || row.narrowing),
+      undefined, undefined, current);
+  }, $('history-view'));
+});
+$('pause').addEventListener('click', () => command('pause', async () => {
   await api(history.paused ? 'unpause' : 'pause', {});
   await refreshHistory();
-  notify('');
-}));
-$('apply').addEventListener('click', () => task(async () => {
+}, null));
+$('apply').addEventListener('click', () => command('apply', async notify => {
   if (hosted) {
     await api('apply/start', {});
     await refreshHistory();
-    notify('');
     return;
   }
   let result;
@@ -1388,19 +1459,20 @@ $('apply').addEventListener('click', () => task(async () => {
   }
   const created = result.filter(row => row.applied === 'create').length;
   notify(created ? 'Check complete. Applied ' + created + ' changes.' : 'Check complete. No changes.');
-}, 'Checking saved rules…'));
+}, null));
 
 // A single-use handoff for the same tab, account and authorization round trip.
 // Keep raw field text, including incomplete edits. Never activate on return.
 const handoffKey = 'automod-grant-editor';
 function rememberEditor() {
+  if (!baseline) return;
   const policy = editedRules();
   if (JSON.stringify(policy) === JSON.stringify(baseline) && !$('list-name').value) return;
   const raw = [...ruleList.children].map(card => ['.rule-name', '.subjects', '.posts'].map(s => card.querySelector(s).value));
   const members = [...$('list-cards').children].map(card => [card.querySelector('textarea').value, card.open]);
   try {
     sessionStorage.setItem(handoffKey, JSON.stringify({
-      account: history.account, policy, raw, expanded: openRules(), members, allow: $('allow').value, list: $('list-name').value,
+      account: sessionAccount, policy, raw, expanded: openRules(), members, allow: $('allow').value, list: $('list-name').value,
     }));
   } catch {
     throw new Error('This tab could not preserve your edits. Copy them before connecting automation.');
@@ -1413,7 +1485,7 @@ function restoreEditor() {
     sessionStorage.removeItem(handoffKey);
     saved = JSON.parse(raw);
   } catch { return ''; }
-  if (!saved || saved.account !== history.account) return '';
+  if (!saved || saved.account !== sessionAccount) return '';
   if (saved.policy.revision !== baseline.revision) {
     $('prior-edits').value = JSON.stringify({ ...saved.policy, listName: saved.list }, null, 2);
     $('recovered').hidden = false;
@@ -1434,12 +1506,12 @@ function restoreEditor() {
   return 'Your unsaved edits were restored.';
 }
 
-for (const id of ['connect', 'enable-mutes']) $(id).addEventListener('click', () => task(async () => {
+for (const id of ['connect', 'enable-mutes']) $(id).addEventListener('click', () => command('authorization', async () => {
   const { url } = await request('/auth/grant', id === 'enable-mutes' ? { mutes: true } : {});
   rememberEditor();
   window.location.assign(url);
-}, 'Opening Bluesky authorization…'));
-$('disconnect').addEventListener('click', () => task(async () => {
+}, null));
+$('disconnect').addEventListener('click', () => command('authorization', async notify => {
   const result = await request('/auth/disconnect', {});
   await refreshConnection();
   notify(result.revocationConfirmed ? '' : 'Automation disconnected here. Bluesky could not confirm revocation.',
@@ -1449,16 +1521,21 @@ function leaveDashboard() {
   try { sessionStorage.removeItem(handoffKey); } catch { /* Storage is optional. */ }
   window.location.assign('/');
 }
-$('sign-out').addEventListener('click', () => task(async () => {
+$('sign-out').addEventListener('click', () => command('logout', async () => {
   await request('/auth/logout', {});
   leaveDashboard();
 }));
 
-task(async () => {
+command('initialize', async () => {
+  const initialView = navigation;
   await refreshConnection();
   loadRules(await api('rules'));
-  await refreshHistory();
   const restored = hosted ? restoreEditor() : '';
+  $('rules-view').inert = false;
+  // History may already have been requested by a search during startup.
+  if (!history && !reading($('history-view'))) await refreshHistory();
+  else if (history) connectProgress();
+  if (navigation !== initialView) return;
   const status = new URLSearchParams(location.search).get('auth');
   let destination = location.hash;
   try {
@@ -1473,11 +1550,12 @@ task(async () => {
   const link = new URLSearchParams(destination.slice(1));
   if (link.has('view')) {
     window.history.replaceState(null, '', '/');
-    if (link.get('owner') !== history.account) throw new Error('Sign in with the same account as your paired browser.');
+    if (link.get('owner') !== (sessionAccount ?? history?.account)) throw new Error('Sign in with the same account as your paired browser.');
     const subject = link.get('subject');
     if (link.get('view') === 'history') {
       if (subject && /^did:[a-z]+:[A-Za-z0-9._:%-]+$/.test(subject)) {
         await refreshHistory({ account: subject });
+        if (navigation !== initialView) return;
         $('history-account').value = subject;
       }
       showTab('history');
@@ -1497,12 +1575,15 @@ task(async () => {
   }
   if (status) window.history.replaceState(null, '', '/');
   const message = status === 'failed' ? 'Bluesky authorization could not be completed. Try again.' : '';
-  notify([message, restored].filter(Boolean).join(' '), status === 'failed');
-}, 'Loading dashboard…');
+  report('authorization', null, [message, restored].filter(Boolean).join(' '), status === 'failed');
+}, null);
 
 let importReview;
+const importing = new Set();
 const importSkips = new Map();
 function invalidateImport() {
+  invalidate($('import-review'));
+  invalidate($('import-members'));
   importReview = undefined;
   importSkips.clear();
   $('import-skips').open = false;
@@ -1571,14 +1652,15 @@ function showImportPage(result) {
 }
 
 function browseImport(filter, page = 1) {
-  task(async () => {
-    const result = await api('imports/inspect', { id: importReview.previewId, filter, page });
+  const id = importReview.previewId;
+  const account = $('import-account').value;
+  readPanel($('import-members'), () => api('imports/inspect', { id, filter, page }), (result, current) => {
     showImportPage(result);
-    $('import-account').value = result.subject ? filter : '';
+    if ($('import-account').value === account) $('import-account').value = result.subject ? filter : '';
     $('import-filter').value = result.subject ? 'all' : filter;
     $('import-rows').scrollTop = 0;
-    $('import-pages').focus();
-    notify('');
+    if (view === 'imports' && current()) $('import-pages').focus();
+    scheduleProfiles();
   });
 }
 
@@ -1626,16 +1708,17 @@ function showCoverage(row, result) {
   row.append(details);
 }
 
-async function verifyImports(name) {
-  const results = await api('imports/verify', { name });
-  for (const row of $('imported').children) {
-    const result = results.find(item => item.list === row.dataset.list);
-    if (result) showCoverage(row, result);
-  }
-  notify('Checked saved memberships against Bluesky blocks and mutes.');
+function verifyImports(name, area = $('import-status')) {
+  return readPanel(area, () => api('imports/verify', { name }), results => {
+    for (const row of $('imported').children) {
+      const result = results.find(item => item.list === row.dataset.list);
+      if (result) showCoverage(row, result);
+    }
+    scheduleProfiles();
+  });
 }
 
-async function syncImports(name) {
+async function syncImports(name, notify) {
   const results = await api('imports/sync', { name });
   await refreshImports();
   const failed = results.filter(result => result.error).length;
@@ -1644,26 +1727,34 @@ async function syncImports(name) {
     (failed ? failed + ' mirrors kept their last complete copy.' : 'Blocks update on the next active check.'), !!failed);
 }
 
-async function showExceptions(row, name, page = 1) {
-  const { subjects, range } = await api('imports/exceptions', { name, page });
+function showExceptions(row, name, page = 1) {
+  return readPanel(row, () => api('imports/exceptions', { name, page }), result => {
+    renderExceptions(row, name, result);
+    scheduleProfiles();
+  });
+}
+
+function renderExceptions(row, name, { subjects, range }) {
   const panel = element('div', undefined, 'exceptions');
   const pages = element('div', undefined, 'button-row');
-  showPager(pages, range, next => task(() => showExceptions(row, name, next)));
+  showPager(pages, range, next => showExceptions(row, name, next));
   panel.append(element('p', 'Restoring lets this list act on the account on the next active check if it is a member.'), pages);
   for (const did of subjects) {
-    panel.append(importPerson(did, button('Restore', () => task(async () => {
+    panel.append(importPerson(did, button('Restore', () => command('restore-' + name + '-' + did, async notify => {
       await api('imports/restore', { name, did });
       await refreshImports();
       notify('Exception removed for ' + name + '.');
-    }))));
+    }), 'restore-' + name + '-' + did)));
   }
   row.querySelector('.exceptions')?.remove();
   row.append(panel);
-  notify('');
 }
 
-async function refreshImports() {
-  const imports = await api('imports');
+function refreshImports() {
+  return readPanel($('imports-view'), () => api('imports'), renderImports);
+}
+
+function renderImports(imports) {
   $('import-status').hidden = !imports.length;
   $('sync-all').hidden = !imports.some(item => item.mode === 'mirror');
   $('imported').replaceChildren(...imports.map(item => {
@@ -1677,16 +1768,16 @@ async function refreshImports() {
     row.append(title, info);
     if (item.error) row.append(element('p', 'Sync failed. Kept the previous membership. ' + item.error, 'error'));
     const controls = element('div', undefined, 'button-row');
-    controls.append(button('Verify coverage', () => task(() => verifyImports(item.list))));
+    controls.append(button('Verify coverage', () => verifyImports(item.list, controls)));
     if (item.exceptions) controls.append(button('Skipped accounts (' + item.exceptions + ')',
-      () => task(() => showExceptions(row, item.list))));
+      () => showExceptions(row, item.list)));
     if (mirror) {
-      controls.append(button('Sync now', () => task(() => syncImports(item.list))));
-      controls.append(button('Disconnect mirror', () => task(async () => {
+      controls.append(button('Sync now', () => command('mirrors', notify => syncImports(item.list, notify)), 'mirrors'));
+      controls.append(button('Disconnect mirror', () => command('mirrors', async notify => {
         await api('imports/disconnect', { name: item.list });
         await refreshImports();
         notify('Saved the last complete membership as a snapshot. Sync stopped.');
-      })));
+      }), 'mirrors'));
     }
     row.append(controls);
     return row;
@@ -1695,18 +1786,24 @@ async function refreshImports() {
 
 $('imports-tab').addEventListener('click', () => {
   showTab('imports');
-  task(async () => { await refreshImports(); notify(''); });
+  refreshImports();
 });
-$('sync-all').addEventListener('click', () => task(() => syncImports()));
-$('verify-all').addEventListener('click', () => task(() => verifyImports()));
+$('sync-all').addEventListener('click', () => command('mirrors', notify => syncImports(undefined, notify)));
+$('verify-all').addEventListener('click', () => verifyImports());
 $('import-mode').addEventListener('change', updateMode);
 updateMode();
 $('import-action').addEventListener('change', invalidateImport);
 $('import-links').addEventListener('input', invalidateImport);
-$('public-lists').addEventListener('input', invalidateImport);
-$('discover').addEventListener('click', () => task(async () => {
+$('public-lists').addEventListener('input', () => {
+  invalidate($('discovered'));
   invalidateImport();
-  const lists = await api('imports/discover');
+});
+$('discover').addEventListener('click', () => {
+  invalidateImport();
+  readPanel($('discovered'), () => api('imports/discover'), renderSources, $('import-links').closest('.panel'));
+});
+
+function renderSources(lists) {
   $('discovered').hidden = false;
   $('select-lists').hidden = !lists.some(item => !item.imported);
   $('select-lists').textContent = 'Select all';
@@ -1717,22 +1814,30 @@ $('discover').addEventListener('click', () => task(async () => {
     label.append(element('span', item.uri.split('/').at(-1), 'detail'));
     return label;
   }));
-  notify(lists.length ? '' : 'No public moderation lists found for this account.');
-}, 'Reading your moderation lists…'));
+  if (!lists.length) $('public-lists').textContent = 'No public moderation lists found for this account.';
+}
 $('select-lists').addEventListener('click', () => {
+  invalidate($('discovered'));
   const boxes = [...$('public-lists').querySelectorAll('input')];
   const select = boxes.some(box => !box.checked);
   for (const box of boxes) box.checked = select;
   $('select-lists').textContent = select ? 'Clear selection' : 'Select all';
   invalidateImport();
 });
-$('preview-import').addEventListener('click', () => task(async () => {
+$('preview-import').addEventListener('click', () => {
+  invalidate($('discovered'));
   invalidateImport();
   const sources = [...$('public-lists').querySelectorAll('input:checked')].map(field => field.value)
     .concat(lines($('import-links').value));
-  if (!sources.length) throw new Error('Select a list or paste a Bluesky list link.');
-  const report = await api('imports/preview', { sources, action: $('import-action').value });
-  if (report.previewId && report.editRevision !== baseline.revision) {
+  if (!sources.length) return report('import-source', 'imports', 'Select a list or paste a Bluesky list link.', true);
+  report('import-source');
+  command('import-preview', () => readPanel($('import-review'),
+    () => api('imports/preview', { sources, action: $('import-action').value }),
+    renderImportPreview, $('import-links').closest('.panel')));
+});
+
+function renderImportPreview(report, current) {
+  if (report.previewId && report.editRevision !== baseline?.revision) {
     throw new Error('Your saved rules changed in another session. Reload the dashboard before importing.');
   }
   importReview = report;
@@ -1749,34 +1854,46 @@ $('preview-import').addEventListener('click', () => task(async () => {
   $('import-account').value = '';
   if (report.previewId) showImportPage(report.accounts);
   $('import-review').hidden = false;
-  $('import-review').focus();
-  notify('');
-}, 'Reading memberships and checking existing actions…'));
-$('commit-import').addEventListener('click', () => task(async () => {
+  if (view === 'imports' && current()) $('import-review').focus();
+  scheduleProfiles();
+}
+$('commit-import').addEventListener('click', () => command('policy', async notify => {
   if (!importReview?.previewId) throw new Error('Preview the import again.');
   const local = editedLists();
   if (importReview.lists.some(item => local.some(list => list.name === item.list))) {
     throw new Error('A new list has the same name as an unsaved list. Save your changes and preview again.');
   }
+  const submitted = importReview;
+  for (const item of submitted.lists) importing.add(item.list);
+  try {
+    await commitImport(submitted, notify);
+  } finally {
+    importing.clear();
+  }
+}));
+
+async function commitImport(submitted, notify) {
   const result = await api('imports/' + $('import-mode').value, {
-    id: importReview.previewId, enabled: $('import-enable').checked, except: [...importSkips.keys()],
+    id: submitted.previewId, enabled: $('import-enable').checked, except: [...importSkips.keys()],
   });
-  invalidateImport();
-  $('import-links').value = '';
-  $('discovered').hidden = true;
-  $('public-lists').replaceChildren();
+  if (submitted === importReview) {
+    invalidate($('discovered'));
+    invalidateImport();
+    $('import-links').value = '';
+    $('discovered').hidden = true;
+    $('public-lists').replaceChildren();
+  }
   const saved = await api('rules');
   const additions = saved.lists.filter(list => result.lists.some(row => row.list === list.name));
   baseline.lists = saved.lists;
   baseline.revision = saved.revision;
-  renderLists([...local, ...additions]);
-  $('submission-settings').open = false;
-  choices($('token-list'), saved.lists, 'Unlisted submissions', $('token-list').value);
+  renderLists([...editedLists(), ...additions]);
+  updateTokenLists(saved.lists);
   markDirty();
   await refreshImports();
   await refreshHistory();
   notify('Imported ' + result.lists.length + (result.lists.length === 1 ? ' list. ' : ' lists. ') + (result.enabled
-    ? result.queued + ' actions queued.' + (history.paused ? ' Automation is paused.' :
+    ? result.queued + ' actions queued.' + (history?.paused ? ' Automation is paused.' :
       hosted ? ' Track progress in Moderation history.' : ' Run tick or recover to process the queue.')
     : 'Automation is disabled for these lists.'));
-}, 'Saving private lists…'));
+}

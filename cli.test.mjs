@@ -336,7 +336,11 @@ test('dashboard and CLI share private rules, scheduled pause, and block history'
   assert.equal(anonymous.status, 401);
   assert.equal(anonymous.headers.get('cache-control'), 'no-store');
   await request('/api/pause', {}, 403, 'https://other.example');
-  const before = await request('/api/rules');
+  const [before, imports, initial] = await Promise.all([
+    request('/api/rules'), request('/api/imports'), request('/api/history/page', { group: 'runs' }),
+  ]);
+  assert.deepEqual(imports, []);
+  assert.equal(initial.paused, false);
   const draft = { ...before, rules: [{
     name: 'Private rule', subjects: ['@manual.example'],
     likesOf: ['https://bsky.app/profile/author.example/post/' + postKey],

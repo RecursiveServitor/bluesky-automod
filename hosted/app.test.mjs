@@ -179,8 +179,8 @@ test('hosted accounts have isolated rules, browser sessions, jobs, and OAuth gra
   const wrongBob = await begin(b, 'login', bob);
   assert.equal((await b.send(wrongBob + '&subject=' + alice, { expected: 303 })).headers.location, '/?auth=failed');
   await signIn(b, bob);
-  assert.deepEqual((await a.send('/api/session')).data, { hosted: true, authorized: false });
-  assert.deepEqual((await b.send('/api/session')).data, { hosted: true, authorized: false });
+  assert.deepEqual((await a.send('/api/session')).data, { hosted: true, account: alice, authorized: false });
+  assert.deepEqual((await b.send('/api/session')).data, { hosted: true, account: bob, authorized: false });
 
   const aliceRules = (await a.send('/api/rules')).data;
   const edited = { ...aliceRules, rules: [{ name: 'Private Alice rule', subjects: [target] }] };
