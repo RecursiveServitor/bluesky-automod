@@ -336,6 +336,7 @@ test('dashboard and CLI share private rules, scheduled pause, and block history'
   assert.equal(anonymous.status, 401);
   assert.equal(anonymous.headers.get('cache-control'), 'no-store');
   await request('/api/pause', {}, 403, 'https://other.example');
+  assert.deepEqual(await request('/api/session'), { hosted: false, account });
   const [before, imports, initial] = await Promise.all([
     request('/api/rules'), request('/api/imports'), request('/api/history/page', { group: 'runs' }),
   ]);

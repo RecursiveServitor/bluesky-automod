@@ -346,6 +346,8 @@ input[aria-invalid=true] { border-color: var(--alert); }
 }
 
 /* A section fold leaves the forms and their individual disclosures intact. */
+/* Restore saved folds before the editor's first paint. */
+#rules-view[inert] { display: none; }
 .workspace { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.75rem; }
 .editor-heading, .rule-actions, .list-actions {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem;

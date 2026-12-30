@@ -1,9 +1,11 @@
 import { execFile } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { readConfig } from './pds.mjs';
 import { api, bodyOf, RequestError, responseHeaders, send, serveAsset } from './dashboard/http.mjs';
 
 const launcher = fileURLToPath(new URL('./automod', import.meta.url));
@@ -90,7 +92,8 @@ async function main() {
       }
       if (request.method === 'GET') {
         if (url.pathname === '/api/session') {
-          send(response, 200, { hosted: false });
+          const { accountDid } = readConfig(JSON.parse(await readFile(config, 'utf8')));
+          send(response, 200, { hosted: false, account: accountDid });
           return;
         }
         if (await serveAsset(response, url.pathname)) return;

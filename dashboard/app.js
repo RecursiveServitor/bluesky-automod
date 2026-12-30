@@ -969,9 +969,9 @@ function closeResult() {
 
 async function refreshConnection() {
   const session = await api('session');
-  if (!session.hosted) return;
   if (sessionAccount && sessionAccount !== session.account) return location.reload();
   sessionAccount = session.account;
+  if (!session.hosted) return;
   hosted = true;
   $('settings-tab').hidden = false;
   $('connection').hidden = false;
@@ -1132,8 +1132,32 @@ function setSection(button, expanded) {
   button.setAttribute('aria-expanded', String(expanded));
   $(button.getAttribute('aria-controls')).hidden = !expanded;
 }
-for (const button of document.querySelectorAll('.section-toggle')) {
-  button.onclick = () => setSection(button, button.getAttribute('aria-expanded') !== 'true');
+// Remember explicit folds only. Validation and jump links can temporarily
+// reveal a section without overriding the user's preference.
+async function initializeSections(account) {
+  let prefix;
+  if (account) {
+    try {
+      // Keep the account DID out of persistent storage.
+      const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(account));
+      prefix = 'automod:fold:' + btoa(String.fromCharCode(...new Uint8Array(hash))) + ':';
+    } catch { /* Folding still works without persistent preferences. */ }
+  }
+  for (const button of document.querySelectorAll('.section-toggle')) {
+    const key = prefix && prefix + button.id;
+    try {
+      if (key && localStorage.getItem(key) === '1') setSection(button, false);
+    } catch { /* Storage is optional. */ }
+    button.onclick = () => {
+      const expanded = button.getAttribute('aria-expanded') !== 'true';
+      setSection(button, expanded);
+      if (!key) return;
+      try {
+        if (expanded) localStorage.removeItem(key);
+        else localStorage.setItem(key, '1');
+      } catch { /* Keep the change in this tab if storage is unavailable. */ }
+    };
+  }
 }
 $('jump-lists').onclick = () => {
   setSection($('lists-heading'), true);
@@ -1543,7 +1567,8 @@ $('sign-out').addEventListener('click', () => command('logout', async () => {
 command('initialize', async () => {
   const initialView = navigation;
   await refreshConnection();
-  loadRules(await api('rules'));
+  const [policy] = await Promise.all([api('rules'), initializeSections(sessionAccount)]);
+  loadRules(policy);
   const restored = hosted ? restoreEditor() : '';
   $('rules-view').inert = false;
   // History may already have been requested by a search during startup.

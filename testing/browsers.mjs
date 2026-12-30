@@ -13,7 +13,7 @@ import { createHostedApp } from '../hosted/app.mjs';
 import { openStore } from '../hosted/store.mjs';
 import { unpack } from './archive.mjs';
 import { extensionArchive } from '../extension/build.mjs';
-import { alice, target, mockOAuth } from './mock-oauth.mjs';
+import { alice, bob, target, mockOAuth } from './mock-oauth.mjs';
 
 async function host(t) {
   const directory = await mkdtemp(join(tmpdir(), 'automod-browser-'));
@@ -971,7 +971,7 @@ async function dashboardFixture(t, engine) {
   await page.getByText('Blocks enabled', { exact: true }).waitFor();
   await page.locator('#pause:enabled').waitFor();
   t.after(() => assert.deepEqual(errors, []));
-  return { page, admin, signIn };
+  return { page, admin, signIn, app };
 }
 
 async function watchFeedback(page) {
@@ -988,6 +988,76 @@ async function watchFeedback(page) {
 for (const engine of [chromium, firefox]) {
   const check = (name, work) => test(engine.name() + ' ' + name, { timeout: 35000 }, async t => {
     await work(await dashboardFixture(t, engine));
+  });
+
+  check('remembers section folds across reloads without flashing or sharing between accounts', async ({ page, app }) => {
+    const ready = () => page.locator('#rules-view:not([inert])').waitFor();
+    async function expectFolds(...folded) {
+      await ready();
+      for (const section of ['rules', 'lists', 'allow']) {
+        const open = !folded.includes(section);
+        assert.equal(await page.getAttribute('#' + section + '-heading', 'aria-expanded'), String(open));
+        assert.equal(await page.isVisible('#' + section + '-panel'), open);
+      }
+      assert.equal(await page.textContent('#dirty'), '');
+    }
+    const changeAccount = async did => {
+      await page.click('#settings-tab');
+      await page.click('#sign-out');
+      await page.fill('input#account', did);
+      await page.click('#sign-in');
+      await page.locator('#pause:enabled').waitFor();
+    };
+
+    await expectFolds();
+    await page.click('#rules-heading');
+    await page.locator('#allow-heading').press('Space');
+    const session = await holdRequest(page, 'session', () => page.reload());
+    assert.equal(await page.isVisible('#rules-panel'), false);
+    assert.equal(await page.isVisible('#allow-panel'), false);
+    await session();
+    await expectFolds('rules', 'allow');
+
+    // A navigation shortcut opens Rules for this visit only.
+    await page.click('#back-rules');
+    await expectFolds('allow');
+    await page.click('#lists-heading');
+    await page.reload();
+    await expectFolds('rules', 'lists', 'allow');
+    await page.click('#allow-heading');
+    await page.reload();
+    await expectFolds('rules', 'lists');
+
+    await app.admin({ did: bob, args: ['invite'] });
+    await changeAccount(bob);
+    await expectFolds();
+    await page.click('#allow-heading');
+    await changeAccount(alice);
+    await expectFolds('rules', 'lists');
+  });
+
+  check('automatic validation reveals do not replace saved folds and storage failures are harmless', async ({ page }) => {
+    await page.click('#add-rule');
+    await page.click('#rules-heading');
+    await page.click('#activate');
+    await page.locator('#rule-error').waitFor();
+    assert.equal(await page.isVisible('#rules-panel'), true);
+    await page.reload();
+    await page.locator('#pause:enabled').waitFor();
+    assert.equal(await page.isVisible('#rules-panel'), false);
+
+    await page.addInitScript(() => Object.defineProperty(window, 'localStorage', {
+      get() { throw new DOMException('Storage unavailable', 'SecurityError'); },
+    }));
+    await page.reload();
+    await page.locator('#pause:enabled').waitFor();
+    assert.equal(await page.isVisible('#rules-panel'), true);
+    await page.click('#rules-heading');
+    assert.equal(await page.isVisible('#rules-panel'), false);
+    await page.click('#rules-heading');
+    assert.equal(await page.isVisible('#rules-panel'), true);
+    assert.equal(await page.isVisible('#feedback'), false);
+    assert.equal(await page.textContent('#dirty'), '');
   });
 
   check('folding the allowlist preserves exclusions in previews and saves', async ({ page, admin }) => {
