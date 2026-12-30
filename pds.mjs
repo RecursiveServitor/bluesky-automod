@@ -119,7 +119,7 @@ export async function* pages(origin, method, query, field, fetcher, validate) {
   } while (cursor);
 }
 
-export async function matches(config, listLikes = likes, { submissions = [], includeDisabled = false } = {}) {
+export async function matches(config, listLikes = likes, { submissions = [], includeDisabled = false, onUnavailable } = {}) {
   const result = new Map();
   const observed = new Map();
   const lists = config.lists ?? [];
@@ -152,8 +152,21 @@ export async function matches(config, listLikes = likes, { submissions = [], inc
     if (rule.list && !routes.get(rule.list).size) continue;
     for (const did of rule.subjects ?? []) match(did, rule.name, undefined, rule.list, undefined, undefined, undefined, rule.action);
     for (const post of rule.likesOf ?? []) {
-      if (!observed.has(post)) observed.set(post, await listLikes(post));
-      for (const did of observed.get(post)) match(did, rule.name, post, rule.list, undefined, undefined, undefined, rule.action);
+      if (!observed.has(post)) {
+        try {
+          observed.set(post, { dids: await listLikes(post) });
+        } catch (error) {
+          if (!onUnavailable) throw error;
+          observed.set(post, { error: error.message });
+        }
+      }
+      const result = observed.get(post);
+      if (result.dids) {
+        for (const did of result.dids) match(did, rule.name, post, rule.list, undefined, undefined, undefined, rule.action);
+      } else {
+        onUnavailable({ post, rule: rule.name, moderation: rule.action ?? defaults.get(rule.list) ?? 'block',
+          reason: result.error });
+      }
     }
   }
 
@@ -264,7 +277,12 @@ export class Pds {
     if (this.canMute && !await this.canMute()) {
       throw Object.assign(new Error('Enable muting in Settings to use mute actions.'), { authorization: true });
     }
-    await this.login(process.env.BSKY_AUTOMOD_APP_PASSWORD);
+    const password = process.env.BSKY_AUTOMOD_APP_PASSWORD;
+    if (!password && !this.openOAuthSession && !this.session) {
+      throw Object.assign(new Error('Set BSKY_AUTOMOD_APP_PASSWORD to an app password to read private mute settings, including in previews.'),
+        { authorization: true });
+    }
+    await this.login(password);
     if (!this.oauthSession) await this.refreshPasswordSession();
     return xrpc(this.snapshotOrigin ?? this.origin, 'app.bsky.' + method, {
       ...options, proxy: 'did:web:api.bsky.app#bsky_appview',

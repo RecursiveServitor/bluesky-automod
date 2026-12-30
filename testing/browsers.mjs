@@ -15,7 +15,7 @@ import { unpack } from './archive.mjs';
 import { extensionArchive } from '../extension/build.mjs';
 import { alice, bob, target, mockOAuth } from './mock-oauth.mjs';
 
-async function host(t) {
+async function host(t, { importedMembers = ['did:plc:imported'] } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'automod-browser-'));
   const store = openStore(directory);
   t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
@@ -54,7 +54,7 @@ async function host(t) {
       assert.equal(url.searchParams.get('list'), uri);
       return Response.json({ list: { name: 'Source', uri, creator: { did: target }, cid: 'v1',
         purpose: 'app.bsky.graph.defs#modlist' }, items: [
-        { uri: 'at://' + target + '/app.bsky.graph.listitem/1', subject: { did: 'did:plc:imported' } },
+        ...importedMembers.map((did, i) => ({ uri: 'at://' + target + '/app.bsky.graph.listitem/' + i, subject: { did } })),
       ] });
     }
     if (url.pathname.endsWith('.getLikes')) {
@@ -1482,4 +1482,60 @@ test('audit: an invited user can sign in to monitor an active scheduled check', 
     finish.resolve();
     await scheduled;
   }
+});
+
+test('dashboard pages saved members and import coverage and shows additions in the prune review', async t => {
+  const people = Array.from({ length: 57 }, (_, i) => 'did:plc:reader' + String(i).padStart(3, '0'));
+  const { origin, app } = await host(t, { importedMembers: people });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ ignoreHTTPSErrors: true });
+  page.setDefaultTimeout(5000);
+  const admin = (args, draft) => app.admin({ did: alice, args, draft });
+  await page.goto(origin);
+  await page.fill('#account', alice);
+  await page.click('#sign-in');
+  await page.click('#connect');
+  await page.getByText('Blocks enabled', { exact: true }).waitFor();
+  await admin(['rules', 'activate', '-'], { rules: [{ name: 'Old', subjects: [target] }] });
+  await admin(['apply']);
+  await admin(['rules', 'activate', '-'], { lists: [{ name: 'Readers', subjects: people }],
+    rules: [{ name: 'New', subjects: ['did:plc:added'] }] });
+  await page.reload();
+  await page.locator('#list-cards summary').click();
+  await page.getByRole('button', { name: 'Inspect saved members' }).click();
+  await page.locator('#member-pages').getByText('1–25 of 57').waitFor();
+  assert.equal(await page.locator('#member-rows > tr').count(), 25);
+  await page.locator('#member-pages').getByRole('button', { name: 'Next' }).click();
+  await page.locator('#member-pages').getByText('26–50 of 57').waitFor();
+  assert.equal(await page.locator('#member-rows a[data-did]').first().getAttribute('data-did'), people[25]);
+
+  await page.click('#history-tab');
+  await page.click('#preview-prune');
+  await page.locator('#result-title').getByText('Review additions and removals').waitFor();
+  await page.locator('#result-summary').getByText('1 removal', { exact: true }).waitFor();
+  await page.locator('#result-summary').getByText('58 public blocks', { exact: true }).waitFor();
+  const added = page.locator('#result-rows tr').filter({ has: page.locator('a[data-did="did:plc:added"]') });
+  const removed = page.locator('#result-rows tr').filter({ has: page.locator('a[data-did="' + target + '"]') });
+  await added.getByText('Public block', { exact: true }).waitFor();
+  const nextResults = page.locator('#preview-pages').getByRole('button', { name: 'Next' });
+  await nextResults.click();
+  await nextResults.click();
+  await removed.waitFor();
+  assert.match(await removed.textContent(), /Unblock/);
+
+  await page.click('#imports-tab');
+  await page.fill('#import-links', 'at://' + target + '/app.bsky.graph.list/source');
+  await page.click('#preview-import');
+  await page.locator('#import-members').waitFor();
+  await page.uncheck('#import-enable');
+  await page.click('#commit-import');
+  await page.getByText(/Imported 1 list/).waitFor();
+  await page.click('#verify-all');
+  await page.locator('.coverage summary').getByText(/57 missing/).click();
+  const pager = page.locator('.coverage [aria-label="Missing account pages"]');
+  await pager.getByText('1–25 of 57').waitFor();
+  await pager.getByRole('button', { name: 'Next' }).click();
+  await pager.getByText('26–50 of 57').waitFor();
+  assert.equal(await page.locator('.coverage a[data-did]').count(), 25);
 });

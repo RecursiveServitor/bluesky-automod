@@ -31,7 +31,7 @@ const usage = `Usage:
   ./automod [--config FILE] undo RUN_ID
   ./automod [--config FILE] submit FILE [LIST]
   ./automod [--config FILE] lists
-  ./automod [--config FILE] lists inspect LIST
+  ./automod [--config FILE] lists inspect LIST [PAGE]
   ./automod [--config FILE] lists why DID
   ./automod [--config FILE] lists release LIST [REVISION]
   ./automod [--config FILE] lists remove LIST DID
@@ -43,6 +43,7 @@ const usage = `Usage:
   ./automod [--config FILE] imports exceptions LIST [PAGE]
   ./automod [--config FILE] imports skip|restore LIST DID
   ./automod [--config FILE] imports sync|verify [LIST]
+  ./automod [--config FILE] imports coverage PAGE [LIST]
   ./automod [--config FILE] imports disconnect LIST
   ./automod [--config FILE] imports remove LIST DID
   ./automod [--config FILE] profiles DID [DID ...]
@@ -160,12 +161,13 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
   const includePreviews = command === 'undo' || (command === 'lists' && argument === 'remove') ||
     (command === 'submit' && !!input) ||
     (command === 'imports' && ['snapshot', 'mirror', 'sync', 'skip', 'remove'].includes(argument)) ||
-    (command === 'rules' && ['preview', 'queue', 'once', 'discard', 'activate'].includes(argument));
+    (command === 'rules' && ['queue', 'once', 'discard', 'activate'].includes(argument));
   const includeEntries = command === 'rules' ? ['preview', 'once'].includes(argument) :
-    command === 'imports' ? ['verify', 'preview', 'snapshot', 'mirror'].includes(argument) :
+    command === 'imports' ? ['verify', 'coverage', 'preview', 'snapshot', 'mirror'].includes(argument) :
     !page && !['profiles', 'pause', 'unpause'].includes(command);
   const subject = ['history', 'keep', 'resume', 'release', 'keep-mute', 'release-mute', 'resume-mute'].includes(command) ? argument : undefined;
-  const { state, save } = accounts.load(did, { includeEntries, includePreviews, subject });
+  const previewId = command === 'rules' && ['queue', 'once', 'discard'].includes(argument) ? input : undefined;
+  const { state, save } = accounts.load(did, { includeEntries, includePreviews, subject, previewId });
   const pds = makePds(config);
   const active = activeConfig(config, state);
   const submissions = () => [...accounts.members(did), ...importedMemberships(accounts.imports(did))];
@@ -246,8 +248,8 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
           // same DID. Run the independent rows now and retain only the overlap.
           const delays = new Map();
           if (automatic) {
-            for (const other of Object.values(state.previews)) {
-              if (other.editRevision !== editRevision || !other.runId || !other.retryAt || due(other)) continue;
+            for (const other of accounts.interruptedPreviews(did)) {
+              if (other.id === preview.id || other.editRevision !== editRevision || !other.retryAt || due(other)) continue;
               for (const row of remaining(other)) {
                 delays.set(row.did, Math.max(delays.get(row.did) ?? 0, Date.parse(other.retryAt)));
               }
@@ -288,15 +290,8 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       let previewId;
       if (candidates.length) {
         const preview = capture(candidates, policyRevision(updated));
-        state.previews = Object.fromEntries(Object.entries(state.previews ?? {})
-          .filter(([, existing]) => existing.editRevision === editRevision));
-        const duplicate = Object.values(state.previews).find(existing => !existing.runId && existing.revision === preview.revision &&
-          JSON.stringify(existing.plan) === JSON.stringify(candidates));
-        previewId = duplicate?.id ?? preview.id;
-        if (!duplicate) {
-          state.previews[preview.id] = { ...preview, editRevision };
-          await save();
-        }
+        const identity = revisionOf(JSON.stringify([editRevision, preview.revision, candidates]));
+        previewId = accounts.rememberPreview(did, { ...preview, editRevision, identity });
       }
       emit({ policy: policyOf(updated, editRevision), plan, previewId, ...(selected && { rule: selected }) });
     } else {
@@ -345,7 +340,8 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       emit({ removed });
       return;
     }
-    const { report, snapshot, plan } = await inspectList(active, input, submissions(), pds, state);
+    const { report, snapshot, plan } = await inspectList(active, input, submissions(), pds, state,
+      argument === 'inspect' ? detail : undefined);
     if (argument === 'inspect') return emit(report);
     if (detail && report.revision !== detail) throw new Error('The moderation settings have changed. Inspect the list again.');
     await applyPlan(pds, state, snapshot, plan, save, emit);
@@ -553,14 +549,25 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
   }
 
   if (command === 'plan') {
-    const { plan } = await inspect(active, pds, state, { prune: values.prune, submissions: submissions() });
+    const { plan, unavailable } = await inspect(active, pds, state, {
+      prune: values.prune, submissions: submissions(), allowPartial: true,
+    });
+    for (const source of unavailable) emit({ action: 'source-unavailable', ...source });
     for (const item of plan) emit(item);
     return;
   }
 
   const run = startRun(command, activeRevision);
   await runWithStatus(state, run, save, activity, async () => {
-    const { snapshot, plan } = await inspect(active, pds, state, { prune: values.prune, submissions: submissions() });
+    signal?.throwIfAborted();
+    const { snapshot, plan, unavailable } = await inspect(active, pds, state, {
+      prune: values.prune, submissions: submissions(), allowPartial: true,
+    });
+    signal?.throwIfAborted();
+    if (unavailable.length) {
+      run.unavailable = unavailable;
+      for (const source of unavailable) emit({ action: 'source-unavailable', ...source });
+    }
     // Hosted recovery and policy checks run on separate clocks. Re-read the
     // approved jobs after recovery, including any delays just set by this tick.
     const reserved = new Set();
@@ -604,7 +611,7 @@ async function runWithStatus(state, run, save, activity, work) {
   }
   try {
     await work();
-    run.status = 'complete';
+    run.status = run.unavailable?.length ? 'partial' : 'complete';
   } catch (error) {
     run.status = 'failed';
     run.error = error.message;

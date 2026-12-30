@@ -1367,3 +1367,47 @@ test('session inventory and remote sign-out isolate accounts, close live streams
   await app.admin({ did: bob, args: ['sessions', 'revoke-all'] });
   await b.send(url, { expected: 401 });
 });
+
+test('a slow scheduled account can be paused while another account finishes its own check', { timeout: 10000 }, async t => {
+  const entered = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const secondFinished = Promise.withResolvers();
+  const cadence = 60_000;
+  const { app, oauth, newBrowser } = await fixture(t, { async run(args, options) {
+    await runCommand(args, options);
+    if (args[0] === 'tick' && options.expectedAccount === bob) secondFinished.resolve();
+  } });
+  for (const did of [alice, bob]) {
+    const browser = newBrowser();
+    await app.admin({ did, args: ['invite'] });
+    await signIn(browser, did);
+    await browser.send(await begin(browser, 'grant', did), { expected: 303 });
+    await app.admin({ did, args: ['rules', 'activate', '-'],
+      draft: { rules: [{ name: 'Blocks', subjects: [target, outsider] }] } });
+  }
+  const repo = oauth.repositories.get(alice);
+  repo.beforeWrite = async () => { entered.resolve(); await finish.promise; };
+  const startedAt = Date.now();
+  const scheduled = app.tick(cadence, startedAt);
+  let pausing;
+  try {
+    await entered.promise;
+    await secondFinished.promise;
+    assert.equal(repo.records.size, 0);
+    assert.equal(oauth.repositories.get(bob).records.size, 2);
+    const [before] = await app.admin({ did: bob, args: ['progress'] });
+    await app.tick(cadence, startedAt + 1);
+    assert.deepEqual((await app.admin({ did: bob, args: ['progress'] }))[0], before);
+    await app.tick(cadence, startedAt + cadence);
+    const [next] = await app.admin({ did: bob, args: ['progress'] });
+    assert.notEqual(next.lastRun.id, before.lastRun.id);
+    pausing = app.admin({ did: alice, args: ['pause'] });
+  } finally {
+    finish.resolve();
+    await Promise.all([scheduled, pausing]);
+  }
+  assert.equal(repo.records.size, 1, 'pause took effect at the write checkpoint');
+  assert.equal((await app.admin({ did: alice, args: ['progress'] }))[0].paused, true);
+  await app.admin({ did: alice, args: ['apply'] });
+  assert.equal(repo.records.size, 2, 'explicit apply remains available when paused');
+});

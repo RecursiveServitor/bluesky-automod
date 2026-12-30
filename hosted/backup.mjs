@@ -84,7 +84,7 @@ async function decrypt(archive, db, key) {
   inspect(db);
 }
 
-export async function restoreBackup(archive, destination, key) {
+export async function restoreBackup(archive, destination, key, { pause = true } = {}) {
   await scratch(destination ? dirname(destination) : tmpdir(), async dir => {
     const db = join(dir, 'restored.sqlite3');
     await decrypt(archive, db, key);
@@ -92,6 +92,17 @@ export async function restoreBackup(archive, destination, key) {
       for (const suffix of ['-wal', '-shm', '-journal']) {
         const exists = await sidecar(destination + suffix);
         if (exists) throw new Error('Restore requires a clean destination.');
+      }
+      if (pause) {
+        const restored = new DatabaseSync(db);
+        try {
+          // A legacy archive may predate the unified account ledger.
+          if (restored.prepare("SELECT 1 FROM sqlite_schema WHERE name='state_accounts' AND type='table'").get()) {
+            restored.exec(`PRAGMA journal_mode = DELETE;
+              UPDATE state_accounts SET metadata = json_set(metadata, '$.paused', json('true'));`);
+          }
+        } finally { restored.close(); }
+        inspect(db);
       }
       await publish(db, destination);
     }
@@ -141,7 +152,7 @@ export async function dailyBackup(source, directory, key, date = new Date()) {
 async function main([command, input, output, ...extra]) {
   if (!['create', 'archive', 'restore', 'verify', 'daily'].includes(command) || !input || extra.length ||
       (command === 'verify' ? !!output : !output)) {
-    throw new Error('Usage: ./automod backup create|archive|daily DATABASE DESTINATION, restore ARCHIVE DATABASE or verify ARCHIVE');
+    throw new Error('Usage: ./automod backup create|archive|daily DATABASE DESTINATION, restore ARCHIVE DATABASE (paused) or verify ARCHIVE');
   }
   const path = process.env.BSKY_AUTOMOD_BACKUP_KEY_FILE || credentialFile('backup.key');
   if (!path) throw new Error('Configure BSKY_AUTOMOD_BACKUP_KEY_FILE or supply the backup.key service credential.');

@@ -206,8 +206,8 @@ function renderLists(lists, open) {
   filterRules();
 }
 
-function inspectMembers(name, focus = true) {
-  return readPanel($('members'), () => api('lists/inspect', { name }), (data, current) => {
+function inspectMembers(name, focus = true, page = 1) {
+  return readPanel($('members'), () => api('lists/inspect', { name, page }), (data, current) => {
     inspected = data;
     renderMembers(name, data);
     if (focus && view === 'rules' && current()) $('members').focus();
@@ -217,8 +217,12 @@ function inspectMembers(name, focus = true) {
 
 function renderMembers(name, report) {
   $('member-title').textContent = name + ' · Saved membership';
-  $('member-summary').textContent = report.members.length + ' members · ' + report.releasable +
-    ' eligible for release. Shared actions stay in place. Released accounts go on hold.';
+  $('member-summary').textContent = report.range.total + ' members · ' + report.releasable +
+    ' eligible for release across all pages. Shared actions stay in place.';
+  showPager($('member-pages'), report.range, async page => {
+    await inspectMembers(name, false, page);
+    if (inspected?.name === name) $('member-pages').focus();
+  });
   $('member-rows').replaceChildren(...report.members.map(member => {
     const row = element('tr');
     const who = element('td');
@@ -232,21 +236,21 @@ function renderMembers(name, report) {
     if (member.evidence.some(item => item.source === name && item.kind === 'daemon')) {
       why.append(button('Remove daemon membership', () => command('list-members', async notify => {
         await api('lists/remove', { name, did: member.did });
-        if (inspected === report && !reading($('members'))) await inspectMembers(name, false);
+        if (inspected === report && !reading($('members'))) await inspectMembers(name, false, report.range.page);
         notify('Daemon membership removed. Existing blocks and mutes are unchanged.');
       }), 'list-members'));
     }
     if (member.evidence.some(item => item.source === name && ['mirror', 'snapshot'].includes(item.kind))) {
       why.append(button('Skip for this import', () => command('list-members', async notify => {
         await api('imports/skip', { name, did: member.did });
-        if (inspected === report && !reading($('members'))) await inspectMembers(name, false);
+        if (inspected === report && !reading($('members'))) await inspectMembers(name, false, report.range.page);
         notify('Skipped for this import. Other sources and existing settings are unchanged.');
       }), 'list-members'));
     }
     if (member.evidence.some(item => item.source === name && item.kind === 'snapshot')) {
       why.append(button('Remove from snapshot', () => command('list-members', async notify => {
         await api('imports/remove', { name, did: member.did });
-        if (inspected === report && !reading($('members'))) await inspectMembers(name, false);
+        if (inspected === report && !reading($('members'))) await inspectMembers(name, false, report.range.page);
         notify('Snapshot membership removed. Existing blocks and mutes are unchanged.');
       }), 'list-members'));
     }
@@ -286,7 +290,7 @@ $('release-list').addEventListener('click', () => {
     const original = inspected;
     const result = await api('lists/release', { name, revision });
     await refreshHistory();
-    if (inspected === original && !reading($('members'))) await inspectMembers(name, false);
+    if (inspected === original && !reading($('members'))) await inspectMembers(name, false, original.range.page);
     notify('Released ' + result.filter(row => row.applied === 'release').length + ' actions.');
   });
 });
@@ -472,7 +476,7 @@ function profile(did) {
 function scheduleProfiles() {
   clearTimeout(profileTimer);
   profileTimer = setTimeout(async () => {
-    const links = [...document.querySelectorAll('a[data-did], #account[data-did]')].filter(link => !link.closest('[hidden]'));
+    const links = [...document.querySelectorAll('a[data-did], #account[data-did]')].filter(link => link.getClientRects().length);
     const remaining = [...new Set(links.map(link => link.dataset.did))].filter(did => !handles.has(did));
     if (!remaining.length) return;
     const dids = remaining.slice(0, 25);
@@ -650,7 +654,7 @@ function showProgress({ paused, lastRun }) {
       label = name + ' · Checking accounts…';
     }
   } else if (lastRun) {
-    const result = lastRun.status === 'review' ? 'was deferred' : lastRun.status;
+    const result = { review: 'was deferred', partial: 'completed with unavailable posts' }[lastRun.status] ?? lastRun.status;
     label = name + ' ' + result;
     if (progress) {
       label += ' · ' + (progress.created - (progress.muted ?? 0)) + ' blocked';
@@ -660,7 +664,10 @@ function showProgress({ paused, lastRun }) {
     label += ' · ' + formatTime(lastRun.finishedAt ?? lastRun.startedAt);
   }
   if ($('last-run').textContent !== label) $('last-run').textContent = label;
-  const message = lastRun?.error ?? (progress?.needsMuteGrant ? 'Mutes skipped. Enable muting in Settings.' : '');
+  const sources = lastRun?.unavailable ?? [];
+  const message = lastRun?.error ?? (sources.length ? sources.map(source =>
+    source.rule + ' · ' + source.post + ' · ' + source.reason).join('\n') :
+    progress?.needsMuteGrant ? 'Mutes skipped. Enable muting in Settings.' : '');
   $('run-error').textContent = message;
   $('run-error').hidden = !message;
 }
@@ -1012,22 +1019,24 @@ function showSubmissionToken({ configured, token, actions }, edited = new Set())
   $('submission-secret').hidden = !token;
 }
 
-function outcomeSummary(rows, reviewOnly) {
+function outcomeSummary(rows) {
   if (!rows.length) return ['No matching accounts.'];
-  if (reviewOnly) return [rows.length + (rows.length === 1 ? ' obsolete setting' : ' obsolete settings')];
-  let blocks = 0, mutes = 0, excluded = 0, held = 0;
+  let blocks = 0, mutes = 0, removed = 0, narrowed = 0, excluded = 0, held = 0, unchanged = 0;
   for (const row of rows) {
     if (row.action === 'allowed') excluded++;
     else if (row.action === 'hold') held++;
+    else if (row.action === 'delete') removed++;
+    else if (row.narrowing) narrowed++;
     else if (row.action === 'create') {
       if (row.moderation) mutes++;
       else blocks++;
-    }
+    } else unchanged++;
   }
-  const unchanged = rows.length - blocks - mutes - excluded - held;
   const counts = [];
   if (blocks) counts.push(badge('block', blocks + (blocks === 1 ? ' public block' : ' public blocks')));
   if (mutes) counts.push(badge('mute', mutes + (mutes === 1 ? ' private mute' : ' private mutes')));
+  if (removed) counts.push(element('span', removed + (removed === 1 ? ' removal' : ' removals')));
+  if (narrowed) counts.push(element('span', narrowed + (narrowed === 1 ? ' narrower mute' : ' narrower mutes')));
   if (excluded) counts.push(element('span', excluded + ' excluded'));
   if (held) counts.push(element('span', held + ' on hold'));
   if (unchanged) counts.push(element('span', unchanged + ' unchanged'));
@@ -1050,7 +1059,7 @@ function showPlan(title, rows, id, scope, current) {
   $('result-title').textContent = title;
   $('result-scope').textContent = scope ?? 'Review only. Your existing settings stay in place.';
   const summary = $('result-summary');
-  summary.replaceChildren(...outcomeSummary(rows, !scope));
+  summary.replaceChildren(...outcomeSummary(rows));
   if (rows.some(row => row.needsMuteGrant)) {
     summary.append(element('strong', 'Mutes skipped. Enable muting in Settings.', 'grant-warning'));
   }
@@ -1477,8 +1486,12 @@ $('preview-prune').addEventListener('click', () => {
   closeResult();
   readPanel($('result-view'), () => api('plan', { prune: true }), (plan, current) => {
     previewTrigger = $('preview-prune');
-    showPlan('Review obsolete actions', plan.filter(row => row.action === 'delete' || row.narrowing),
-      undefined, undefined, current);
+    const missing = plan.filter(row => row.action === 'source-unavailable');
+    const warning = missing.length ? ' Removals were deferred because these rule sources failed. ' +
+      missing.map(row => row.rule + ' · ' + row.post + ' · ' + row.reason).join(' · ') : '';
+    showPlan('Review additions and removals', plan.filter(row => ['create', 'delete'].includes(row.action)),
+      undefined, 'Review only. The CLI command apply --prune rechecks saved rules and can both add and remove actions.' + warning,
+      current);
   }, $('history-view'));
 });
 $('pause').addEventListener('click', () => command('pause', async () => {
@@ -1735,24 +1748,41 @@ function updateMode() {
 function showCoverage(row, result) {
   const details = element('details', undefined, 'coverage');
   const label = result.verified ? 'Eligible accounts covered' : result.error ? 'Source unavailable' : 'Coverage incomplete';
-  details.append(element('summary', label + ' · ' + result.blocked + ' blocked · ' + (result.action ? result.muted + ' muted · ' : '') + result.missing.length +
-    ' missing · ' + result.held.length + ' held · ' + result.excluded.length + ' excluded · ' +
+  const ranges = result.ranges;
+  details.append(element('summary', label + ' · ' + result.blocked + ' blocked · ' + (result.action ? result.muted + ' muted · ' : '') +
+    ranges.missing.total + ' missing · ' + ranges.held.total + ' held · ' + ranges.excluded.total + ' excluded · ' +
     result.exceptions + ' skipped'));
   for (const [field, title] of [['missing', 'Missing'], ['held', 'On hold'], ['excluded', 'Excluded']]) {
-    if (!result[field].length) continue;
-    details.append(element('strong', title));
-    for (const did of result[field]) {
-      const line = element('div');
-      line.append(profile(did));
-      details.append(line);
+    if (!ranges[field].total) continue;
+    const section = element('div');
+    const pager = element('div', undefined, 'button-row');
+    pager.tabIndex = -1;
+    pager.setAttribute('aria-label', title + ' account pages');
+    const accounts = element('div');
+    section.append(element('strong', title), pager, accounts);
+    function show(data) {
+      accounts.replaceChildren(...data[field].map(did => {
+        const line = element('div');
+        line.append(profile(did));
+        return line;
+      }));
+      showPager(pager, data.ranges[field], page => readPanel(section,
+        () => api('imports/coverage', { name: result.list, page }), ([next], current) => {
+          show(next);
+          if (current()) pager.focus();
+          scheduleProfiles();
+        }));
     }
+    show(result);
+    details.append(section);
   }
+  details.addEventListener('toggle', () => { if (details.open) scheduleProfiles(); });
   row.querySelector('.coverage')?.remove();
   row.append(details);
 }
 
 function verifyImports(name, area = $('import-status')) {
-  return readPanel(area, () => api('imports/verify', { name }), results => {
+  return readPanel(area, () => api('imports/coverage', { name }), results => {
     for (const row of $('imported').children) {
       const result = results.find(item => item.list === row.dataset.list);
       if (result) showCoverage(row, result);

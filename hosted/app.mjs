@@ -71,7 +71,7 @@ function isReadOnly([command, action]) {
       return true;
     case 'rules': return ['show', 'active', 'status'].includes(action);
     case 'lists': return !action || ['why', 'inspect'].includes(action);
-    case 'imports': return !action || ['discover', 'verify', 'inspect', 'exceptions'].includes(action);
+    case 'imports': return !action || ['discover', 'verify', 'coverage', 'inspect', 'exceptions'].includes(action);
     case 'submission-token': return action === 'status';
     default: return false;
   }
@@ -86,6 +86,10 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
   const events = accountEvents(store, status);
   const background = new Set();
   const workers = new Map();
+  const nextCheck = new Map();
+  let activeChecks = 0;
+  let latestTick = 0;
+  const maxChecks = 4;
   let startingLogins = 0;
   const callbacks = new Set();
 
@@ -147,8 +151,19 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
   async function stopWorker(did) {
     const worker = workers.get(did);
     if (!worker) return;
-    worker.controller.abort(new Error('Batch stopped by operator.'));
+    worker.controller.abort(new Error('Automatic work stopped by operator.'));
     await worker.done;
+  }
+
+  function startWorker(did, command) {
+    const controller = new AbortController();
+    const done = operate(did, [command], undefined, { signal: controller.signal })
+      .catch(() => {
+        // A running command records its own failure or interruption.
+      })
+      .finally(() => workers.delete(did));
+    workers.set(did, { controller, done, command });
+    return done;
   }
 
   async function muteAccess(did) {
@@ -156,8 +171,10 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
   }
 
   async function operate(did, args, draft, { signal, submissionRule, started, allowedActions } = {}) {
-    if (['pause', 'disconnect', 'undo'].includes(args[0]) ||
-        (args[0] === 'rules' && ['discard', 'activate'].includes(args[1]))) await stopWorker(did);
+    const editsApproval = args[0] === 'undo' || (args[0] === 'rules' && ['discard', 'activate'].includes(args[1]));
+    if (['pause', 'disconnect'].includes(args[0]) || (editsApproval && workers.get(did)?.command === 'recover')) {
+      await stopWorker(did);
+    }
     const work = async activity => {
       if (started) activity.started = started;
       requireInvite(did);
@@ -470,23 +487,34 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
       await Promise.all(store.accounts.dueAccounts().map(async did => {
         if (running.has(did) || !store.admitted(did)) return;
         if (!await oauth.hasGrant(did) || running.has(did)) return;
-        const controller = new AbortController();
-        const done = operate(did, ['recover'], undefined, { signal: controller.signal })
-          .catch(() => console.error('A batch worker failed.'))
-          .finally(() => workers.delete(did));
-        workers.set(did, { controller, done });
-        await done;
+        await startWorker(did, 'recover');
       }));
     },
-    async tick() {
+    async tick(interval = 0, scheduledAt = Date.now()) {
+      latestTick = Math.max(latestTick, scheduledAt);
       store.prune();
-      for (const did of store.enabled()) {
-        try {
-          await operate(did, ['tick']);
-        } catch {
-          // Failed runs are recorded in the account ledger by the command.
+      store.accounts.expirePreviews();
+      const accounts = store.enabled();
+      const enabled = new Set(accounts);
+      for (const did of nextCheck.keys()) if (!enabled.has(did)) nextCheck.delete(did);
+      const due = did => (nextCheck.get(did) ?? 0) <= scheduledAt;
+      const pending = accounts.filter(due).sort((a, b) => (nextCheck.get(a) ?? 0) - (nextCheck.get(b) ?? 0));
+      let cursor = 0;
+      async function check() {
+        while (cursor < pending.length && activeChecks < maxChecks) {
+          const did = pending[cursor++];
+          if (running.has(did) || workers.has(did) || !due(did) || !store.admitted(did)) continue;
+          if (store.accounts.load(did, { includeEntries: false }).state.paused) continue;
+          nextCheck.set(did, latestTick + interval);
+          activeChecks++;
+          try {
+            await startWorker(did, 'tick');
+          } finally {
+            activeChecks--;
+          }
         }
       }
+      await Promise.all(Array.from({ length: Math.min(maxChecks, pending.length) }, check));
     },
   };
 }

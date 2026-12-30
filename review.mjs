@@ -5,6 +5,7 @@ import { eligibleTargets, matches } from './pds.mjs';
 import { policyOf, revisionOf } from './policy.mjs';
 import { reconcile, recordEvent } from './reconcile.mjs';
 import { destinations } from './lists.mjs';
+import { pageRange } from './history.mjs';
 
 export const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 export const fileRuleActions = ['preview', 'activate'];
@@ -38,11 +39,27 @@ export function editorRevision(configRevision, policy) {
   return revisionOf(JSON.stringify([configRevision, policy]));
 }
 
-export async function inspect(policy, pds, state, { prune = false, excluded = false, submissions } = {}) {
-  const evidence = await matches(policy, undefined, { submissions });
+export async function inspect(policy, pds, state, { prune = false, excluded = false, submissions, allowPartial = false } = {}) {
+  const unavailable = [];
+  const evidence = await matches(policy, undefined, {
+    submissions, onUnavailable: allowPartial ? source => unavailable.push(source) : undefined,
+  });
   const desired = eligibleTargets(policy, evidence);
+  const deferred = [];
+  if (unavailable.length) {
+    // A missing post may contain any account. An addition can proceed if
+    // including all missing sources would leave its moderation action equal.
+    const possible = unavailable.map(({ moderation }) => ({ moderation }));
+    for (const [did, rules] of desired) {
+      const known = evidence.get(did);
+      if (decision(known) === decision([...known, ...possible])) continue;
+      deferred.push({ action: 'hold', did, rules: [...rules], evidence: known,
+        reason: 'Missing post data could change the moderation action' });
+      desired.delete(did);
+    }
+  }
   const snapshot = await pds.snapshot();
-  const plan = (await planActions(pds, state, snapshot, desired, evidence, { prune }))
+  const plan = (await planActions(pds, state, snapshot, desired, evidence, { prune: prune && !unavailable.length }))
     .filter(row => !(excluded && evidence.has(row.did) && !desired.has(row.did)))
     .map(row => ({ ...row, evidence: evidence.get(row.did) }));
   if (excluded) {
@@ -53,14 +70,14 @@ export async function inspect(policy, pds, state, { prune = false, excluded = fa
       });
     }
   }
-  return { snapshot, plan };
+  return { snapshot, plan: [...plan, ...deferred], unavailable };
 }
 
 export function capture(plan, revision) {
   return { id: randomUUID(), revision, at: new Date().toISOString(), plan };
 }
 
-export async function inspectList(policy, name, submissions, pds, state) {
+export async function inspectList(policy, name, submissions, pds, state, page) {
   const all = await matches(policy, undefined, { submissions, includeDisabled: true });
   const active = destinations(policy.lists, false);
   const snapshot = await pds.snapshot();
@@ -103,7 +120,13 @@ export async function inspectList(policy, name, submissions, pds, state) {
   const revision = revisionOf(JSON.stringify(plan.map(({ did, moderation, before, after }) => moderation
     ? [did, moderation, before, after, state.mutes[did].provenance.run]
     : [did, state.entries[did].key, state.entries[did].cid])));
-  return { snapshot, plan, report: { name, members, revision, releasable: plan.length } };
+  const report = { name, members, revision, releasable: plan.length };
+  if (page !== undefined) {
+    report.range = pageRange(members.length, page);
+    members.sort((a, b) => a.did < b.did ? -1 : a.did > b.did ? 1 : 0);
+    report.members = members.slice(report.range.start, report.range.end);
+  }
+  return { snapshot, plan, report };
 }
 
 // Keep the approved action only if the surviving evidence still calls for it.

@@ -1,8 +1,8 @@
-// Each recovery pass can start work for other accounts while a slow one is
-// still busy. The app serializes work per account. Shutdown drains both clocks.
+// Account-level workers coalesce overlapping passes. Track outstanding passes
+// so shutdown can wait for their checkpoints.
 export function startScheduler(app, interval) {
-  let currentTick;
   const recoveries = new Set();
+  const checks = new Set();
   function recover() {
     const recovery = app.recover().catch(() => console.error('Batch recovery failed.'))
       .finally(() => recoveries.delete(recovery));
@@ -10,14 +10,18 @@ export function startScheduler(app, interval) {
   }
   recover();
   const recoveryTimer = setInterval(recover, 5000);
+  const cadence = interval * 1000;
+  let scheduledAt = Date.now();
   const timer = setInterval(() => {
-    if (currentTick) return;
-    currentTick = app.tick().catch(() => console.error('Scheduled run management failed.'))
-      .finally(() => { currentTick = undefined; });
-  }, interval * 1000);
+    // Use the clock's deadlines so dispatch jitter cannot skip a whole interval.
+    scheduledAt += cadence;
+    const check = app.tick(cadence, scheduledAt).catch(() => console.error('Scheduled run management failed.'))
+      .finally(() => checks.delete(check));
+    checks.add(check);
+  }, cadence);
   return async function stop() {
     clearInterval(timer);
     clearInterval(recoveryTimer);
-    await Promise.all([currentTick, ...recoveries]);
+    await Promise.all([...checks, ...recoveries]);
   };
 }

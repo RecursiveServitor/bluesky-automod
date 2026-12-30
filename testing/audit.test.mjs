@@ -224,3 +224,82 @@ for (const first of ['submit', 'list']) {
     assert.equal(settings.size, 0);
   });
 }
+
+test('partial post failure permits invariant additions and defers all pruning', async t => {
+  const { activate, run, repo, settings } = setup(t);
+  const knownMute = 'did:plc:reader';
+  const incompleteLike = 'did:plc:incomplete';
+  const post = 'at://did:plc:owner2/app.bsky.feed.post/quiet';
+  let failed = true, reads = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(url.searchParams.get('uri'), post);
+    reads++;
+    if (!failed) return Response.json({ likes: [] });
+    if (url.searchParams.has('cursor')) return Response.json({ error: 'NotFound' }, { status: 404 });
+    return Response.json({ likes: [{ actor: { did: incompleteLike } }], cursor: 'next' });
+  });
+  await activate([rule()]);
+  await run('apply');
+  await activate([{ name: 'Direct block', subjects: [second] },
+    { name: 'Quiet reader', subjects: [knownMute], action: 'mute-reposts' },
+    { name: 'Post blocks', likesOf: [post] }, { name: 'Same post', likesOf: [post], action: 'mute' }]);
+  await run('apply', '--prune');
+  assert.equal(reads, 2, 'one complete attempt for the shared source');
+  assert.deepEqual([...repo.snapshot().subjects].sort(), [target, second].sort());
+  assert.equal(settings.size, 0, 'a missing block source could override the mute');
+  const { lastRun } = await run('history');
+  assert.equal(lastRun.status, 'partial');
+  assert.deepEqual(lastRun.unavailable.map(({ rule }) => rule), ['Post blocks', 'Same post']);
+  assert.ok(lastRun.unavailable.every(item => item.post === post && item.reason.includes('HTTP 404')));
+  failed = false;
+  await run('apply', '--prune');
+  assert.deepEqual([...repo.snapshot().subjects], [second]);
+  assert.equal(settings.get(knownMute), 1);
+});
+
+test('previews deduplicate by revision and expire independently of approved jobs', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 30) });
+  const { preview, run, repo, accounts, activate } = setup(t);
+  const policy = { rules: [rule()] };
+  const id = await preview(policy);
+  assert.equal(await preview(policy), id);
+  const queued = await preview({ rules: [{ ...rule(), name: 'Approved', subjects: [second] }] });
+  await run('rules', 'queue', queued);
+  t.mock.timers.tick(24 * 60 * 60 * 1000);
+  assert.equal(accounts.preview(owner, id), null);
+  assert.ok(accounts.preview(owner, queued)?.runId);
+  await assert.rejects(run('rules', 'once', id), /Preview the rules again/);
+  const fresh = await preview(policy);
+  assert.notEqual(fresh, id);
+  assert.equal(accounts.load(owner, { includePreviews: true }).state.previews[id], undefined);
+  await run('recover');
+  assert.deepEqual([...repo.snapshot().subjects], [second]);
+  await activate([rule('mute')]);
+  const next = await preview(policy);
+  assert.notEqual(next, fresh);
+});
+
+test('saved membership pages share the full release revision and coverage pages share full counts', async t => {
+  const { activate, run, repo, members } = setup(t);
+  const people = Array.from({ length: 60 }, (_, i) => 'did:plc:reader' + String(i).padStart(3, '0'));
+  await activate([], [list('Readers', 'block', [...people].reverse())]);
+  await run('apply');
+  const [first, middle, last] = await Promise.all(['1', '2', '10'].map(page => run('lists', 'inspect', 'Readers', page)));
+  assert.deepEqual([...first.members, ...middle.members, ...last.members].map(item => item.did), people);
+  for (const page of [first, middle, last]) {
+    assert.equal(page.range.total, 60);
+    assert.equal(page.releasable, 60);
+    assert.equal(page.revision, first.revision);
+  }
+  await run('lists', 'release', 'Readers', last.revision);
+  assert.equal(repo.records.size, 0);
+
+  const missing = people.map(did => did + 'x');
+  members.clear();
+  for (const did of missing) members.add(did);
+  await run('imports', 'snapshot', 'disabled', uri);
+  const coverage = await run('imports', 'coverage', '3', 'Source');
+  assert.equal(coverage[0].ranges.missing.total, 60);
+  assert.deepEqual(coverage[0].missing, missing.slice(50));
+  assert.deepEqual((await run('imports', 'verify', 'Source'))[0].missing, missing);
+});

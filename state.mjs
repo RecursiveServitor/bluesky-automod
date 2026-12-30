@@ -25,8 +25,9 @@ export function openDatabase(path) {
 function transaction(db, work) {
   db.exec('BEGIN IMMEDIATE');
   try {
-    work();
+    const result = work();
     db.exec('COMMIT');
+    return result;
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
@@ -37,6 +38,8 @@ function metadata(state) {
   return JSON.stringify({ activePolicy: state.activePolicy, paused: state.paused, lastRun: state.lastRun,
     retiredDrafts: state.retiredDrafts });
 }
+
+const previewCutoff = () => new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
 
 export function accountStore(db) {
   db.exec(`
@@ -63,6 +66,10 @@ export function accountStore(db) {
     );
     CREATE INDEX IF NOT EXISTS state_previews_interrupted ON state_previews(account)
       WHERE json_extract(value, '$.runId') IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS state_previews_identity ON state_previews(account, json_extract(value, '$.identity'))
+      WHERE json_extract(value, '$.runId') IS NULL;
+    CREATE INDEX IF NOT EXISTS state_previews_expiration ON state_previews(coalesce(json_extract(value, '$.at'), ''))
+      WHERE json_extract(value, '$.runId') IS NULL;
     CREATE TABLE IF NOT EXISTS state_submissions (
       account TEXT NOT NULL REFERENCES state_accounts(did), key TEXT NOT NULL, value TEXT NOT NULL,
       PRIMARY KEY (account, key)
@@ -127,7 +134,12 @@ export function accountStore(db) {
   const completed = prepare(`SELECT subject FROM state_events WHERE account = ? AND run = ?
     AND json_extract(value, '$.action') IN ('blocked','muted')`);
   const previews = prepare('SELECT id AS key, value FROM state_previews WHERE account = ?');
-  const preview = prepare('SELECT value FROM state_previews WHERE account = ? AND id = ?');
+  const preview = prepare(`SELECT id AS key, value FROM state_previews WHERE account = ? AND id = ?
+    AND (json_extract(value, '$.runId') IS NOT NULL OR json_extract(value, '$.at') > ?)`);
+  const duplicatePreview = prepare(`SELECT id FROM state_previews WHERE account = ?
+    AND json_extract(value, '$.runId') IS NULL AND json_extract(value, '$.identity') = ?`);
+  const expirePreviews = prepare(`DELETE FROM state_previews WHERE json_extract(value, '$.runId') IS NULL
+    AND coalesce(json_extract(value, '$.at'), '') <= ?`);
   const interrupted = prepare(`SELECT value FROM state_previews
     WHERE account = ? AND json_extract(value, '$.runId') IS NOT NULL ORDER BY rowid DESC`);
   const pending = prepare(`SELECT DISTINCT p.account FROM state_previews p
@@ -158,11 +170,12 @@ export function accountStore(db) {
     });
   }
 
-  function load(did, { includeEntries = true, subject, includePreviews = false } = {}) {
+  function load(did, { includeEntries = true, subject, includePreviews = false, previewId } = {}) {
     const row = account.get(did);
     let persisted = row?.metadata;
     const entryRows = includeEntries ? (subject ? subjectEntry.all(did, subject) : entries.all(did)) : [];
-    const previewRows = includePreviews ? previews.all(did) : [];
+    const previewRows = !includePreviews ? [] : previewId
+      ? preview.all(did, previewId, previewCutoff()) : previews.all(did);
     const index = rows => new Map(rows.map(({ key, value }) => [key, value]));
     const entryIndex = index(entryRows);
     const previewIndex = index(previewRows);
@@ -261,7 +274,18 @@ export function accountStore(db) {
     imports: did => decode(imports.all(did)),
     importReview: did => JSON.parse(review.get(did)?.value ?? 'null'),
     interruptedPreviews: did => decode(interrupted.all(did)),
-    preview: (did, id) => JSON.parse(preview.get(did, id)?.value ?? 'null'),
+    preview: (did, id) => JSON.parse(preview.get(did, id, previewCutoff())?.value ?? 'null'),
+    expirePreviews: () => expirePreviews.run(previewCutoff()).changes,
+    rememberPreview(did, value) {
+      return transaction(db, () => {
+        expirePreviews.run(previewCutoff());
+        const duplicate = duplicatePreview.get(did, value.identity);
+        if (duplicate) return duplicate.id;
+        if (!account.get(did)) insertAccount.run(did, null, '{}');
+        updatePreview.run(did, value.id, JSON.stringify(value));
+        return value.id;
+      });
+    },
     dueAccounts: () => pending.all(new Date().toISOString()).map(row => row.account),
     historyPage: historyReader(db),
     completedSubjects: (did, run) => new Set(completed.all(did, run).map(row => row.subject)),

@@ -56,7 +56,10 @@ test('online backups include committed WAL data, reject wrong keys and tampering
   const store = openStore(dir, key);
   const destination = join(restored, 'host.sqlite3');
   try {
-    store.invite('did:example:private');
+    const did = 'did:example:private';
+    store.invite(did);
+    store.accounts.importAccount(did, '{}', { previews: { job: { runId: 'approved', plan: [], at: new Date().toISOString() } } });
+    assert.deepEqual(store.accounts.dueAccounts(), [did]);
     await store.values('grants').set('alice', { refresh: 'renewable' });
     await assert.rejects(createBackup(db, archive, secret, true), /Uncheckpointed/);
     await createBackup(db, archive, secret);
@@ -78,7 +81,14 @@ test('online backups include committed WAL data, reject wrong keys and tampering
     await assert.rejects(restoreBackup(archive, destination, secret), /EEXIST/);
     assert.equal((await stat(destination)).mode & 0o777, 0o600);
     const copy = openStore(restored, key);
-    assert.ok(copy.admitted('did:example:private'));
+    assert.ok(copy.admitted(did));
+    assert.deepEqual(copy.accounts.dueAccounts(), []);
+    assert.equal(copy.accounts.load(did).state.paused, true);
+    assert.equal(copy.accounts.interruptedPreviews(did)[0].runId, 'approved');
+    const { state, save } = copy.accounts.load(did);
+    state.paused = false;
+    save();
+    assert.deepEqual(copy.accounts.dueAccounts(), [did]);
     assert.equal(copy.takeGrant('alice').refresh, 'renewable');
     copy.close();
     assert.equal(store.takeGrant('alice').refresh, 'renewable');
@@ -91,7 +101,7 @@ test('offline archive round trips exactly and retention only prunes expired dail
   openStore(dir, key).close();
   await createBackup(db, archive, secret, true);
   const copy = join(restored, 'copy');
-  await restoreBackup(archive, copy, secret);
+  await restoreBackup(archive, copy, secret, { pause: false });
   assert.deepEqual(await readFile(copy), await readFile(db));
   const file = join(dir, await dailyBackup(db, dir, secret, new Date(0)));
   await utimes(file, 0, 0);

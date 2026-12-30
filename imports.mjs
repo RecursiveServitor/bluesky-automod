@@ -21,6 +21,8 @@ export function validImportArgs(args) {
     (inputs.length < 3 || validPage(inputs[2]));
   if (action === 'exceptions') return validListName(inputs[0]) &&
     (inputs.length === 1 || inputs.length === 2 && validPage(inputs[1]));
+  if (action === 'coverage') return validPage(inputs[0]) &&
+    (inputs.length === 1 || inputs.length === 2 && validListName(inputs[1]));
   if (['sync', 'verify'].includes(action)) return !inputs.length || (inputs.length === 1 && validListName(inputs[0]));
   if (action === 'disconnect') return inputs.length === 1 && validListName(inputs[0]);
   if (['remove', 'skip', 'restore'].includes(action)) return inputs.length === 2 && validListName(inputs[0]) && didPattern.test(inputs[1]);
@@ -182,10 +184,20 @@ export async function runImports({ args, active, accounts, state, save, pds, rev
     return [...own.values()].map(({ uri, name }) => ({ uri, name, imported: sources.find(row => row.uri === uri)?.list }));
   }
   if (action === 'sync') return syncMirrors(active, pds, sources, state, save, name);
-  if (action === 'verify') {
-    const selected = sources.filter(item => !name || item.list === name);
-    if (name && !selected.length) throw new Error('Unknown import.');
-    return coverage(selected, active, state, await pds.snapshot(), pds);
+  if (action === 'verify' || action === 'coverage') {
+    const list = action === 'verify' ? name : inputs[1];
+    const selected = sources.filter(item => !list || item.list === list);
+    if (list && !selected.length) throw new Error('Unknown import.');
+    const results = await coverage(selected, active, state, await pds.snapshot(), pds);
+    if (action === 'verify') return results;
+    return results.map(result => {
+      const ranges = {};
+      for (const field of ['missing', 'held', 'excluded']) {
+        const range = ranges[field] = pageRange(result[field].length, name);
+        result[field] = result[field].slice(range.start, range.end);
+      }
+      return { ...result, ranges };
+    });
   }
   if (['disconnect', 'remove', 'skip', 'restore', 'exceptions'].includes(action)) {
     const item = sources.find(item => item.list === name);

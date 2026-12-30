@@ -49,6 +49,7 @@ export function validListArgs(args) {
   if (args.length === 1) return true;
   if (action === 'why') return args.length === 3 && /^did:[a-z]+:[A-Za-z0-9._:%-]+$/.test(name);
   return validListName(name) && (['inspect', 'release'].includes(action) && args.length === 3 ||
+    action === 'inspect' && args.length === 4 && /^[1-9]\d*$/.test(args[3]) && Number.isSafeInteger(Number(args[3])) ||
     action === 'release' && args.length === 4 && /^[0-9a-f]{64}$/.test(args[3]) ||
     action === 'remove' && args.length === 4 && /^did:[a-z]+:[A-Za-z0-9._:%-]+$/.test(args[3]));
 }

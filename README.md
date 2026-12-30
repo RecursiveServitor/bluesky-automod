@@ -52,7 +52,7 @@ Saved rules start collapsed. Select a rule heading to edit it, or use **Expand a
 
 Search the editor by rule name, list, account or post key. Pasting a Bluesky post link searches by its post key. Select a private list to narrow the results. These filters only change what you see. The footer shows **Preview all … rules** while filtered. **Save and activate** always covers the entire editor, including hidden rules. A disabled list is marked beside each affected rule.
 
-**Preview this rule** uses the rule's own subjects and posts, its list default, the list's enabled state, and the editor's allowlist. It ignores other sources even if they match the same DID. A one-time batch from that preview is limited to its proposed changes. A later check of saved rules will still use all enabled sources. To see which rule wins when actions overlap, use the full preview.
+**Preview this rule** uses the rule's own subjects and posts, its list default, the list's enabled state, and the editor's allowlist. It ignores other sources even if they match the same DID. A one-time batch from that preview is limited to its proposed changes. An unapproved preview expires after 24 hours. An approved batch stays available for recovery until completed or discarded. A later check of saved rules will still use all enabled sources. To see which rule wins when actions overlap, use the full preview.
 
 For a single-rule preview from the CLI, run `./automod rules preview edited-rules.json 'rule=Quiet feed'`. The name must identify exactly one rule. Pass the returned `previewId` to `./automod rules once PREVIEW_ID` to apply those changes once. The same selector works with `./automod remote DID rules preview FILE 'rule=Quiet feed'`.
 
@@ -102,7 +102,7 @@ The hosted dashboard subscribes to `GET /api/events` using server-sent events. T
 
 Configure the reverse proxy to stream `text/event-stream` responses without buffering and allow idle intervals longer than the 15-second heartbeat. The server rechecks the session before each update and heartbeat. The CLI and other clients can continue requesting individual snapshots.
 
-The account must sign in once before you can manage its rules and history. The host checks connected, unpaused accounts every 15 minutes by default. Change the interval with `--interval-seconds`. Use `./automod remote uninvite DID` to withdraw access and disconnect automation. Existing blocks and history are retained.
+The account must sign in once before you can manage its rules and history. The host checks connected, unpaused accounts every 15 minutes by default. It runs up to four scheduled checks concurrently. Each account keeps one writer. **Pause** lets an in-flight write finish and stops further scheduled writes for that account. Change the interval with `--interval-seconds`. Use `./automod remote uninvite DID` to withdraw access and disconnect automation. Existing blocks and history are retained.
 
 ### Sessions and devices
 
@@ -153,6 +153,8 @@ Profile commands use the four action values directly, for example `{"action":"mu
 
 Build both packages offline with `node extension/build.mjs https://automod.example`, substituting your own HTTPS origin. The output goes to `dist/`. The server generates the same archives on demand.
 
+When a liked post is unavailable, rule checks report the failed source. They apply additions whose action stays the same regardless of who liked that post. Checks defer all pruning until each source can be read. One-time previews still require complete source data.
+
 ## Standalone mode
 
 Use the same runtime requirements as hosted mode. The standalone CLI uses Node's built-in SQLite and has no package installation step.
@@ -169,7 +171,7 @@ BSKY_AUTOMOD_APP_PASSWORD="$automod_password" ./automod apply
 unset automod_password
 ```
 
-`plan` previews the active rules and needs no password. `apply` evaluates those rules again and uses the app password for writes. To apply only the candidates from a specific preview, use `rules preview` followed by `rules once`. After you activate a policy through the dashboard or CLI, SQLite holds the active rules and allowlist. The configuration file still provides the account and PDS.
+`plan` previews the active rules. Block-only previews use public records and need no password. Previewing mutes reads private settings and requires `BSKY_AUTOMOD_APP_PASSWORD`. `apply` evaluates the rules again and uses the app password for writes. To apply only the candidates from a specific preview, use `rules preview` followed by `rules once`. After you activate a policy through the dashboard or CLI, SQLite holds the active rules and allowlist. The configuration file still provides the account and PDS.
 
 For scheduled add-only checks, run `./automod --config /path/to/rules.json tick` from an external timer. Use the same state directory for scheduled and manual commands.
 
@@ -198,7 +200,7 @@ ssh -N -L 8787:127.0.0.1:8787 your-server
 2. Select **Preview** to check matches. **Save and activate** saves lists, rule assignments and the allowlist together. To stop a list contributing to automation, clear **Enable automation** and save. This also stops it feeding parent lists and accepting new submissions.
 3. Open a list and choose **Inspect saved members** for the current matches, including disabled sources. In **Moderation history**, **Check membership** shows current sources alongside the original reason for a tracked block.
 
-Several lists can share a block or mute. **Release exclusive actions** checks block and mute ownership separately. It releases actions owned by the selected list, preserves settings required by other sources, and puts the released action on hold. A mute can narrow while another source keeps part of it. An individual **Unblock and hold** or **Restore previous mute** overrides all lists. Removing a list and saving removes its assigned rules, daemon memberships and token. Existing blocks remain until you release or prune them.
+Several lists can share a block or mute. Saved membership displays 25 accounts per page. The release count and confirmation cover the entire list. **Release exclusive actions** checks block and mute ownership separately. It releases actions owned by the selected list, preserves settings required by other sources, and puts the released action on hold. A mute can narrow while another source keeps part of it. An individual **Unblock and hold** or **Restore previous mute** overrides all lists. Removing a list and saving removes its assigned rules, daemon memberships and token. Existing blocks remain until you release or prune them.
 
 For the CLI, start with `./automod rules show > edited-rules.json`. Keep the exported revision and edit the policy. For example, this list combines a manual member and a rule.
 
@@ -233,7 +235,7 @@ After import, use **Rules → Inspect saved members → Skip for this import** t
 
 Keep **Enable automation and queue missing actions** checked to begin applying the chosen action through the background worker. Clear it to save disabled lists for later. The host needs a connected automation grant and respects pause. Standalone users can run `./automod recover` to process the initial queue and schedule `./automod tick` for ongoing checks.
 
-**Verify all** checks the saved imported memberships against your individual blocks and, for mute lists, the requested private mute scope. A public list subscription alone does not count. Review missing, held and excluded accounts before retiring any public lists. Verification uses the last saved membership, so sync a mirror first if its source recently changed. Automod never edits, deletes or unsubscribes from the originals. Existing subscribers still depend on those public lists.
+**Verify all** checks the saved imported memberships against your individual blocks and, for mute lists, the requested private mute scope. Expand a coverage result to page through missing, held and excluded accounts. A public list subscription alone does not count. Review missing, held and excluded accounts before retiring any public lists. Verification uses the last saved membership, so sync a mirror first if its source recently changed. Automod never edits, deletes or unsubscribes from the originals. Existing subscribers still depend on those public lists.
 
 ### CLI migration
 
@@ -295,7 +297,7 @@ Scheduled checks add missing blocks. Removing a rule or adding someone to the al
 | **Undo entire run** | Cancels pending work and releases surviving owned blocks, preserving those shared with other active lists. |
 | **Keep manually** | Leaves the block in Bluesky and gives up automod ownership. |
 | **Clear hold** | Lets automod manage the account again. |
-| **Review obsolete actions** | Shows which rule-created blocks no longer match. Use `apply --prune` to carry out that removal. |
+| **Review additions and removals** | Shows all proposed changes for `apply --prune`, including new blocks and mutes, removals and narrower mutes. The CLI rechecks the saved rules when it runs. |
 
 Automod leaves existing manual blocks under your control. If you remove a block that automod is managing, it puts the account on hold. Moderation history records the rule or daemon submission behind owned blocks, along with releases, pruning, and holds.
 
@@ -448,7 +450,7 @@ trial=$(mktemp -d)
 
 `create` snapshots a running SQLite database including committed WAL data. `archive` encrypts an offline, checkpointed database byte for byte. Both authenticate and decrypt a trial copy, check SQLite integrity and foreign keys, and compare the restored bytes with the snapshot before publishing. `verify` repeats the decryption and SQLite checks. `restore` requires a fresh destination and never replaces an existing file. These commands do not change the live service.
 
-For disaster recovery, stop the host, preserve the current database and sidecars together, and restore into a fresh private directory. Set owner and mode for the service user, provide the matching state key and verify the restored signing identity before resuming automation. A restore returns grants and access records to their snapshot date. Keep the public proxy disabled while you review invitations, revoke stale sessions and rotate affected tokens. Reconnect any outdated Bluesky grants. Remove temporary plaintext copies when finished.
+For disaster recovery, stop the host, preserve the current database and sidecars together, and restore into a fresh private directory. The CLI pauses restored accounts before publishing the database. Their saved grants, pending approvals and history remain available for review. Set owner and mode for the service user, provide the matching state key and verify the restored signing identity. Keep the public proxy disabled while you review invitations, revoke stale sessions and rotate affected tokens. Review **Moderation history → Pending batches** and discard approvals that no longer apply. Reconnect outdated grants and use **Resume** or `./automod remote DID unpause` for each account that should resume. Remove temporary plaintext copies when finished.
 
 For daily backups install [the service](hosted/bluesky-automod-backup.service) and [timer](hosted/bluesky-automod-backup.timer) in `/etc/systemd/system`. Adjust the Node executable and release directory to match the deployment. Run `systemctl daemon-reload`, start the service once and confirm it succeeds, then `systemctl enable --now bluesky-automod-backup.timer`. The backup service gets only the independent backup key. `backup daily DATABASE DIRECTORY` removes daily archives older than 30 days only after a new verified snapshot. Keep manual and pre-upgrade archives until the corresponding rollback is no longer needed. Copy encrypted archives off the VM for host-loss recovery.
 

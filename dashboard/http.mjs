@@ -101,6 +101,9 @@ export async function api(run, method, url, body) {
         if (action === 'inspect') args.push(body.id, body.filter ?? 'all');
         else args.push(body.name);
         if (body.page !== undefined) args.push(Number.isSafeInteger(body.page) ? String(body.page) : undefined);
+      } else if (action === 'coverage') {
+        args.push(Number.isSafeInteger(body.page) ? String(body.page) : '1');
+        if (body.name !== undefined) args.push(body.name);
       } else if (['snapshot', 'mirror'].includes(action)) {
         if (typeof body.id !== 'string' || !idPattern.test(body.id) || typeof body.enabled !== 'boolean') {
           throw new RequestError(400, 'Preview the import and choose an automation setting.');
@@ -119,7 +122,9 @@ export async function api(run, method, url, body) {
     if (['/api/lists/inspect', '/api/lists/release', '/api/lists/remove'].includes(path)) {
       const action = path.split('/').at(-1);
       const args = ['lists', action, body.name];
-      if (action !== 'inspect') args.push(action === 'remove' ? body.did : body.revision);
+      if (action === 'inspect' && body.page !== undefined) {
+        args.push(Number.isSafeInteger(body.page) ? String(body.page) : undefined);
+      } else if (action !== 'inspect') args.push(action === 'remove' ? body.did : body.revision);
       if (!args.every(item => typeof item === 'string') || !validListArgs(args)) throw new RequestError(400, 'Invalid list request.');
       const result = await run(args);
       return action === 'release' ? result : result[0];
