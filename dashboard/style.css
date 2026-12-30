@@ -365,7 +365,6 @@ input[aria-invalid=true] { border-color: var(--alert); }
 }
 .section-toggle[aria-expanded=true]::before { transform: translateY(-.15rem) rotate(45deg); }
 .section-toggle:hover { color: var(--accent-dark); }
-.editor-heading:has([aria-expanded=false]) > .button { display: none; }
 .workspace > section + section { border-top: 1px solid var(--line); padding-top: 1.25rem; }
 .rule-actions, .list-actions { margin-block: .8rem 1rem; }
 .rule-actions .button-row { margin-left: auto; }

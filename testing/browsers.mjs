@@ -716,12 +716,11 @@ for (const engine of [chromium, firefox]) {
     const visible = page.locator('#rules-list details:not([hidden])');
     const titles = () => visible.locator('.rule-title').allTextContents();
     assert.equal(await visible.locator('.disabled-list:visible').count(), 1);
-    await page.click('#jump-lists');
     await page.locator('#list-cards summary').last().click();
     await page.locator('#list-cards .enabled').last().check();
     assert.equal(await visible.locator('.disabled-list:visible').count(), 0);
     await page.locator('#list-cards .enabled').last().uncheck();
-    await page.click('#back-rules');
+    await page.locator('.list-editor .go-top').click();
     for (const [q, name] of [['LATER', 'Archived'], ['quiet', 'Quiet'], ['https://bsky.app/profile/handle.test/post/liked?x=1', 'Thread'], ['plc:archived', 'Archived']]) {
       await page.fill('#rule-search', q);
       assert.deepEqual(await titles(), [name]);
@@ -990,6 +989,35 @@ for (const engine of [chromium, firefox]) {
     await work(await dashboardFixture(t, engine));
   });
 
+  check('Go to top returns focus to the dashboard without changing editor sections', async ({ page }) => {
+    const buttons = page.getByRole('button', { name: 'Go to top', exact: true });
+    assert.equal(await buttons.count(), 2);
+    assert.equal(await page.locator('.rule-editor .editor-heading button').count(), 1);
+    await page.click('#rules-list summary');
+    await page.fill('.rule-name', 'Unsaved name');
+    const originalUrl = page.url();
+    for (const width of [320, 1200]) {
+      await page.setViewportSize({ width, height: 480 });
+      for (const section of ['lists', 'allow']) {
+        const heading = page.locator('#' + section + '-heading');
+        const top = page.locator('.editor-heading').filter({ has: heading }).getByRole('button', { name: 'Go to top', exact: true });
+        for (const expanded of [true, false]) {
+          if (!expanded) await heading.click();
+          await top.evaluate(node => node.scrollIntoView({ block: 'center' }));
+          assert.ok(await page.evaluate(() => scrollY > 0));
+          if (expanded) await top.click();
+          else await top.press('Enter');
+          assert.equal(await page.evaluate(() => scrollY), 0);
+          assert.equal(await page.evaluate(() => document.activeElement.tagName), 'H1');
+          assert.equal(await heading.getAttribute('aria-expanded'), String(expanded));
+          assert.equal(await page.inputValue('.rule-name'), 'Unsaved name');
+          assert.equal(page.url(), originalUrl);
+        }
+        await heading.click();
+      }
+    }
+  });
+
   check('remembers section folds across reloads without flashing or sharing between accounts', async ({ page, app }) => {
     const ready = () => page.locator('#rules-view:not([inert])').waitFor();
     async function expectFolds(...folded) {
@@ -1018,9 +1046,8 @@ for (const engine of [chromium, firefox]) {
     await session();
     await expectFolds('rules', 'allow');
 
-    // A navigation shortcut opens Rules for this visit only.
-    await page.click('#back-rules');
-    await expectFolds('allow');
+    await page.locator('.list-editor .go-top').click();
+    await expectFolds('rules', 'allow');
     await page.click('#lists-heading');
     await page.reload();
     await expectFolds('rules', 'lists', 'allow');
@@ -1116,14 +1143,11 @@ for (const engine of [chromium, firefox]) {
     assert.equal(await page.isVisible('.subjects'), true);
     await page.fill('.rule-name', 'Edited rule');
     await page.fill('#rule-search', 'unrelated');
-    await page.click('#jump-lists');
+    await lists.click();
     await open(lists, true);
-    assert.equal(await page.evaluate(() => document.activeElement.id), 'list-name');
     assert.equal(await page.inputValue('#list-cards textarea'), target + '\ndid:plc:added');
-    await rules.click();
-    await page.click('#back-rules');
+    await page.locator('.list-editor .go-top').click();
     await open(rules, true);
-    assert.equal(await page.evaluate(() => document.activeElement.id), 'rules-heading');
     assert.equal(await page.inputValue('#rule-search'), 'unrelated');
     await rules.click();
     await lists.click();

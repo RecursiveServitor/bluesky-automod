@@ -1132,8 +1132,7 @@ function setSection(button, expanded) {
   button.setAttribute('aria-expanded', String(expanded));
   $(button.getAttribute('aria-controls')).hidden = !expanded;
 }
-// Remember explicit folds only. Validation and jump links can temporarily
-// reveal a section without overriding the user's preference.
+// Validation can reveal a section without overriding the user's preference.
 async function initializeSections(account) {
   let prefix;
   if (account) {
@@ -1159,16 +1158,12 @@ async function initializeSections(account) {
     };
   }
 }
-$('jump-lists').onclick = () => {
-  setSection($('lists-heading'), true);
-  $('list-name').focus();
-  $('lists-heading').scrollIntoView({ block: 'start' });
-};
-$('back-rules').onclick = () => {
-  setSection($('rules-heading'), true);
-  $('rules-heading').focus();
-  $('rules-heading').scrollIntoView({ block: 'start' });
-};
+for (const button of document.querySelectorAll('.go-top')) {
+  button.onclick = () => {
+    $('dashboard-title').focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  };
+}
 $('from-post').onclick = () => {
   clearFilters();
   const names = new Set(editedRules().rules.map(rule => rule.name));

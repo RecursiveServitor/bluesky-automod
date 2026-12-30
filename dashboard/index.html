@@ -17,7 +17,7 @@
           <path fill="#3263da" d="M20 1v42C10 38 2 30 2 19V8z"/>
           <path stroke="white" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" d="m11 21 6 6 12-13"/>
         </svg>
-        <div><h1>Bluesky automod</h1>
+        <div><h1 id="dashboard-title" tabindex="-1">Bluesky automod</h1>
         <p id="account">Loading account…</p></div>
       </div>
       <div class="run-controls" role="group" aria-label="Automation controls">
@@ -131,7 +131,6 @@
         <section class="rule-editor" aria-labelledby="rules-heading">
           <div class="editor-heading">
             <h2><button type="button" class="section-toggle" id="rules-heading" aria-expanded="true" aria-controls="rules-panel">Rules <span class="count" id="rule-count"></span></button></h2>
-            <button type="button" id="jump-lists" class="button subtle">Private lists <span aria-hidden="true">↓</span></button>
           </div>
           <div id="rules-panel">
             <div class="rule-actions">
@@ -160,7 +159,7 @@
         <section class="list-editor" aria-labelledby="lists-heading">
           <div class="editor-heading">
             <h2><button type="button" class="section-toggle" id="lists-heading" aria-expanded="true" aria-controls="lists-panel">Private lists <span id="list-count" class="count"></span></button></h2>
-            <button type="button" id="back-rules" class="button subtle">Back to rules <span aria-hidden="true">↑</span></button>
+            <button type="button" class="button subtle go-top">Go to top <span aria-hidden="true">↑</span></button>
           </div>
           <div id="lists-panel">
             <div class="list-actions">
@@ -190,6 +189,7 @@
         <section aria-labelledby="allow-heading">
           <div class="editor-heading">
             <h2><button type="button" class="section-toggle" id="allow-heading" aria-expanded="true" aria-controls="allow-panel"><span id="allow-label">Allowlist</span> <span id="allow-count" class="count"></span></button></h2>
+            <button type="button" class="button subtle go-top">Go to top <span aria-hidden="true">↑</span></button>
           </div>
           <div id="allow-panel">
             <p id="allow-help">These accounts are excluded from every rule. Enter one handle or DID per line.</p>
