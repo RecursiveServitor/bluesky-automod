@@ -741,8 +741,13 @@ for (const engine of [chromium, firefox]) {
     await visible.first().locator('summary').click();
     await page.locator('.rule-name').first().fill('');
     await page.selectOption('#rule-filter', { label: 'No list' });
+    await page.click('#rules-heading');
+    await page.click('#lists-heading');
     await page.click('#activate');
     await page.locator('#rule-error').waitFor();
+    assert.equal(await page.getAttribute('#rules-heading', 'aria-expanded'), 'true');
+    assert.equal(await page.isVisible('#lists-panel'), false);
+    assert.equal(await page.locator('.rule-name').first().evaluate(field => document.activeElement === field), true);
     assert.equal(await visible.count(), 3);
     await page.locator('.rule-name').first().fill('Changed');
     await page.selectOption('#rule-filter', { label: 'No list' });
@@ -757,9 +762,11 @@ for (const engine of [chromium, firefox]) {
       await page.emulateMedia({ colorScheme });
       await page.setViewportSize({ width, height: 800 });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'overflow at ' + width);
-      const side = await page.locator('.side-editor').boundingBox();
-      const main = await page.locator('.rule-editor').boundingBox();
-      assert.equal(side.x >= main.x + main.width, width >= 1024);
+      const lists = await page.locator('.list-editor').boundingBox();
+      const rules = await page.locator('.rule-editor').boundingBox();
+      assert.ok(lists.y >= rules.y + rules.height, 'private lists follow rules at ' + width);
+      assert.equal(lists.x, rules.x);
+      assert.equal(lists.width, rules.width);
     }
     assert.deepEqual(errors, []);
   });
@@ -981,6 +988,57 @@ async function watchFeedback(page) {
 for (const engine of [chromium, firefox]) {
   const check = (name, work) => test(engine.name() + ' ' + name, { timeout: 35000 }, async t => {
     await work(await dashboardFixture(t, engine));
+  });
+
+  check('whole editor sections fold independently without losing edits or moderation scope', async ({ page, admin }) => {
+    const rules = page.locator('#rules-heading');
+    const lists = page.locator('#lists-heading');
+    const open = async (control, expanded) => {
+      assert.equal(await control.getAttribute('aria-expanded'), String(expanded));
+      const id = await control.getAttribute('aria-controls');
+      assert.equal(await page.isVisible('#' + id), expanded);
+    };
+    await page.click('#rules-list summary');
+    await page.click('#list-cards summary');
+    await rules.press('Space');
+    await open(rules, false);
+    await open(lists, true);
+    assert.equal(await page.textContent('#dirty'), '');
+    await page.fill('#list-cards textarea', target + '\ndid:plc:added');
+    await lists.press('Enter');
+    await open(lists, false);
+    assert.equal(await page.isVisible('#allow'), true);
+    assert.equal(await page.isVisible('#rule-count'), true);
+    assert.equal(await page.isVisible('#list-count'), true);
+    await rules.click();
+    assert.equal(await page.isVisible('.subjects'), true);
+    await page.fill('.rule-name', 'Edited rule');
+    await page.fill('#rule-search', 'unrelated');
+    await page.click('#jump-lists');
+    await open(lists, true);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'list-name');
+    assert.equal(await page.inputValue('#list-cards textarea'), target + '\ndid:plc:added');
+    await rules.click();
+    await page.click('#back-rules');
+    await open(rules, true);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'rules-heading');
+    assert.equal(await page.inputValue('#rule-search'), 'unrelated');
+    await rules.click();
+    await lists.click();
+    await page.click('#history-tab');
+    await page.click('#rules-tab');
+    await open(rules, false);
+    await open(lists, false);
+    await page.click('#preview');
+    await page.locator('#once-top').waitFor();
+    assert.match(await page.textContent('#once-top'), /3 accounts/);
+    await page.click('#activate');
+    await page.getByText('Rules saved and activated.').waitFor();
+    await open(rules, false);
+    await open(lists, false);
+    const [saved] = await admin(['rules', 'show']);
+    assert.equal(saved.rules[0].name, 'Edited rule');
+    assert.deepEqual(saved.lists[0].subjects.sort(), [target, 'did:plc:added'].sort());
   });
 
   check('token choices survive late status, destination changes and stale errors', async ({ page }) => {

@@ -157,11 +157,13 @@ function renderLists(lists, open) {
     field.placeholder = 'One handle or DID per line';
     field.value = list.subjects.join('\n');
     manual.append(field);
-    card.append(title, enabled, action, manual);
+    const settings = element('div', undefined, 'list-settings');
+    settings.append(enabled, action);
+    card.append(title, settings, manual);
     card.includedNames = list.includes.filter(name => lists.some(other => other.name === name));
     if (lists.length > 1) {
       // Avoid building a quadratic number of checkboxes during a bulk import.
-      const options = element('div');
+      const options = element('div', undefined, 'included-lists');
       card.append(options);
       function populate() {
         if (!card.open || options.childElementCount) return;
@@ -1124,11 +1126,20 @@ async function changeBlock(action, entry) {
 }
 
 $('settings-tab').addEventListener('click', () => showTab('settings'));
+function setSection(button, expanded) {
+  button.setAttribute('aria-expanded', String(expanded));
+  $(button.getAttribute('aria-controls')).hidden = !expanded;
+}
+for (const button of document.querySelectorAll('.section-toggle')) {
+  button.onclick = () => setSection(button, button.getAttribute('aria-expanded') !== 'true');
+}
 $('jump-lists').onclick = () => {
+  setSection($('lists-heading'), true);
   $('list-name').focus();
   $('lists-heading').scrollIntoView({ block: 'start' });
 };
 $('back-rules').onclick = () => {
+  setSection($('rules-heading'), true);
   $('rules-heading').focus();
   $('rules-heading').scrollIntoView({ block: 'start' });
 };
@@ -1323,6 +1334,7 @@ function validatedRules(only) {
       names.add(rule.name);
       continue;
     }
+    setSection($('rules-heading'), true);
     if (ruleList.children[i].hidden) clearFilters();
     ruleList.children[i].open = true;
     const field = ruleList.children[i].querySelector('.rule-name');
