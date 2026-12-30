@@ -238,8 +238,11 @@ async function writeMute(pds, state, row, save, emit, run, signal) {
     state.mutes[did] = entry;
     muteEvent(state, 'muted', did, entry);
   } else {
-    if (row.previous) state.mutes[did] = row.previous;
-    else if (mode === 'release') state.mutes[did] = { kind: 'held', moderation, rules, reason: 'Mute released by the user' };
+    if (row.previous) {
+      state.mutes[did] = row.holdRemaining
+        ? { ...row.previous, hold: true, reason: 'Mute from this list released. Remaining settings are kept.' }
+        : row.previous;
+    } else if (mode === 'release') state.mutes[did] = { kind: 'held', moderation, rules, reason: 'Mute released by the user' };
     else delete state.mutes[did];
     muteEvent(state, after ? 'mute-restored' : 'unmuted', did, { ...entry, moderation: muteName(after) ?? moderation });
   }

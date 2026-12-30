@@ -42,23 +42,21 @@ export async function submittedPlan(active, dids, pds, state, snapshot, rule = '
 }
 
 export function submissionReceipt(run, dids, plan, state, moderation = 'block') {
-  if (moderation !== 'block') {
-    const muted = new Set((state.history ?? []).filter(e => e.action === 'muted' && e.provenance?.run === run.id).map(e => e.did));
-    const remaining = plan.filter(row => !muted.has(row.did));
-    const alreadyBlocked = remaining.filter(row => row.reason === 'Already blocked').length;
-    return { runId: run.id, action: moderation, received: dids.length, muted: muted.size, alreadyBlocked,
-      alreadyMuted: remaining.filter(row => ['owned', 'existing'].includes(row.action)).length - alreadyBlocked,
-      held: remaining.filter(row => ['hold', 'create'].includes(row.action)).length, excluded: dids.length - plan.length };
-  }
-  // Count recovered writes from an interrupted attempt under this same run ID.
-  const created = new Set((state.history ?? []).filter(event => event.action === 'blocked' &&
+  const writes = new Set((state.history ?? []).filter(event =>
+    event.action === (moderation === 'block' ? 'blocked' : 'muted') &&
     event.provenance?.run === run.id).map(event => event.did));
+  const outcomes = new Map(plan.map(row => [row.did, row]));
+  let alreadyBlocked = 0, alreadyMuted = 0, held = 0, excluded = 0;
+  for (const did of dids) {
+    if (writes.has(did)) continue;
+    const row = outcomes.get(did);
+    if (!row) excluded++;
+    else if (!['owned', 'existing'].includes(row.action)) held++;
+    else if (moderation === 'block' || row.reason === 'Already blocked') alreadyBlocked++;
+    else alreadyMuted++;
+  }
   return {
-    runId: run.id,
-    received: dids.length,
-    created: created.size,
-    alreadyBlocked: plan.filter(row => ['owned', 'existing'].includes(row.action) && !created.has(row.did)).length,
-    held: plan.filter(row => row.action === 'hold' && !created.has(row.did)).length,
-    excluded: dids.length - plan.length,
+    runId: run.id, received: dids.length, alreadyBlocked, held, excluded,
+    ...(moderation === 'block' ? { created: writes.size } : { action: moderation, muted: writes.size, alreadyMuted }),
   };
 }

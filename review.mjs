@@ -1,5 +1,5 @@
-import { planActions, planMutes } from './moderation.mjs';
-import { decision } from './actions.mjs';
+import { muteOwnedByList, planActions, planMutes } from './moderation.mjs';
+import { decision, muteName } from './actions.mjs';
 import { randomUUID } from 'node:crypto';
 import { eligibleTargets, matches } from './pds.mjs';
 import { policyOf, revisionOf } from './policy.mjs';
@@ -70,13 +70,15 @@ export async function inspectList(policy, name, submissions, pds, state) {
   for (const [did, evidence] of all) {
     if (!evidence.some(ref => ref.list === name)) continue;
     const sources = evidence.filter(ref => !ref.list || active.get(ref.source).has(ref.list));
-    const shared = sources.some(ref => ref.list !== name);
+    const blockSource = ref => (ref.moderation ?? 'block') === 'block';
+    const sharedBlock = sources.some(ref => ref.list !== name && blockSource(ref));
+    const sharedMute = sources.some(ref => ref.list !== name && !blockSource(ref));
     const lists = [...new Set(evidence.map(ref => ref.list).filter(Boolean))];
     const entry = state.entries[did];
-    const managed = entry?.provenance?.evidence?.some(ref => ref.list);
+    const managed = entry?.provenance?.evidence?.some(ref => ref.list === name && blockSource(ref));
     const excluded = did === policy.accountDid || policy.allow.includes(did);
     let release = false;
-    if (managed && !shared && !excluded) {
+    if (managed && !sharedBlock && !excluded) {
       const [row] = reconcile(pds, state, snapshot, new Map(), false, did);
       if (row?.action === 'delete') {
         plan.push(row);
@@ -84,22 +86,43 @@ export async function inspectList(policy, name, submissions, pds, state) {
       }
     }
     const mute = state.mutes?.[did];
-    if (!shared && !excluded && mute?.kind === 'owned' && mute.provenance?.evidence?.some(ref => ref.list === name)) {
+    if (!sharedMute && !excluded && mute?.kind === 'owned' && muteOwnedByList(mute, name)) {
       muteTargets.set(did, mute);
     }
-    members.push({ did, lists, evidence, shared, excluded, release, ...(mute && { mute }),
+    members.push({ did, lists, evidence, shared: sharedBlock || sharedMute, excluded, release, ...(mute && { mute }),
       status: state.entries[did]?.kind ?? (snapshot.subjects.has(did) ? 'external' : 'unblocked') });
   }
   const byDid = new Map(members.map(item => [item.did, item]));
-  for (const row of await planMutes(pds, state, snapshot, muteTargets, { release: true })) {
+  for (const row of await planMutes(pds, state, snapshot, muteTargets, { release: true, releaseList: name })) {
     if (row.action !== 'delete') continue;
     plan.push(row);
-    byDid.get(row.did).releaseMute = true;
+    const member = byDid.get(row.did);
+    member.releaseMute = true;
+    if (row.after) member.remainingMute = muteName(row.after);
   }
   const revision = revisionOf(JSON.stringify(plan.map(({ did, moderation, before, after }) => moderation
     ? [did, moderation, before, after, state.mutes[did].provenance.run]
     : [did, state.entries[did].key, state.entries[did].cid])));
   return { snapshot, plan, report: { name, members, revision, releasable: plan.length } };
+}
+
+// Keep the approved action only if the surviving evidence still calls for it.
+export function narrowApprovedPlan(plan, retained) {
+  return plan.flatMap(row => {
+    if (!row.evidence?.length) return [row];
+    const evidence = row.evidence.filter(ref => retained(ref, row.did));
+    if (evidence.length === row.evidence.length) return [row];
+    if (!evidence.length || decision(evidence) !== (row.moderation ?? 'block')) return [];
+    return [{ ...row, evidence, rules: [...new Set(evidence.map(ref => ref.rule))] }];
+  });
+}
+
+export function withdrawApprovalEvidence(previews, withdrawn) {
+  for (const [id, job] of Object.entries(previews ?? {})) {
+    if (!job.plan.some(row => row.evidence?.some(ref => withdrawn(ref, row.did)))) continue;
+    if (job.runId) job.plan = narrowApprovedPlan(job.plan, (ref, did) => !withdrawn(ref, did));
+    else delete previews[id];
+  }
 }
 
 // A confirmed create stays finished even if it has since been released or pruned.
@@ -197,14 +220,7 @@ export function retainApprovals(previews, previous, next, from, to) {
   const kept = {};
   for (const [id, job] of Object.entries(previews)) {
     if (!job.runId || job.editRevision !== from) continue;
-    const plan = job.plan.flatMap(row => {
-      if (allow.has(row.did)) return [];
-      if (!row.evidence?.length) return [row];
-      const evidence = row.evidence.filter(ref => retained(ref, row.did));
-      // A filtered block approval cannot become a mute (or vice versa).
-      if (!evidence.length || decision(evidence) !== (row.moderation ?? 'block')) return [];
-      return [{ ...row, evidence, rules: [...new Set(evidence.map(ref => ref.rule))] }];
-    });
+    const plan = narrowApprovedPlan(job.plan.filter(row => !allow.has(row.did)), retained);
     if (plan.length || !job.plan.length) kept[id] = { ...job, plan, editRevision: to };
   }
   return kept;

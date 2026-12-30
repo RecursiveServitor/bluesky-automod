@@ -281,7 +281,7 @@ async function profile() {
   if ((!entry || ['mute', 'held'].includes(entry.kind)) && !allowed && status.authorized && !status.paused) {
     if (entry?.kind !== 'held') action('Block', 'block', 'Create a public individual block?');
     if (!status.muteAuthorized) panel.append(node('small', 'Enable private muting in dashboard Settings.'));
-    else if (!['held', 'pending'].includes(mute?.kind)) {
+    else if (!mute?.hold && !['held', 'pending'].includes(mute?.kind)) {
       action('Mute', 'mute', 'Mute this account privately?');
       action('Mute reposts', 'mute-reposts', 'Hide reposts from this account?');
       action('Mute quote posts', 'mute-quotes', 'Hide quote posts from this account?');
@@ -291,7 +291,7 @@ async function profile() {
     action('Restore previous mute', 'release-mute', 'Restore the previous mute setting and put muting on hold?');
   }
   if (['external', 'owned'].includes(mute?.kind)) action('Keep mute manually', 'keep-mute', 'Keep the mute manually?');
-  if (['held', 'pending'].includes(mute?.kind)) action('Clear mute hold', 'resume-mute', 'Let rules manage this mute again?');
+  if (mute?.hold || ['held', 'pending'].includes(mute?.kind)) action('Clear mute hold', 'resume-mute', 'Let rules manage this mute again?');
   if (status.authorized && (['owned', 'creating'].includes(entry?.kind) || entry?.deleteMode === 'release')) {
     action('Unblock and hold', 'release', 'Release this owned block and put the account on hold?');
   }

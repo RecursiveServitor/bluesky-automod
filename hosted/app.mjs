@@ -270,12 +270,13 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
     if (!flow) return redirect(response, '/?auth=failed', [expiredFlow]);
     callbacks.add(flow);
     try {
-      await withAccount(flow.did, async () => {
+      const finish = async () => {
         requireInvite(flow.did);
         if (flow.mode !== 'login' && (browser?.id !== flow.browser_id || browser.did !== flow.did)) {
           throw new Error('The browser session changed during authorization.');
         }
         const { did, credential } = await oauth.callback(flow.id, params);
+        requireInvite(flow.did);
         if (flow.cancelled || (flow.mode !== 'login' && !store.browserActive(browser))) throw new Error('Session revoked.');
         if (did !== flow.did) throw new Error('The OAuth account did not match the invited account.');
         if (flow.mode !== 'login') {
@@ -291,14 +292,19 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           redirect(response, '/?auth=connected', [expiredFlow]);
         } else {
           if (credential?.tokenSet?.scope !== 'atproto') throw new Error('Expected identity-only authorization.');
-          await initialize(did);
+          if (!store.accounts.config(did)) await initialize(did);
+          requireInvite(did);
           if (flow.cancelled) throw new Error('Session revoked.');
           const session = store.startBrowser(did, browserLabel(agent));
           store.endBrowser(requestCookies.get(browserCookie));
           events.revoke(browser);
           redirect(response, '/', [expiredFlow, cookie(browserCookie, session, sessionSeconds)]);
         }
-      });
+      };
+      // An existing account's identity-only sign-in does not modify its policy,
+      // grant or repository. Let a new browser monitor an ongoing check.
+      if (flow.mode === 'login' && store.accounts.config(flow.did)) await finish();
+      else await withAccount(flow.did, finish);
     } catch {
       redirect(response, '/?auth=failed', [expiredFlow]);
     } finally {

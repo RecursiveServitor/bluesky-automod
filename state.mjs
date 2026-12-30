@@ -209,6 +209,10 @@ export function accountStore(db) {
             }
           }
         }
+        if (!changedSubject && state.dropMember) {
+          const { name, subject } = state.dropMember;
+          dropMember.run(did, name, subject);
+        }
         if (!changedSubject && state.addMembers) {
           const { name, subjects, run } = state.addMembers;
           for (const subject of subjects) addMember.run(did, name, subject, run, state.addMembers.action ?? null);
@@ -230,6 +234,7 @@ export function accountStore(db) {
       if (!changedSubject) {
         delete state.syncLists;
         delete state.addMembers;
+        delete state.dropMember;
         delete state.importReview;
         delete state.importChanges;
       }
@@ -255,7 +260,6 @@ export function accountStore(db) {
     members: did => members.all(did).map(({ action, ...row }) => action ? { ...row, action } : row),
     imports: did => decode(imports.all(did)),
     importReview: did => JSON.parse(review.get(did)?.value ?? 'null'),
-    removeMember: (did, name, subject) => dropMember.run(did, name, subject).changes > 0,
     interruptedPreviews: did => decode(interrupted.all(did)),
     preview: (did, id) => JSON.parse(preview.get(did, id)?.value ?? 'null'),
     dueAccounts: () => pending.all(new Date().toISOString()).map(row => row.account),

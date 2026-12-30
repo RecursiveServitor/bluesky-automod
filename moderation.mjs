@@ -1,23 +1,44 @@
 import { decision, masks, muteName } from './actions.mjs';
 import { reconcile, muteEvent, holdMute } from './reconcile.mjs';
 
-// When a rule widened a standalone submission, pruning can only remove
-// the added scope. Explicit Release can still restore the manual baseline.
-function independentMute(entry) {
-  for (let cursor = entry; cursor; cursor = cursor.previous) {
-    if (cursor.provenance?.kind === 'submit' && !cursor.provenance.evidence?.some(ref => ref.list)) return cursor;
+function* muteHistory(entry) {
+  for (let cursor = entry; cursor; cursor = cursor.previous) yield cursor;
+}
+
+export function muteOwnedByList(entry, name) {
+  return [...muteHistory(entry)].some(cursor => cursor.provenance?.evidence?.some(ref => ref.list === name));
+}
+
+// Recover the contribution of each retained source rather than its effective
+// mask, which may include bits inherited from the source we are removing.
+function retainedMute(entry, select) {
+  if (entry?.kind !== 'owned') return;
+  let previous;
+  let mask = entry.baseline;
+  for (const cursor of [...muteHistory(entry)].reverse()) {
+    const evidence = cursor.provenance?.evidence ?? [];
+    const refs = select(cursor, evidence);
+    if (!refs) continue;
+    const requested = refs.length ? masks[decision(refs)] : cursor.mask;
+    const after = mask | (requested & cursor.mask & entry.mask);
+    if (after === mask) continue;
+    previous = { ...cursor, mask: after, moderation: muteName(after), previous };
+    if (cursor.provenance) previous.provenance = { ...cursor.provenance, evidence: refs };
+    if (refs.length) previous.rules = [...new Set(refs.map(ref => ref.rule))];
+    mask = after;
   }
+  return previous;
 }
 
 // The appview replaces the entire scope. Preserve the observed manual
 // baseline and never infer ownership from a successful read alone.
-export async function planMutes(pds, state, snapshot, wanted, { prune, release, undo } = {}) {
+export async function planMutes(pds, state, snapshot, wanted, { prune, release, undo, releaseList } = {}) {
   const ledger = state.mutes ??= {};
   const ids = new Set(wanted.keys());
   if (prune) for (const did of Object.keys(ledger)) ids.add(did);
   if (!ids.size) return [];
   const read = [...ids].filter(did => ledger[did]?.kind !== 'held' &&
-    (release || !snapshot.subjects.has(did) || !wanted.has(did)));
+    (release || (!ledger[did]?.hold && (!snapshot.subjects.has(did) || !wanted.has(did)))));
   const current = read.length ? await pds.muteStates(read) : new Map();
   const result = [];
   for (const did of ids) {
@@ -27,13 +48,16 @@ export async function planMutes(pds, state, snapshot, wanted, { prune, release, 
     const row = { did, moderation, rules: request?.rules ?? entry?.rules ?? [], evidence: request?.evidence };
     const add = (action, extras) => result.push({ ...row, action, ...extras });
     const skip = reason => add('hold', { reason });
-    if (entry?.kind === 'held') { skip(entry.reason); continue; }
+    if (entry?.kind === 'held' || (!release && entry?.hold)) { skip(entry.reason); continue; }
     if (!release && request && snapshot.subjects.has(did)) {
       add('existing', { reason: 'Already blocked' });
       continue;
     }
     const now = current.get(did);
-    if (!now) { skip('Private mute settings unavailable for this account'); continue; }
+    if (!now) {
+      add('hold', { reason: 'Private mute settings unavailable for this account', muteUnavailable: true });
+      continue;
+    }
     if (now.byList) { skip('Muted by a Bluesky list. Direct settings are hidden.'); continue; }
     if (entry?.kind === 'pending') {
       skip(holdMute(state, did, entry, 'Unconfirmed mute change. Review the current setting before clearing the hold.'));
@@ -43,13 +67,24 @@ export async function planMutes(pds, state, snapshot, wanted, { prune, release, 
       skip(holdMute(state, did, entry, 'Mute changed outside automod'));
       continue;
     }
-    const independent = prune ? independentMute(entry) : undefined;
+    const independent = prune ? retainedMute(entry, (cursor, refs) =>
+      cursor.provenance?.kind === 'submit' && !refs.some(ref => ref.list) ? refs : undefined) : undefined;
     if (release || !request) {
-      if (entry?.kind === 'owned' && (release || independent !== entry)) {
-        const previous = undo ? entry.previous : independent;
-        add('delete', { before: now.mask, after: previous?.mask ?? entry.baseline, previous,
+      if (entry?.kind !== 'owned') {
+        if (entry) add('retain');
+        continue;
+      }
+      const previous = releaseList ? retainedMute(entry, (_, refs) => {
+        const kept = refs.filter(ref => ref.list !== releaseList);
+        return kept.length || !refs.length ? kept : undefined;
+      }) : undo ? entry.previous : independent;
+      const after = previous?.mask ?? entry.baseline;
+      if (after !== now.mask) {
+        add('delete', { before: now.mask, after, previous, holdRemaining: !!releaseList,
           mode: release ? 'release' : 'prune' });
-      } else if (entry) add('retain');
+      } else {
+        add('retain');
+      }
       continue;
     }
     const required = masks[moderation];

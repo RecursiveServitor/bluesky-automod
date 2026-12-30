@@ -8,13 +8,15 @@ import { normalizePolicy, policyOf, revisionOf } from './policy.mjs';
 import { planMutes } from './moderation.mjs';
 import { execute, recordEvent, muteEvent } from './reconcile.mjs';
 import {
-  capture, editorRevision, idPattern, inspect, inspectList, policyRevision, remainingCandidates, releasePlan, retainApprovals, reviewedPlan, singleRuleDraft, undoPlan, validRuleArgs,
+  capture, editorRevision, idPattern, inspect, inspectList, narrowApprovedPlan, policyRevision, releasePlan,
+  remainingCandidates, retainApprovals, reviewedPlan, singleRuleDraft, undoPlan, validRuleArgs, withdrawApprovalEvidence,
 } from './review.mjs';
 import { readSubmission, SubmissionError, submissionReceipt, submittedPlan } from './submission.mjs';
 import { accountStore, openDatabase } from './state.mjs';
 import { migrateAccount } from './migration.mjs';
 import { due, scheduleRetry } from './batches.mjs';
 import { validListArgs, validListName } from './lists.mjs';
+import { masks } from './actions.mjs';
 import { currentImportPlan, importedMemberships, runImports, syncMirrors, validImportArgs } from './imports.mjs';
 
 const usage = `Usage:
@@ -112,14 +114,15 @@ export async function runCommand(args, {
       }
     }
     if (['tick', 'recover'].includes(positionals[0])) {
-      const { state, save } = accounts.load(config.accountDid, { includeEntries: false });
+      const mirrors = positionals[0] === 'tick'
+        ? accounts.imports(config.accountDid).filter(item => item.mode === 'mirror') : [];
+      const { state, save } = accounts.load(config.accountDid, {
+        includeEntries: false, includePreviews: mirrors.length > 0,
+      });
       if (state.paused) return emit({ action: 'skipped', reason: 'Scheduled runs are paused' });
-      if (positionals[0] === 'tick') {
-        const sources = accounts.imports(config.accountDid);
-        if (sources.some(item => item.mode === 'mirror')) {
-          const results = await syncMirrors(activeConfig(config, state), makePds(config), sources, state, save, undefined, true);
-          for (const result of results) emit({ action: 'mirror', ...result });
-        }
+      if (mirrors.length) {
+        const results = await syncMirrors(activeConfig(config, state), makePds(config), mirrors, state, save, undefined, true);
+        for (const result of results) emit({ action: 'mirror', ...result });
       }
       const revision = editorRevision(revisionOf(original), policyOf(activeConfig(config, state)));
       const jobs = recoverOnTick || positionals[0] === 'recover' ? accounts.interruptedPreviews(config.accountDid) : [];
@@ -154,7 +157,9 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     ? Object.fromEntries(positionals.slice(2).map(arg => arg.split('='))) : undefined;
   if (page?.account) page.account = await resolveAccount(page.account);
   const revision = revisionOf(original);
-  const includePreviews = command === 'undo' || (command === 'imports' && ['snapshot', 'mirror', 'skip', 'remove'].includes(argument)) ||
+  const includePreviews = command === 'undo' || (command === 'lists' && argument === 'remove') ||
+    (command === 'submit' && !!input) ||
+    (command === 'imports' && ['snapshot', 'mirror', 'sync', 'skip', 'remove'].includes(argument)) ||
     (command === 'rules' && ['preview', 'queue', 'once', 'discard', 'activate'].includes(argument));
   const includeEntries = command === 'rules' ? ['preview', 'once'].includes(argument) :
     command === 'imports' ? ['verify', 'preview', 'snapshot', 'mirror'].includes(argument) :
@@ -200,10 +205,22 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       if (preview.runId) {
         run.id = preview.runId;
         preview.plan = remaining(preview);
-        if (preview.importBatch) preview.plan = currentImportPlan(preview.plan, accounts.imports(did));
       } else {
         preview.runId = run.id;
         preview.startedAt = run.startedAt;
+      }
+      // Recheck older approvals as well as jobs recorded by this version.
+      // Keep the original action and never add members discovered later.
+      if (preview.plan.some(row => row.evidence?.some(ref => ref.uri))) {
+        preview.plan = currentImportPlan(preview.plan, accounts.imports(did));
+      }
+      if (preview.plan.some(row => row.evidence?.some(ref => ref.kind === 'daemon'))) {
+        const members = new Map(accounts.members(did).map(member => [JSON.stringify([member.list, member.did]), member]));
+        preview.plan = narrowApprovedPlan(preview.plan, (ref, subject) => {
+          if (ref.kind !== 'daemon') return true;
+          const member = members.get(JSON.stringify([ref.source, subject]));
+          return member && (!member.action || member.action === (ref.moderation ?? 'block'));
+        });
       }
       delete preview.retryAt;
       delete preview.suspended;
@@ -217,6 +234,12 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
         try {
           const snapshot = await pds.snapshot();
           const plan = await reviewedPlan(preview, pds, state, snapshot);
+          for (const row of plan) {
+            if (row.muteUnavailable) {
+              muteEvent(state, 'mute-skipped', row.did, { ...row,
+                provenance: { run: run.id, kind: run.kind, revision: run.revision, evidence: row.evidence } });
+            }
+          }
           // Retire skips before writing. Retrying must never expand the batch.
           preview.plan = plan.filter(row => row.action === 'create');
           // Another approved batch may have just been rate limited for the
@@ -248,7 +271,10 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     if (draft?.revision !== undefined && draft.revision !== editRevision) {
       throw new Error('Rules have changed. Reload the active rules before editing them.');
     }
-    if (draft && draft.lists === undefined && active.lists?.length) draft.lists = active.lists;
+    if (draft && typeof draft === 'object' && !Array.isArray(draft)) {
+      if (draft.lists === undefined && active.lists?.length) draft.lists = active.lists;
+      if (draft.allow === undefined) draft.allow = active.allow;
+    }
     const selected = argument === 'preview' && positionals[3]?.slice(5).trim();
     const updated = await normalizePolicy({ ...config, lists: [] },
       selected ? singleRuleDraft(draft, selected, active) : draft);
@@ -309,7 +335,14 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     if (!lists.some(list => list.name === input)) throw new Error('Unknown list.');
     const detail = positionals[3];
     if (argument === 'remove') {
-      emit({ removed: accounts.removeMember(did, input, detail) });
+      const removed = accounts.members(did).some(member => member.list === input && member.did === detail);
+      if (removed) {
+        withdrawApprovalEvidence(state.previews, (ref, subject) =>
+          ref.kind === 'daemon' && ref.source === input && subject === detail);
+        state.dropMember = { name: input, subject: detail };
+        await save();
+      }
+      emit({ removed });
       return;
     }
     const { report, snapshot, plan } = await inspectList(active, input, submissions(), pds, state);
@@ -361,13 +394,22 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       // since changed by a newer submission to the same list.
       const current = list && previous?.membersRegistered && new Set(accounts.members(did)
         .filter(member => member.list === input && member.action === action).map(member => member.did));
-      const eligible = current ? dids.filter(subject => current.has(subject)) : dids;
+      const completed = previous ? accounts.completedSubjects(did, run.id) : new Set();
+      const eligible = dids.filter(subject => !completed.has(subject) && (!current || current.has(subject)));
       const plan = await submittedPlan(active, eligible, pds, state, snapshot, submissionRule, moderation);
       if (list) {
         for (const row of plan) {
           row.evidence = [{ list: input, source: input, rule: 'Daemon submission', kind: 'daemon', run: run.id, moderation }];
         }
-        if (!current) state.addMembers = { name: input, action, subjects: plan.map(row => row.did), run: run.id };
+        if (!current) {
+          const subjects = plan.map(row => row.did);
+          const changed = new Set(accounts.members(did).filter(member => member.list === input &&
+            (member.action ?? list.action ?? 'block') !== moderation).map(member => member.did));
+          const replaced = new Set(subjects.filter(subject => changed.has(subject)));
+          if (replaced.size) withdrawApprovalEvidence(state.previews,
+            (ref, subject) => ref.kind === 'daemon' && ref.source === input && replaced.has(subject));
+          state.addMembers = { name: input, action, subjects, run: run.id };
+        }
         if (key) state.submission.value.membersRegistered = true;
       }
       await applyPlan(pds, state, snapshot, plan, save, () => {}, { run, signal, activity });
@@ -416,8 +458,13 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       return applyPlan(pds, state, snapshot, plan, save, emit);
     }
     if (command === 'resume-mute') {
-      if (!['held', 'pending'].includes(entry?.kind)) throw new Error('There is no mute hold to clear.');
-      delete state.mutes[argument];
+      if (entry?.kind === 'owned' && entry.hold) {
+        const { hold, reason, ...retained } = entry;
+        state.mutes[argument] = retained;
+      } else {
+        if (!['held', 'pending'].includes(entry?.kind)) throw new Error('There is no mute hold to clear.');
+        delete state.mutes[argument];
+      }
     } else {
       if (!['owned', 'external'].includes(entry?.kind)) throw new Error('There is no confirmed mute to keep.');
       state.mutes[argument] = { kind: 'held', reason: 'Mute kept manually', rules: entry.rules, moderation: entry.moderation };
@@ -489,10 +536,12 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     const blockRows = blocks || (!muteTargets.size && !skipped.length) ? undoPlan(argument, pds, state, snapshot, events) : [];
     const plan = [...blockRows, ...muteRows, ...skipped].map(row => {
       if (row.action !== 'delete') return row;
-      const current = new Set(coverage.get(row.did)?.filter(ref =>
-        (ref.moderation ?? 'block') === 'block' ? !row.moderation : !!row.moderation).map(ref => ref.list));
+      const changed = row.moderation ? row.before & ~row.after : 0;
+      const touchesAction = ref => row.moderation ? !!(masks[ref.moderation] & changed) :
+        (ref.moderation ?? 'block') === 'block';
+      const current = new Set(coverage.get(row.did)?.filter(touchesAction).map(ref => ref.list));
       const original = ((row.moderation ? state.mutes : state.entries)[row.did].provenance?.evidence ?? [])
-        .filter(ref => (ref.moderation ?? 'block') === 'block' ? !row.moderation : !!row.moderation);
+        .filter(touchesAction);
       const named = original.some(ref => ref.list);
       if (current.size > 1 || [...current].some(list => list ? !original.some(ref => ref.list === list) : named)) {
         return { action: 'skipped', did: row.did, reason: 'Another active source still requires this action' };

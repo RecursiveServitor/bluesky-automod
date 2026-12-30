@@ -19,7 +19,7 @@ const stateNames = {
 };
 const eventNames = {
   muted: 'Muted', unmuted: 'Unmuted', 'mute-held': 'Mute on hold', 'mute-restored': 'Previous mute restored',
-  'mute-observed': 'Existing mute found', 'mute-kept': 'Mute kept manually', 'mute-resumed': 'Mute hold cleared',
+  'mute-skipped': 'Mute skipped', 'mute-observed': 'Existing mute found', 'mute-kept': 'Mute kept manually', 'mute-resumed': 'Mute hold cleared',
   blocked: 'Blocked', observed: 'Existing block found', held: 'Put on hold',
   kept: 'Kept manually', resumed: 'Hold cleared', released: 'Released', pruned: 'Pruned',
 };
@@ -223,7 +223,10 @@ function renderMembers(name, report) {
     const row = element('tr');
     const who = element('td');
     who.append(profile(member.did), element('span', stateNames[member.status] ?? 'No block', 'detail'));
-    if (member.mute) who.append(badge(member.mute.moderation), element('span', muteStates[member.mute.kind], 'detail'));
+    if (member.mute) {
+      who.append(badge(member.mute.moderation), element('span', muteStates[member.mute.kind], 'detail'));
+      if (member.mute.hold) who.append(element('span', member.mute.reason, 'detail'));
+    }
     const why = element('td');
     why.append(ruleEvidence(member));
     if (member.evidence.some(item => item.source === name && item.kind === 'daemon')) {
@@ -247,8 +250,12 @@ function renderMembers(name, report) {
         notify('Snapshot membership removed. Existing blocks and mutes are unchanged.');
       }), 'list-members'));
     }
-    row.append(who, why, element('td', member.excluded ? 'Excluded' : member.shared ? 'Shared' :
-      member.release || member.releaseMute ? 'Would release' : 'No change'));
+    const changes = [];
+    if (member.release) changes.push('Unblock');
+    if (member.releaseMute) changes.push(member.remainingMute
+      ? 'Narrow to ' + actionName(member.remainingMute).toLowerCase() : 'Remove mute');
+    row.append(who, why, element('td', member.excluded ? 'Excluded' :
+      changes.join(' · ') || (member.shared ? 'Shared' : 'No change')));
     return row;
   }));
   $('members').hidden = false;
@@ -823,7 +830,7 @@ function showHistory(data, before) {
       why.append(ruleEvidence(mute, true));
       if (['external', 'owned'].includes(mute.kind)) controls.append(button('Keep mute manually', () => changeBlock('keep-mute', entry), 'moderate-' + entry.did));
       if (mute.kind === 'owned') controls.append(button('Restore previous mute', () => changeBlock('release-mute', entry), 'moderate-' + entry.did));
-      if (['held', 'pending'].includes(mute.kind)) controls.append(button('Clear mute hold', () => changeBlock('resume-mute', entry), 'moderate-' + entry.did));
+      if (mute.hold || ['held', 'pending'].includes(mute.kind)) controls.append(button('Clear mute hold', () => changeBlock('resume-mute', entry), 'moderate-' + entry.did));
     }
     if (baseline?.lists?.length) {
       const current = element('div');
@@ -1597,11 +1604,13 @@ command('initialize', async () => {
       showTab('imports');
       const key = link.get('key');
       if (/^did:[a-z]+:[A-Za-z0-9._:%-]+$/.test(subject) && key && /^[a-zA-Z0-9._~:-]+$/.test(key)) {
-        $('import-links').value = 'at://' + subject + '/app.bsky.graph.list/' + key;
         const action = link.get('moderation') ?? 'block';
-        if (!Object.hasOwn(moderationNames, action)) throw new Error('Unknown import action.');
+        const mode = link.get('mode') ?? 'snapshot';
+        if (!Object.hasOwn(actionNames, action)) throw new Error('Unknown import action.');
+        if (!['snapshot', 'mirror'].includes(mode)) throw new Error('Unknown import mode.');
         $('import-action').value = action;
-        $('import-mode').value = link.get('mode') === 'mirror' ? 'mirror' : 'snapshot';
+        $('import-mode').value = mode;
+        $('import-links').value = 'at://' + subject + '/app.bsky.graph.list/' + key;
         updateMode();
       }
       await refreshImports();
@@ -1917,12 +1926,14 @@ async function commitImport(submitted, notify) {
     $('discovered').hidden = true;
     $('public-lists').replaceChildren();
   }
-  const saved = await api('rules');
-  const additions = saved.lists.filter(list => result.lists.some(row => row.list === list.name));
-  baseline.lists = saved.lists;
-  baseline.revision = saved.revision;
+  // Only adopt the revision that committed this import. A later rules read
+  // could give stale editor fields the revision of someone else's save.
+  const { revision, lists } = result.policy;
+  const additions = lists.filter(list => result.lists.some(row => row.list === list.name));
+  baseline.lists = lists;
+  baseline.revision = revision;
   renderLists([...editedLists(), ...additions]);
-  updateTokenLists(saved.lists);
+  updateTokenLists(lists);
   markDirty();
   await refreshImports();
   await refreshHistory();

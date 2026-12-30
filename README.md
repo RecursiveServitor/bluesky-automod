@@ -198,7 +198,7 @@ ssh -N -L 8787:127.0.0.1:8787 your-server
 2. Select **Preview** to check matches. **Save and activate** saves lists, rule assignments and the allowlist together. To stop a list contributing to automation, clear **Enable automation** and save. This also stops it feeding parent lists and accepting new submissions.
 3. Open a list and choose **Inspect saved members** for the current matches, including disabled sources. In **Moderation history**, **Check membership** shows current sources alongside the original reason for a tracked block.
 
-Several lists can share a block or mute. **Release exclusive actions** rechecks the preview and releases only list-managed actions with no other active source. Released accounts go on hold. An individual **Unblock and hold** or **Restore previous mute** overrides all lists. Removing a list and saving removes its assigned rules, daemon memberships and token. Existing blocks remain until you release or prune them.
+Several lists can share a block or mute. **Release exclusive actions** checks block and mute ownership separately. It releases actions owned by the selected list, preserves settings required by other sources, and puts the released action on hold. A mute can narrow while another source keeps part of it. An individual **Unblock and hold** or **Restore previous mute** overrides all lists. Removing a list and saving removes its assigned rules, daemon memberships and token. Existing blocks remain until you release or prune them.
 
 For the CLI, start with `./automod rules show > edited-rules.json`. Keep the exported revision and edit the policy. For example, this list combines a manual member and a rule.
 
@@ -214,7 +214,7 @@ For the CLI, start with `./automod rules show > edited-rules.json`. Keep the exp
 }
 ```
 
-Replace the example identifiers and run `./automod rules preview edited-rules.json`, then `./automod rules activate edited-rules.json`. Names identify lists. Use `includes` for other list names. Cycles are rejected. Omitting `lists` preserves saved definitions. Use `"lists": []` to remove them all and remove their rule assignments.
+Replace the example identifiers and run `./automod rules preview edited-rules.json`, then `./automod rules activate edited-rules.json`. Names identify lists. Use `includes` for other list names. Cycles are rejected. Omitting `lists` preserves saved definitions. Omit `allow` to keep the saved allowlist, or use `"allow": []` to clear it. Use `"lists": []` to remove all lists and remove their rule assignments.
 
 ## Import from Bluesky
 
@@ -330,7 +330,7 @@ Open **Moderation history → Pending batches** to see remaining accounts and re
 
 Scheduled rule checks leave pending accounts to their approved batches. Overlapping batches respect an existing retry deadline for the same account and can still process other candidates. An explicit retry with `rules once` runs immediately.
 
-Pausing stops automatic retries after any write in progress. **Discard remaining** leaves existing blocks alone. **Undo entire run** covers all attempts. Changing rules or lists expires unapproved previews. Queued and interrupted batches keep their original approvals, including after rule renames. Allowlisting an account, removing a matching source or disabling a list can narrow pending work. Edits never add accounts to an approved batch. Preview alone never queues work.
+Pausing stops automatic retries after any write in progress. **Discard remaining** leaves existing blocks alone. **Undo entire run** covers all attempts. Changing rules or lists expires unapproved previews. Queued and interrupted batches keep their original approvals, including after rule renames. Allowlisting an account, removing a matching source or disabling a list can narrow pending work. Skipping an imported member, removing a daemon member or syncing a mirror that dropped a member also withdraws that source’s approval. Batches keep matches backed by another source if the approved action still applies. Restoring a membership cannot add it back to an older approval. Preview alone never queues work.
 
 From the CLI, find the `previewId` in `./automod history page` under `interruptedBatches`. Use `./automod history page batch=PREVIEW_ID` to inspect the remaining candidates. Run `./automod rules once PREVIEW_ID` again to resume, or `./automod rules discard PREVIEW_ID` to stop.
 

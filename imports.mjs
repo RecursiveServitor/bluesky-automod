@@ -6,7 +6,7 @@ import { policyOf } from './policy.mjs';
 import { canonicalList, ownLists, sourceReader } from './public-lists.mjs';
 import { planActions } from './moderation.mjs';
 import { actions, masks, selection } from './actions.mjs';
-import { capture, editorRevision, idPattern, policyRevision } from './review.mjs';
+import { capture, editorRevision, idPattern, narrowApprovedPlan, policyRevision, withdrawApprovalEvidence } from './review.mjs';
 
 const filters = ['all', 'create', 'blocked', 'held', 'excluded', 'overlap'];
 const validPage = value => /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
@@ -97,7 +97,8 @@ async function coverage(sources, active, state, snapshot, pds) {
       if (allowed.has(did)) excluded.push(did);
       else if (snapshot.subjects.has(did)) blocked++;
       else if (required && !settings.get(did)?.byList && (settings.get(did)?.mask & required) === required) muted++;
-      else if ((required ? state.mutes : state.entries)[did]?.kind === 'held') held.push(did);
+      else if (required ? state.mutes[did]?.kind === 'held' || state.mutes[did]?.hold :
+        state.entries[did]?.kind === 'held') held.push(did);
       else missing.push(did);
     }
     return { ...summary(source), ...(required && { action, muted }), blocked, excluded, held, missing,
@@ -122,7 +123,9 @@ export async function syncMirrors(active, pds, sources, state, save, name, sched
       Object.assign(updated, next, { syncedAt: updated.checkedAt });
       const fresh = new Set(included(updated));
       added = [...fresh].filter(did => !old.has(did)).length;
-      removed = [...old].filter(did => !fresh.has(did)).length;
+      const withdrawn = new Set([...old].filter(did => !fresh.has(did)));
+      removed = withdrawn.size;
+      if (removed) withdrawApprovalEvidence(state.previews, (ref, did) => ref.uri === source.uri && withdrawn.has(did));
       delete updated.error;
     } catch (error) {
       updated.error = error.message;
@@ -212,11 +215,7 @@ export async function runImports({ args, active, accounts, state, save, pds, rev
       item.exceptions = [...exceptions];
     }
     if (action === 'skip' || action === 'remove') {
-      // Narrow queued approvals in the same transaction. Restoring later must
-      // not revive a candidate that was withdrawn from an earlier batch.
-      for (const job of Object.values(state.previews)) {
-        if (job.importBatch && job.plan.some(row => row.did === target)) job.plan = currentImportPlan(job.plan, sources);
-      }
+      withdrawApprovalEvidence(state.previews, (ref, did) => ref.uri === item.uri && did === target);
     }
     state.importChanges = [item];
     await save();
@@ -276,7 +275,7 @@ export async function runImports({ args, active, accounts, state, save, pds, rev
     .map(([id, job]) => [id, { ...job, editRevision: nextRevision }]));
   if (enabled && creates.length) {
     const job = capture(creates, policyRevision(policy));
-    Object.assign(job, { editRevision: nextRevision, runId: randomUUID(), startedAt: job.at, importBatch: true });
+    Object.assign(job, { editRevision: nextRevision, runId: randomUUID(), startedAt: job.at });
     state.previews[job.id] = job;
     report.runId = job.runId;
     report.jobId = job.id;
@@ -286,15 +285,13 @@ export async function runImports({ args, active, accounts, state, save, pds, rev
   state.importChanges = additions;
   state.importReview = null;
   await save();
-  return { ...report, mode: action, enabled, queued: enabled ? creates.length : 0 };
+  return { ...report, mode: action, enabled, queued: enabled ? creates.length : 0,
+    policy: { ...policy, revision: nextRevision } };
 }
 
 // A source may change before a queued import runs. Only narrow the frozen
 // batch, leaving new members to the next normal rule check.
 export function currentImportPlan(plan, sources) {
   const index = new Map(sources.map(source => [source.uri, new Set(included(source))]));
-  return plan.flatMap(row => {
-    const evidence = row.evidence.filter(ref => index.get(ref.uri)?.has(row.did));
-    return evidence.length ? [{ ...row, evidence, rules: [...new Set(evidence.map(ref => ref.rule))] }] : [];
-  });
+  return narrowApprovedPlan(plan, (ref, did) => !ref.uri || index.get(ref.uri)?.has(did));
 }

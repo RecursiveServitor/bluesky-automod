@@ -70,7 +70,7 @@ async function host(t) {
 
 // Run the packaged popup in a separate, cookie-free profile. Supply only the
 // WebExtension APIs that normally require a toolbar click and installed add-on.
-async function openPopup(browser, page, origin, name) {
+async function openPopup(browser, page, origin, name, suffix = '') {
   const zip = await page.request.get(origin + '/api/extension/' + name + '.zip');
   assert.equal(zip.status(), 200);
   const files = unpack(await zip.body());
@@ -81,13 +81,16 @@ async function openPopup(browser, page, origin, name) {
     const file = new URL(route.request().url()).pathname.split('/').pop();
     return route.fulfill({ contentType: types[file.split('.').pop()], body: files.get(file) });
   });
-  await popup.addInitScript(({ name, target }) => {
+  await popup.addInitScript(({ name, target, suffix }) => {
     const local = {
       async get(key) { return { [key]: JSON.parse(localStorage.getItem(key)) }; },
       async set(values) { for (const [k, v] of Object.entries(values)) localStorage.setItem(k, JSON.stringify(v)); },
       async remove(key) { localStorage.removeItem(key); },
     };
-    const tabs = { async query() { return [{ url: 'https://bsky.app/profile/' + target }]; } };
+    const tabs = {
+      async query() { return [{ url: 'https://bsky.app/profile/' + target + suffix }]; },
+      async create({ url }) { window.lastTabURL = url; },
+    };
     const api = name === 'firefox' ? (window.browser = {}) : (window.chrome ??= {});
     let granted = false;
     const permissions = {
@@ -96,7 +99,7 @@ async function openPopup(browser, page, origin, name) {
       remove: async () => { granted = false; return true; },
     };
     Object.assign(api, { storage: { local }, tabs, permissions });
-  }, { name, target });
+  }, { name, target, suffix });
   await popup.goto(origin + '/popup/' + manifest.action.default_popup);
   return popup;
 }
@@ -1355,3 +1358,128 @@ for (const engine of [chromium, firefox]) {
     assert.equal(await page.isVisible('#feedback'), false);
   });
 }
+
+for (const engine of [chromium, firefox]) {
+  test('audit: ' + engine.name() + ' keeps the extension’s selected import action and mode', async t => {
+    const { origin, repo } = await host(t);
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    context.setDefaultTimeout(5000);
+    const page = await context.newPage();
+    await page.goto(origin);
+    await page.fill('#account', alice);
+    await page.click('#sign-in');
+    await page.click('#settings-tab');
+    await page.click('#enable-mutes');
+    await page.getByText('Blocks and mutes enabled', { exact: true }).waitFor();
+    await page.click('#settings-tab');
+    await page.click('#extension summary');
+    await page.fill('#device-label', 'Reader');
+    await page.selectOption('#device-scope', 'manage');
+    await page.click('#pair-browser button');
+    await page.locator('#pair-secret').waitFor();
+    const popup = await openPopup(browser, page, origin, engine.name(), '/lists/source');
+    popup.setDefaultTimeout(5000);
+    await popup.fill('#code', await page.textContent('#pair-code'));
+    await popup.click('#pair button');
+    for (const [action, label] of [['block', 'Public block'], ['mute', 'Mute'],
+      ['mute-reposts', 'Mute reposts'], ['mute-quotes', 'Mute quote posts']]) {
+      for (const mode of ['mirror', 'snapshot']) {
+        await popup.selectOption('#context select', action);
+        const captureTab = popup.waitForFunction(() => window.lastTabURL);
+        await popup.getByRole('button', { name: 'Review ' + mode, exact: true }).click();
+        await captureTab;
+        const url = await popup.evaluate(() => {
+          const url = window.lastTabURL;
+          window.lastTabURL = undefined;
+          return url;
+        });
+        const params = new URLSearchParams(new URL(url).hash.slice(1));
+        assert.deepEqual([params.get('mode'), params.get('moderation')], [mode, action]);
+        const review = await context.newPage();
+        try {
+          await review.goto(url);
+          await review.waitForFunction(() => document.getElementById('import-links')?.value);
+          assert.deepEqual([await review.inputValue('#import-mode'), await review.inputValue('#import-action')],
+            [mode, action]);
+          await review.click('#preview-import');
+          await review.locator('#import-members').waitFor();
+          assert.equal(await review.locator('#import-estimate .action-badge').textContent(), label);
+          assert.equal(repo.records.size, 0);
+        } finally {
+          await review.close();
+        }
+      }
+    }
+  });
+}
+
+test('audit: a concurrent allowlist edit survives the dashboard post-import refresh', async t => {
+  const { origin, app } = await host(t);
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ ignoreHTTPSErrors: true });
+  page.setDefaultTimeout(5000);
+  const admin = (args, draft) => app.admin({ did: alice, args, draft }).then(rows => rows[0]);
+  const read = () => admin(['rules', 'show']);
+  await page.goto(origin);
+  await page.fill('#account', alice);
+  await page.click('#sign-in');
+  await page.click('#imports-tab');
+  await page.fill('#import-links', 'at://' + target + '/app.bsky.graph.list/source');
+  await page.click('#preview-import');
+  await page.locator('#import-members').waitFor();
+  await page.uncheck('#import-enable');
+  // Simulate a second client saving at the boundary between commit and refresh.
+  await page.route('**/api/imports/snapshot', async route => {
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    const data = await read();
+    assert.equal(data.lists[0].name, 'Source');
+    await admin(['rules', 'activate', '-'], { ...data, allow: [target] });
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await page.click('#commit-import');
+  await page.getByText(/Imported 1 list|saved rules changed|Rules have changed/i).first().waitFor();
+  assert.deepEqual((await read()).allow, [target]);
+  await page.click('#rules-tab');
+  await page.click('#add-rule');
+  await page.fill('.rule-name', 'Extra');
+  await page.fill('.subjects', target);
+  await page.click('#activate');
+  await page.getByText(/Rules saved and activated|Rules have changed|saved rules changed/i).first().waitFor();
+  assert.deepEqual((await read()).allow, [target]);
+});
+
+test('audit: an invited user can sign in to monitor an active scheduled check', { timeout: 20000 }, async t => {
+  const { origin, app, repo } = await host(t);
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  async function signIn() {
+    const page = await browser.newPage({ ignoreHTTPSErrors: true });
+    page.setDefaultTimeout(5000);
+    await page.goto(origin);
+    await page.fill('#account', alice);
+    await page.click('#sign-in');
+    return page;
+  }
+  const first = await signIn();
+  await first.click('#connect');
+  await first.getByText('Blocks enabled', { exact: true }).waitFor();
+  await app.admin({ did: alice, args: ['rules', 'activate', '-'],
+    draft: { rules: [{ name: 'Books', subjects: [target] }] } });
+  const entered = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  repo.beforeWrite = async () => { entered.resolve(); await finish.promise; };
+  const scheduled = app.tick();
+  try {
+    await Promise.race([entered.promise, scheduled.then(() => assert.fail('Expected a pending write'))]);
+    const second = await signIn();
+    await second.locator('#rules-tab:visible, #sign-in-status:visible').first().waitFor();
+    assert.ok(await second.isVisible('#rules-tab'), await second.locator('#sign-in-status').allTextContents().then(messages => messages.join(' ')));
+  } finally {
+    finish.resolve();
+    await scheduled;
+  }
+});
