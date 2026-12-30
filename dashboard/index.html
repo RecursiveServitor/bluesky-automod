@@ -187,11 +187,15 @@
           </div>
         </section>
 
-        <div class="panel allow-panel">
-          <label for="allow">Allowlist</label>
-          <p id="allow-help">These accounts are excluded from every rule. Enter one handle or DID per line.</p>
-          <textarea id="allow" rows="3" aria-describedby="allow-help" placeholder="@example.bsky.social"></textarea>
-        </div>
+        <section aria-labelledby="allow-heading">
+          <div class="editor-heading">
+            <h2><button type="button" class="section-toggle" id="allow-heading" aria-expanded="true" aria-controls="allow-panel"><span id="allow-label">Allowlist</span> <span id="allow-count" class="count"></span></button></h2>
+          </div>
+          <div id="allow-panel">
+            <p id="allow-help">These accounts are excluded from every rule. Enter one handle or DID per line.</p>
+            <textarea id="allow" rows="3" aria-labelledby="allow-label" aria-describedby="allow-help" placeholder="@example.bsky.social"></textarea>
+          </div>
+        </section>
       </div>
       <div class="editor-footer">
         <div><span id="dirty" role="status"></span><span id="scope-note" hidden>Saving includes hidden rules.</span>

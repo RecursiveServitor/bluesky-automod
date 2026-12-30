@@ -388,8 +388,7 @@ input[aria-invalid=true] { border-color: var(--alert); }
 .rule-list .rule-card[open] { border-color: var(--outline); }
 .rule-buttons { justify-content: space-between; padding: .75rem 1.15rem 1rem; }
 .remove-rule { color: var(--alert); }
-.workspace > .allow-panel { margin-top: 0; }
-.workspace label[for=allow] { font-size: 1.1rem; }
+#allow-help { margin-block: .55rem .8rem; color: var(--muted); font-size: .94rem; }
 .list-actions p { flex: 1 1 25rem; color: var(--muted); font-size: .94rem; }
 #new-list { flex: 1 1 20rem; max-width: 31rem; }
 #list-cards summary { grid-template-columns: .55rem minmax(0, 1fr) auto auto; }

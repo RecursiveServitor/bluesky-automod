@@ -411,7 +411,9 @@ function editedRules() {
 
 function markDirty() {
   editorVersion++;
-  const dirty = baseline && JSON.stringify(editedRules()) !== JSON.stringify(baseline);
+  const policy = editedRules();
+  $('allow-count').textContent = policy.allow.length;
+  const dirty = baseline && JSON.stringify(policy) !== JSON.stringify(baseline);
   $('dirty').textContent = dirty ? 'Unsaved changes' : '';
   $('empty-rules').hidden = !!ruleList.childElementCount;
   updateFoldButton();

@@ -36,7 +36,7 @@ On the hosted dashboard, **Run saved rules** starts a background check. You can 
 
 **Enable automation** requests only block creation and deletion. Existing grants keep working. To use mutes, select **Settings → Enable muting** and approve the additional Bluesky permissions to read viewer settings and mute or unmute accounts. This grant also supports blocks. Check it with `./automod remote DID connection` (`muteAuthorized: true`). The interactive grant stays in the browser. Signing out ends the browser session. **Disconnect automation** stops scheduled writes and asks Bluesky to revoke the grant.
 
-Select the **Rules** or **Private lists** heading to fold that section. Your edits, filters and open items stay in place. Both sections are included when you preview or save, even when folded.
+Select the **Rules**, **Private lists** or **Allowlist** heading to fold that section. Your edits, filters and open items stay in place. Preview and save include all three sections, even when folded.
 
 Saved rules start collapsed. Select a rule heading to edit it, or use **Expand all** and **Collapse all** for multiple rules. Collapsing a rule leaves it included in previews and saves.
 

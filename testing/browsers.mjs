@@ -990,6 +990,38 @@ for (const engine of [chromium, firefox]) {
     await work(await dashboardFixture(t, engine));
   });
 
+  check('folding the allowlist preserves exclusions in previews and saves', async ({ page, admin }) => {
+    const heading = page.locator('#allow-heading');
+    const field = page.getByRole('textbox', { name: 'Allowlist' });
+    const count = page.locator('#allow-count');
+    assert.equal(await count.textContent(), '0');
+    await field.fill('\n  ' + target + '\n\n');
+    assert.equal(await count.textContent(), '1');
+    await heading.press('Space');
+    assert.equal(await heading.getAttribute('aria-expanded'), 'false');
+    assert.equal(await field.isVisible(), false);
+    assert.equal(await count.isVisible(), true);
+    assert.equal(await page.isVisible('#rules-panel'), true);
+    assert.equal(await page.isVisible('#lists-panel'), true);
+    await page.click('#preview');
+    await page.locator('#once-top').waitFor();
+    assert.match(await page.textContent('#result-summary'), /1 excluded/);
+    assert.match(await page.textContent('#once-top'), /1 account$/);
+    await page.click('#activate');
+    await page.getByText('Rules saved and activated.').waitFor();
+    assert.equal(await heading.getAttribute('aria-expanded'), 'false');
+    const [saved] = await admin(['rules', 'show']);
+    assert.deepEqual(saved.allow, [target]);
+    await heading.press('Enter');
+    assert.equal(await field.inputValue(), target);
+    assert.equal(await page.textContent('#dirty'), '');
+    await page.reload();
+    await field.waitFor();
+    await page.locator('#pause:enabled').waitFor();
+    assert.equal(await count.textContent(), '1');
+    assert.equal(await field.inputValue(), target);
+  });
+
   check('whole editor sections fold independently without losing edits or moderation scope', async ({ page, admin }) => {
     const rules = page.locator('#rules-heading');
     const lists = page.locator('#lists-heading');
