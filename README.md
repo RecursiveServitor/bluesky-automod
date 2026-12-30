@@ -462,3 +462,9 @@ Firefox and Chromium use a temporary HTTPS dashboard and simulated Bluesky sign-
 The mutation runner copies tracked files to a temporary directory, verifies each baseline, injects one known regression at a time and requires its designated test to fail. A stale mutation or surviving change fails the run. The count measures detection of those specific regressions.
 
 GitHub Actions runs the Node suite on Node 22, 24 and 26, plus the browser and mutation checks on Node 24.
+
+## License
+
+Bluesky automod, including the dashboard, CLI and browser extensions, is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
+
+If you run a modified version as a network service, prominently offer everyone who interacts with it remotely a way to download the corresponding source for that version at no charge. See section 13 of the license.

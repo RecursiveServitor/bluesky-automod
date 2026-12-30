@@ -64,7 +64,8 @@ export async function extensionArchive(origin, browser) {
   }
   const files = [['manifest.json', Buffer.from(JSON.stringify(manifest, null, 2))],
     ['config.js', Buffer.from('export const origin = ' + JSON.stringify(origin) + ';\n')]];
-  for (const file of ['popup.html', 'popup.css', 'popup.js', 'storage.js', 'context.js', 'icon.png']) {
+  files.push(['LICENSE', await readFile(new URL('../LICENSE', import.meta.url))]);
+  for (const file of ['NOTICE.txt', 'popup.html', 'popup.css', 'popup.js', 'storage.js', 'context.js', 'icon.png']) {
     files.push([file, await readFile(new URL(file, import.meta.url))]);
   }
   for (const file of ['badges.js', 'badges.css']) {

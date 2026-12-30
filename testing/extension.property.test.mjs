@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as fc from 'fast-check';
@@ -66,7 +66,9 @@ test('extension packages keep inline controls optional and restrict site access 
     assert.ok(entries.has('badges.js'));
     assert.ok(entries.has('badges.css'));
     assert.ok(entries.has('storage.js'));
-    assert.equal(entries.size, 12);
+    assert.deepEqual(entries.get('LICENSE'), await readFile(new URL('../LICENSE', import.meta.url)));
+    assert.match(entries.get('NOTICE.txt').toString(), /AGPL-3\.0-only/);
+    assert.equal(entries.size, 14);
   }
   for (const invalid of ['http://example.com', 'https://*.example.com', origin + '/extra', 'https://user@example.com']) {
     await assert.rejects(extensionArchive(invalid, 'firefox'));

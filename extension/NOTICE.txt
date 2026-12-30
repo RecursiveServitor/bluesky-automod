@@ -1,0 +1,8 @@
+Bluesky automod browser extension
+
+This extension is free software under the GNU Affero General Public License,
+version 3 only (AGPL-3.0-only). It comes without warranty. See LICENSE for
+the full terms.
+
+The project source and extension build scripts are available at
+https://github.com/RecursiveServitor/bluesky-automod
