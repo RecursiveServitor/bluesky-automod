@@ -26,7 +26,7 @@ async function main() {
   const fileIndex = args[0] === 'submit' ? 1 :
     args[0] === 'rules' && fileRuleActions.includes(args[1]) ? 2 : undefined;
   if (fileIndex !== undefined) {
-    const optionalSelector = args[0] === 'submit' || args[1] === 'preview';
+    const optionalSelector = args[0] === 'submit' || ['preview', 'snapshot'].includes(args[1]);
     if (args.length !== fileIndex + 1 && !(optionalSelector && args.length === fileIndex + 2)) {
       throw new Error('Provide one JSON file.');
     }

@@ -104,6 +104,10 @@ export async function api(run, method, url, body) {
       } else if (action === 'coverage') {
         args.push(Number.isSafeInteger(body.page) ? String(body.page) : '1');
         if (body.name !== undefined) args.push(body.name);
+        if (body.snapshotId !== undefined) {
+          if (!body.name || typeof body.snapshotId !== 'string' || !idPattern.test(body.snapshotId)) throw new RequestError(400, 'Invalid inspection.');
+          args.push('snapshot=' + body.snapshotId);
+        }
       } else if (['snapshot', 'mirror'].includes(action)) {
         if (typeof body.id !== 'string' || !idPattern.test(body.id) || typeof body.enabled !== 'boolean') {
           throw new RequestError(400, 'Preview the import and choose an automation setting.');
@@ -119,25 +123,34 @@ export async function api(run, method, url, body) {
       if (!validImportArgs(args)) throw new RequestError(400, 'Invalid import request.');
       return (await run(args))[0];
     }
+    if (path === '/api/lists/rename') {
+      const args = ['lists', 'rename', body.name, body.to, body.revision];
+      if (!args.every(item => typeof item === 'string') || !validListArgs(args)) throw new RequestError(400, 'Choose a new list name.');
+      return (await run(args))[0];
+    }
     if (['/api/lists/inspect', '/api/lists/release', '/api/lists/remove'].includes(path)) {
       const action = path.split('/').at(-1);
       const args = ['lists', action, body.name];
       if (action === 'inspect' && body.page !== undefined) {
         args.push(Number.isSafeInteger(body.page) ? String(body.page) : undefined);
+        if (body.snapshotId !== undefined) {
+          if (typeof body.snapshotId !== 'string' || !idPattern.test(body.snapshotId)) throw new RequestError(400, 'Invalid inspection.');
+          args.push('snapshot=' + body.snapshotId);
+        }
       } else if (action !== 'inspect') args.push(action === 'remove' ? body.did : body.revision);
       if (!args.every(item => typeof item === 'string') || !validListArgs(args)) throw new RequestError(400, 'Invalid list request.');
       const result = await run(args);
       return action === 'release' ? result : result[0];
     }
-    if (path === '/api/rules/preview-one') {
+    if (path === '/api/rules/preview-one' || path === '/api/rules/snapshot') {
       if (typeof body.rule !== 'string' || !body.rule.trim() || !body.policy || typeof body.policy !== 'object') {
         throw new RequestError(400, 'Choose a rule to preview.');
       }
-      return (await run(['rules', 'preview', '-', 'rule=' + body.rule], body.policy))[0];
+      return (await run(['rules', path.endsWith('/snapshot') ? 'snapshot' : 'preview', '-', 'rule=' + body.rule], body.policy))[0];
     }
     if (path === '/api/rules/preview') return (await run(['rules', 'preview', '-'], body))[0];
     if (path === '/api/rules/activate') return (await run(['rules', 'activate', '-'], body))[0];
-    if (['/api/rules/once', '/api/rules/queue', '/api/rules/discard', '/api/undo'].includes(path)) {
+    if (['/api/rules/once', '/api/rules/queue', '/api/rules/discard', '/api/undo', '/api/stop'].includes(path)) {
       if (typeof body.id !== 'string' || !idPattern.test(body.id)) throw new RequestError(400, 'Enter a valid ID.');
       return run([...path.slice('/api/'.length).split('/'), body.id]);
     }
@@ -147,6 +160,11 @@ export async function api(run, method, url, body) {
         throw new RequestError(400, 'Supply 1 to 25 account DIDs.');
       }
       return profiles(body.dids);
+    }
+    if (path === '/api/prune/preview') return (await run(['prune', 'preview']))[0];
+    if (path === '/api/prune/apply') {
+      if (typeof body.revision !== 'string' || !/^[a-f0-9]{64}$/.test(body.revision)) throw new RequestError(400, 'Review the changes again.');
+      return run(['prune', 'apply', body.revision]);
     }
     if (path === '/api/plan') return run(body.prune === true ? ['plan', '--prune'] : ['plan']);
     if (path === '/api/apply') return run(['apply']);

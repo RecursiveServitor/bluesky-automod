@@ -21,6 +21,9 @@ export function validImportArgs(args) {
     (inputs.length < 3 || validPage(inputs[2]));
   if (action === 'exceptions') return validListName(inputs[0]) &&
     (inputs.length === 1 || inputs.length === 2 && validPage(inputs[1]));
+  if (action === 'coverage' && inputs.length === 3 && /^snapshot=[0-9a-f-]{36}$/.test(inputs[2])) {
+    return validImportArgs(args.slice(0, -1));
+  }
   if (action === 'coverage') return validPage(inputs[0]) &&
     (inputs.length === 1 || inputs.length === 2 && validListName(inputs[1]));
   if (['sync', 'verify'].includes(action)) return !inputs.length || (inputs.length === 1 && validListName(inputs[0]));
@@ -172,11 +175,28 @@ function savedReview(accounts, did, id, revision) {
   return review;
 }
 
+function coveragePage(results, page, snapshotId) {
+  return results.map(result => {
+    const ranges = {};
+    for (const field of ['missing', 'held', 'excluded']) {
+      const range = ranges[field] = pageRange(result[field].length, page);
+      result[field] = result[field].slice(range.start, range.end);
+    }
+    return { ...result, ranges, ...(snapshotId && { snapshotId }) };
+  });
+}
+
 export async function runImports({ args, active, accounts, state, save, pds, revision, editRevision, checkConfig }) {
   const [, action, ...inputs] = args;
   const did = active.accountDid;
   const name = inputs[0];
   if (action === 'inspect') return inspectPreview(savedReview(accounts, did, name, editRevision), inputs[1], inputs[2]);
+  if (action === 'coverage' && inputs[2]) {
+    const id = inputs[2].slice(9);
+    const results = accounts.inspection(did, 'coverage', id).filter(result => result.list === inputs[1]);
+    if (!results.length) throw new Error('Choose a list from this inspection.');
+    return coveragePage(results, name, id);
+  }
   const sources = accounts.imports(did);
   if (!action) return sources.map(source => ({ ...summary(source), ...selection(active.lists?.find(list => list.name === source.list)?.action) }));
   if (action === 'discover') {
@@ -190,14 +210,9 @@ export async function runImports({ args, active, accounts, state, save, pds, rev
     if (list && !selected.length) throw new Error('Unknown import.');
     const results = await coverage(selected, active, state, await pds.snapshot(), pds);
     if (action === 'verify') return results;
-    return results.map(result => {
-      const ranges = {};
-      for (const field of ['missing', 'held', 'excluded']) {
-        const range = ranges[field] = pageRange(result[field].length, name);
-        result[field] = result[field].slice(range.start, range.end);
-      }
-      return { ...result, ranges };
-    });
+    const snapshotId = results.some(result => ['missing', 'held', 'excluded'].some(key => result[key].length > 25))
+      ? accounts.rememberInspection(did, 'coverage', results) : undefined;
+    return coveragePage(results, name, snapshotId);
   }
   if (['disconnect', 'remove', 'skip', 'restore', 'exceptions'].includes(action)) {
     const item = sources.find(item => item.list === name);

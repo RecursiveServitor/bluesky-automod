@@ -44,10 +44,53 @@ export function destinations(lists, includeDisabled) {
   return result;
 }
 
+// The ledger follows live list identities. Append-only history continues
+// to describe the names that were visible when each action happened.
+export function renamePolicyList(state, policy, from, to, previousRevision, revisionFor) {
+  if (!policy.lists?.some(item => item.name === from)) throw new Error('Unknown list.');
+  if (policy.lists.some(item => item.name === to)) throw new Error('Choose a different, unused list name.');
+  const rename = value => value === from ? to : value;
+  const updated = structuredClone(policy);
+  for (const list of updated.lists) {
+    list.name = rename(list.name);
+    list.includes = list.includes.map(rename);
+  }
+  for (const rule of updated.rules) if (rule.list) rule.list = rename(rule.list);
+  function relabel(refs) {
+    for (const ref of refs ?? []) {
+      if (ref.list) ref.list = rename(ref.list);
+      if (ref.source) ref.source = rename(ref.source);
+    }
+  }
+  for (const entry of [...Object.values(state.entries), ...Object.values(state.mutes)]) {
+    for (let cursor = entry; cursor; cursor = cursor.previous) {
+      relabel(cursor.provenance?.evidence);
+      relabel(cursor.pendingCreate?.provenance?.evidence);
+    }
+  }
+  const next = revisionFor(updated);
+  for (const [id, preview] of Object.entries(state.previews)) {
+    if (!preview.runId) delete state.previews[id];
+    else if (preview.editRevision === previousRevision) {
+      preview.editRevision = next;
+      for (const row of preview.plan) relabel(row.evidence);
+    }
+  }
+  state.importReview = null;
+  state.renameList = { from, to };
+  state.activePolicy = updated;
+  return { ...updated, revision: next };
+}
+
 export function validListArgs(args) {
   const [, action, name] = args;
   if (args.length === 1) return true;
   if (action === 'why') return args.length === 3 && /^did:[a-z]+:[A-Za-z0-9._:%-]+$/.test(name);
+  if (action === 'rename') return validListName(name) && validListName(args[3]) &&
+    (args.length === 4 || (args.length === 5 && /^[a-f0-9]{64}$/.test(args[4])));
+  if (action === 'inspect' && args.length === 5 && /^snapshot=[0-9a-f-]{36}$/.test(args[4])) {
+    return validListArgs(args.slice(0, 4));
+  }
   return validListName(name) && (['inspect', 'release'].includes(action) && args.length === 3 ||
     action === 'inspect' && args.length === 4 && /^[1-9]\d*$/.test(args[3]) && Number.isSafeInteger(Number(args[3])) ||
     action === 'release' && args.length === 4 && /^[0-9a-f]{64}$/.test(args[3]) ||

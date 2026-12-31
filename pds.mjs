@@ -164,7 +164,7 @@ export async function matches(config, listLikes = likes, { submissions = [], inc
       if (result.dids) {
         for (const did of result.dids) match(did, rule.name, post, rule.list, undefined, undefined, undefined, rule.action);
       } else {
-        onUnavailable({ post, rule: rule.name, moderation: rule.action ?? defaults.get(rule.list) ?? 'block',
+        onUnavailable({ post, rule: rule.name, ...(rule.list && { source: rule.list }), moderation: rule.action ?? defaults.get(rule.list) ?? 'block',
           reason: result.error });
       }
     }

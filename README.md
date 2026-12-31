@@ -42,7 +42,7 @@ Open **Moderation history** to see which rule matched each account and [restore 
 
 The one-time button reads **Block once** for blocks or **Apply once** for a mix of blocks and mutes. The full preview counts public blocks, private mutes, holds and exclusions separately. It includes manual list members, imports and daemon submissions.
 
-On the hosted dashboard, **Run saved rules** starts a background check. You can close the tab or reload it. The status bar shows when accounts are being checked, then counts confirmed changes for this attempt against the planned total. Already blocked, held and excluded accounts do not count as new blocks. Read-only operations such as browsing history and inspecting lists remain available. Concurrent writes, including saving a preview, still require exclusive access to the account.
+On the hosted dashboard, **Run saved rules** starts a background check. You can close the tab or reload it. **Stop run** finishes the current write and stops that run. It leaves the schedule on if it was already on. To stop the run and suspend scheduled work, choose **Pause**. The status bar shows when accounts are being checked, then counts confirmed changes for this attempt against the planned total. Already blocked, held and excluded accounts do not count as new blocks. Read-only operations such as browsing history and inspecting lists remain available. Concurrent writes, including saving a preview, still require exclusive access to the account.
 
 **Enable automation** requests only block creation and deletion. Existing grants keep working. To use mutes, select **Settings → Enable muting** and approve the additional Bluesky permissions to read viewer settings and mute or unmute accounts. This grant also supports blocks. Check it with `./automod remote DID connection` (`muteAuthorized: true`). The interactive grant stays in the browser. Signing out ends the browser session. **Disconnect automation** stops scheduled writes and asks Bluesky to revoke the grant.
 
@@ -56,7 +56,19 @@ Search the editor by rule name, list, account or post key. Pasting a Bluesky pos
 
 For a single-rule preview from the CLI, run `./automod rules preview edited-rules.json 'rule=Quiet feed'`. The name must identify exactly one rule. Pass the returned `previewId` to `./automod rules once PREVIEW_ID` to apply those changes once. The same selector works with `./automod remote DID rules preview FILE 'rule=Quiet feed'`.
 
-Use **From post** to start a rule from a Bluesky post link. Large previews show 25 accounts per page. One-time actions apply to all proposed changes across the preview. If you enable automation while editing, return in the same tab to recover the unsaved fields. If the saved rules changed during authorization, the dashboard shows the earlier edits separately for comparison.
+### Follow likes or save a snapshot
+
+Use **From post** to start a rule from a Bluesky post link.
+
+- **Mirror** keeps the post links in the rule. Scheduled checks include new likers.
+- **Snapshot current likers** replaces the rule’s post links with the accounts found now. Existing accounts already entered in the rule stay in it. Review the edited rule, then choose **Save and activate**. You can edit the accounts later.
+- **Block once** or **Mute once** applies a preview once without saving a rule.
+
+Snapshot and Mirror both respect the allowlist when applying actions. Removing a like does not automatically undo an earlier action.
+
+To convert one rule in a file, run `./automod rules snapshot edited-rules.json 'rule=Quiet feed' > fixed.json`. This writes the whole updated policy to the new file. Review it with `./automod rules preview fixed.json`, then activate with `./automod rules activate fixed.json`.
+
+Large previews show 25 accounts per page. One-time actions apply to all proposed changes across the preview. If you enable automation while editing, return in the same tab to recover the unsaved fields. If the saved rules changed during authorization, the dashboard shows the earlier edits separately for comparison.
 
 Rules match explicit accounts or people who liked a specified public post. The editor and CLI rule import accept handles, DIDs, Bluesky post links, and AT post URIs. The allowlist takes priority. Automod reads likes from the public Bluesky AppView without signing in. Cached results can lag.
 
@@ -102,7 +114,7 @@ The hosted dashboard subscribes to `GET /api/events` using server-sent events. T
 
 Configure the reverse proxy to stream `text/event-stream` responses without buffering and allow idle intervals longer than the 15-second heartbeat. The server rechecks the session before each update and heartbeat. The CLI and other clients can continue requesting individual snapshots.
 
-The account must sign in once before you can manage its rules and history. The host checks connected, unpaused accounts every 15 minutes by default. It runs up to four scheduled checks concurrently. Each account keeps one writer. **Pause** lets an in-flight write finish and stops further scheduled writes for that account. Change the interval with `--interval-seconds`. Use `./automod remote uninvite DID` to withdraw access and disconnect automation. Existing blocks and history are retained.
+The account must sign in once before you can manage its rules and history. The host checks connected, unpaused accounts every 15 minutes by default. It runs up to four scheduled checks and up to four batch recoveries concurrently, including overlapping timer passes. Each account keeps one writer. **Pause** lets an in-flight write finish and stops further scheduled writes for that account. Change the interval with `--interval-seconds`. Use `./automod remote uninvite DID` to withdraw access and disconnect automation. Existing blocks and history are retained.
 
 ### Sessions and devices
 
@@ -123,14 +135,14 @@ The hosted dashboard builds a Firefox or Chromium extension for its own HTTPS or
 3. In the dashboard, give the browser a name and choose **Read only** or **Read and moderate**. Create a pairing code and paste it into the toolbar popup within ten minutes. Each code works once.
 4. Optionally open **Extension settings** in the toolbar popup, select **Show Automod controls on bsky.app** and grant site access. Turn it off there to remove the controls and revoke site access. The toolbar still works without this permission.
 
-Choose **Add likers to list** from the shield next to a post’s menu or from the toolbar popup on the post. Both preview the matches and open the same private list picker. Choose a list and save to match current and future likers. Use **Preview likers** to review candidates for a one-time block or mute. **Manage author** opens the post author’s moderation controls. A moderation-list shield shows coverage or opens the dashboard to review a Snapshot or Mirror.
+Choose **Add likers to list** from the shield next to a post’s menu or from the toolbar popup on the post. Both preview the matches and open the same private list picker. Choose a list to inherit its default action. Changing that action explicitly overrides the default. Check whether the preview shows a public block or a private mute. Choose **Snapshot** for just the previewed likers or **Mirror** for current and future likers. Saving creates a named rule in the list. Use **Preview likers** to review candidates for a one-time block or mute. **Manage author** opens the post author’s moderation controls. A moderation-list shield shows coverage or opens the dashboard to review a Snapshot or Mirror.
 
 Actions use the account paired with the extension, even if you switch accounts on Bluesky. Check the account shown in the extension before confirming. The controls work on the Bluesky website. If the site layout changes or a post has no identifiable link, open it and use the toolbar popup.
 
 | Open the popup on | Available actions |
 | --- | --- |
 | Profile | View recorded ownership, matching reasons and recent changes. With moderation access, block or mute an account, release or keep an owned block or mute, clear a hold, allowlist the account or add it to a private list. |
-| Post | With moderation access, preview the current likers, page through proposed actions, queue the preview once or save a recurring rule with an optional private list. |
+| Post | With moderation access, preview the current likers, page through proposed actions, queue the preview once or save a snapshot or mirror rule with an optional private list. |
 | Moderation list | Verify coverage or open the dashboard with the selected action and Snapshot or Mirror preselected. Review the membership and exceptions there before importing. |
 | Other pages | View automation status, pending batches and recent errors. Moderators can pause and resume automation. |
 
@@ -149,11 +161,11 @@ The operator can manage the same pairings from the CLI.
 
 For automation, exchange a single-use code by sending JSON `{"code":"CODE"}` to `POST /api/extension/redeem`. Send the returned token as `Authorization: Bearer TOKEN` with JSON requests to `POST /api/extension/command`. Use `{"action":"status"}` to verify the account and scope. The server stores hashes of both secrets. Device access is independent of dashboard cookies, daemon tokens and OAuth grants.
 
-Profile commands use the four action values directly, for example `{"action":"mute-reposts","actor":"did:plc:example"}`. Commands such as `preview`, `watch`, `add` and `queue` use `moderation` for the chosen action because `action` names the command. Send the reviewed action with the queue request. A mismatch is rejected.
+Profile commands use the four action values directly, for example `{"action":"mute-reposts","actor":"did:plc:example"}`. Commands such as `preview`, `watch`, `add` and `queue` use `moderation` for the chosen action because `action` names the command. Send the reviewed action with the queue request. A mismatch is rejected. For `watch`, send `inherit: true` and the reviewed `moderation` to follow the list default. A changed default requires a fresh preview. Supply the returned `snapshotId` to save a fixed membership from the same device, post and preview. Omit it to keep following the post.
 
 Build both packages offline with `node extension/build.mjs https://automod.example`, substituting your own HTTPS origin. The output goes to `dist/`. The server generates the same archives on demand.
 
-When a liked post is unavailable, rule checks report the failed source. They apply additions whose action stays the same regardless of who liked that post. Checks defer all pruning until each source can be read. One-time previews still require complete source data.
+When a liked post is unavailable, rule checks report the failed source. They apply additions whose action stays the same regardless of who liked that post. Checks defer all pruning until each source can be read. One-time previews still require complete source data. **Check membership** and **Inspect saved members** show partial results and identify unavailable rules. Releases that depend on the missing data wait for a fresh inspection. A failed mirror refresh keeps its last complete membership and appears in the run summary. The summary also reports skipped mutes and their reasons.
 
 ## Standalone mode
 
@@ -200,7 +212,9 @@ ssh -N -L 8787:127.0.0.1:8787 your-server
 2. Select **Preview** to check matches. **Save and activate** saves lists, rule assignments and the allowlist together. To stop a list contributing to automation, clear **Enable automation** and save. This also stops it feeding parent lists and accepting new submissions.
 3. Open a list and choose **Inspect saved members** for the current matches, including disabled sources. In **Moderation history**, **Check membership** shows current sources alongside the original reason for a tracked block.
 
-Several lists can share a block or mute. Saved membership displays 25 accounts per page. The release count and confirmation cover the entire list. **Release exclusive actions** checks block and mute ownership separately. It releases actions owned by the selected list, preserves settings required by other sources, and puts the released action on hold. A mute can narrow while another source keeps part of it. An individual **Unblock and hold** or **Restore previous mute** overrides all lists. Removing a list and saving removes its assigned rules, daemon memberships and token. Existing blocks remain until you release or prune them.
+Choose **Rename list** on a saved list to change the name immediately. This preserves rules, included lists, imports, exceptions, daemon credentials and queued work. Historical events keep the name used when the action happened. Use the new name for subsequent CLI commands.
+
+Several lists can share a block or mute. Saved membership displays 25 accounts per page. The release count and confirmation cover the entire list. **Release exclusive actions** checks block and mute ownership separately. It releases actions owned by the selected list, preserves settings required by other sources, and puts the released action on hold. A mute can narrow while another source keeps part of it. An individual **Unblock and hold** or **Restore previous mute** overrides all lists. Removing a list and saving removes its assigned rules, imported members, exceptions, daemon memberships and token. Existing blocks remain until you release or prune them.
 
 For the CLI, start with `./automod rules show > edited-rules.json`. Keep the exported revision and edit the policy. For example, this list combines a manual member and a rule.
 
@@ -297,7 +311,9 @@ Scheduled checks add missing blocks. Removing a rule or adding someone to the al
 | **Undo entire run** | Cancels pending work and releases surviving owned blocks, preserving those shared with other active lists. |
 | **Keep manually** | Leaves the block in Bluesky and gives up automod ownership. |
 | **Clear hold** | Lets automod manage the account again. |
-| **Review additions and removals** | Shows all proposed changes for `apply --prune`, including new blocks and mutes, removals and narrower mutes. The CLI rechecks the saved rules when it runs. |
+| **Review additions and removals** | Shows new blocks and mutes, removals and narrower mutes. **Apply reviewed changes** rechecks the plan across all pages. A changed plan requires another review before any write. |
+
+If Undo is interrupted, the original batch stays cancelled. Open **Moderation history → Unfinished undo** and choose **Retry undo**, or repeat `./automod undo RUN_ID`. Automod checks current ownership again and skips actions already released.
 
 Automod leaves existing manual blocks under your control. If you remove a block that automod is managing, it puts the account on hold. Moderation history records the rule or daemon submission behind owned blocks, along with releases, pruning, and holds.
 
@@ -349,13 +365,18 @@ The command line gives you access to the same rules, actions and history as the 
 | Run due jobs without evaluating active rules | `./automod recover` |
 | Discard an unfinished preview | `./automod rules discard PREVIEW_ID` |
 | Show list definitions and rule assignments | `./automod lists` |
-| Inspect membership and preview release | `./automod lists inspect "Example List"` |
+| Inspect membership and preview release | `./automod lists inspect "Example List" [PAGE [snapshot=ID]]` |
+| Rename a saved list | `./automod lists rename "Example List" "New name" [REVISION]` |
+| Convert post links to a fixed membership | `./automod rules snapshot edited-rules.json rule=NAME` |
+| Page through coverage | `./automod imports coverage PAGE [LIST [snapshot=ID]]` |
 | Explain an account's current and original sources | `./automod lists why DID` |
 | Release exclusive actions, optionally checking the inspection revision | `./automod lists release "Example List" [REVISION]` |
 | Remove a daemon membership without releasing a block | `./automod lists remove "Example List" DID` |
 | Save and activate | `./automod rules activate edited-rules.json` |
 | Preview active rules | `./automod plan` |
 | Run active rules now | `./automod apply` |
+| Stop a hosted background run | `./automod remote DID stop RUN_ID` |
+| Apply a reviewed prune plan | `./automod prune preview` then `./automod prune apply REVISION` |
 | Preview or apply pruning | `./automod plan --prune` or `./automod apply --prune` |
 | View history | `./automod history [DID]` |
 | [Search or page through history](#find-a-block) | `./automod history page [account=HANDLE_OR_DID] [tracked=N] [changes=N] [through=N] [group=runs or run=RUN_ID] [batch=PREVIEW_ID] [candidates=N]` |
@@ -366,6 +387,8 @@ The command line gives you access to the same rules, actions and history as the 
 | Resolve display handles | `./automod profiles DID [DID ...]` |
 
 Start an edit with `./automod rules show > edited-rules.json` and keep the exported `revision` to detect competing changes. Preview and activation accept `-` for JSON on standard input. Pass the `previewId` from a preview with new blocks to `rules once`. If active rules change, generate a fresh preview.
+
+For multipage list inspections and import coverage reports, pass the returned `snapshotId` as `snapshot=ID` on subsequent pages. The dashboard does this automatically. SQLite keeps up to eight inspections per account, valid for five minutes. Omit the ID to refresh. Releasing actions always reads current data.
 
 Pause applies to scheduled checks and new daemon submissions. Explicit actions such as `apply` and `rules once` remain available.
 
@@ -472,7 +495,7 @@ npm test
 npm run test:properties
 ```
 
-The Node suite runs offline against simulated repositories, OAuth and temporary SQLite databases. It includes property tests. The command model generates sequences of policy edits, interruptions, recovery, release, submissions, pruning and Undo. After each step it compares remote blocks, write attempts, queued jobs and ownership with an independent model. Scheduler tests advance a simulated clock across retry deadlines and authorization failures.
+The Node suite runs offline against simulated repositories, OAuth and temporary SQLite databases. It includes property tests. The command model generates sequences of policy edits, interruptions, recovery, release, submissions, pruning and Undo. After each step it compares remote blocks, write attempts, queued jobs and ownership with an independent model. Generated command sequences also check overlapping mute scopes, list changes, unavailable sources and interrupted undo across retries. Scheduler tests advance a simulated clock across retry deadlines and authorization failures.
 
 Set `FC_RUNS` to increase generated cases. Replay a failing property with its reported seed and shrink path. For command sequences, also set `FC_REPLAY_PATH` to the reported `replayPath` when present.
 

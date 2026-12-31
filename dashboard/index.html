@@ -24,6 +24,7 @@
         <button id="pause" type="button" class="button quiet" aria-label="Pause automation" title="Pause automation" data-command="pause" disabled>
           <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path id="pause-icon" d="M8 5v14M16 5v14"/></svg><span id="pause-label">Pause</span>
         </button>
+        <button type="button" class="button light" id="stop" data-command="stop" hidden>Stop run</button>
         <button id="apply" title="Run saved rules now" type="button" class="button light" data-command="apply" disabled><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v16l13-8z"/></svg><span>Run saved<span class="long-label"> rules</span></span></button>
       </div>
     </div>
@@ -307,6 +308,7 @@
         <p id="history-filter" class="detail" role="status"></p>
       </form>
 
+      <section id="pending-undos" class="panel history-panel" hidden></section>
       <div id="batches" class="panel history-panel" hidden>
         <h3>Pending batches</h3>
         <p>Automatic retries check only the original accounts. Discarding leaves existing blocks and mutes alone. Edits keep approved batches. Newly excluded accounts and withdrawn matches are skipped.</p>
@@ -348,6 +350,7 @@
         <button id="close-result" type="button" class="button secondary">Close</button>
       </div>
       <div class="button-row preview-toolbar">
+        <button id="apply-prune" type="button" class="button primary" data-command="prune" hidden>Apply reviewed changes</button>
         <button id="once-top" type="button" class="button primary" hidden>Block once</button>
         <div id="preview-pages" class="button-row" tabindex="-1" aria-live="polite"></div>
       </div>
@@ -374,10 +377,11 @@
       </div>
       <div class="rule-fields">
         <label>Accounts <textarea class="subjects" rows="3" placeholder="One handle or DID per line"></textarea></label>
-        <label>People who liked these posts <textarea class="posts" rows="3" placeholder="One Bluesky post link per line"></textarea></label>
+        <label>People who liked these posts <small>Mirror · Includes future likes</small><textarea class="posts" rows="3" placeholder="One Bluesky post link per line"></textarea></label>
       </div>
       <div class="button-row rule-buttons">
         <button type="button" class="button secondary preview-rule">Preview this rule</button>
+        <button type="button" class="button secondary snapshot-rule" hidden>Snapshot current likers</button>
         <button type="button" class="button subtle remove-rule">Remove rule</button>
       </div>
     </details>

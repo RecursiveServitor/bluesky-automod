@@ -307,8 +307,10 @@ for (const engine of [chromium, firefox]) {
       await page.click('#apply');
       await label('1 of 3 blocked');
       assert.ok(await page.isDisabled('#apply'));
+      await page.locator('#stop').waitFor();
       await page.reload();
       await label('1 of 3 blocked');
+      await page.locator('#stop').waitFor();
       assert.equal(await page.locator('progress').getAttribute('max'), '3');
       await page.click('#history-tab');
       await page.locator('#tracked').getByText('Managed by Automod').first().waitFor();
@@ -1037,6 +1039,62 @@ async function watchFeedback(page) {
 for (const engine of [chromium, firefox]) {
   const check = (name, work) => test(engine.name() + ' ' + name, { timeout: 35000 }, async t => {
     await work(await dashboardFixture(t, engine));
+  });
+
+  check('snapshots likes, renames the list and applies reviewed pruning', async ({ page, admin }) => {
+    await page.click('#rules-list summary');
+    await page.fill('.posts', 'at://' + target + '/app.bsky.feed.post/liked');
+    await page.selectOption('.rule-list-name', 'Quiet');
+    page.once('dialog', dialog => dialog.accept());
+    await page.click('.snapshot-rule');
+    await page.locator('.snapshot-rule').waitFor({ state: 'hidden' });
+    assert.equal(await page.inputValue('.posts'), '');
+    assert.match(await page.inputValue('.subjects'), /did:plc:liker/);
+    await page.click('#list-cards summary');
+    page.once('dialog', dialog => dialog.accept('Books'));
+    await page.getByRole('button', { name: 'Rename list' }).click();
+    await page.locator('#list-cards summary').getByText('Books', { exact: true }).waitFor();
+    assert.equal(await page.inputValue('.rule-list-name'), 'Books');
+    assert.match(await page.inputValue('.subjects'), /did:plc:liker/);
+    await page.click('#activate');
+    await page.getByText('Rules saved and activated.').waitFor();
+    const [saved] = await admin(['rules', 'show']);
+    assert.equal(saved.rules[0].list, 'Books');
+    assert.deepEqual(saved.rules[0].likesOf, []);
+    await admin(['submit', '-'], { dids: [target] });
+    await page.click('#history-tab');
+    await page.click('#preview-prune');
+    page.once('dialog', dialog => dialog.accept());
+    await page.click('#apply-prune');
+    await page.getByText('Applied 2 reviewed changes.').waitFor();
+    assert.ok((await admin(['history']))[0].events.some(item => item.did === 'did:plc:liker'));
+  });
+
+  check('post popup inherits a private mute and preserves the snapshot name during refresh', async ({ page, admin }) => {
+    await page.click('#settings-tab');
+    await page.click('#enable-mutes');
+    await page.getByText('Blocks and mutes enabled', { exact: true }).waitFor();
+    await admin(['rules', 'activate', '-'], { lists: [{ name: 'Quiet', action: 'mute-reposts' }], rules: [] });
+    const [pair] = await admin(['extension', 'pair', 'manage', 'Defaults']);
+    const popup = await openPopup(page.context().browser(), page, new URL(page.url()).origin, engine.name(), '/post/liked');
+    popup.setDefaultTimeout(5000);
+    await popup.fill('#code', pair.code);
+    await popup.click('#pair button');
+    const add = popup.getByRole('button', { name: 'Add likers to list' });
+    await add.click();
+    await popup.getByLabel('Membership').selectOption('snapshot');
+    await popup.getByLabel('Snapshot rule name').fill('Current readers');
+    await popup.getByLabel('Private list').selectOption('Quiet');
+    await popup.getByText('1 proposed mute', { exact: true }).waitFor();
+    assert.equal(await popup.getByLabel('Snapshot rule name').inputValue(), 'Current readers');
+    await add.click();
+    assert.match(await popup.textContent('#question'), /Mute reposts \(private\)/);
+    await popup.click('#yes');
+    await popup.getByText(/Saved. Changes/).waitFor();
+    const [policy] = await admin(['rules', 'show']);
+    assert.equal(policy.rules[0].action, undefined);
+    assert.deepEqual(policy.rules[0].subjects, ['did:plc:liker']);
+    assert.deepEqual(policy.rules[0].likesOf, []);
   });
 
   check('Go to top returns focus to the dashboard without changing editor sections', async ({ page }) => {

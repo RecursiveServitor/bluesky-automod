@@ -36,7 +36,7 @@ function transaction(db, work) {
 
 function metadata(state) {
   return JSON.stringify({ activePolicy: state.activePolicy, paused: state.paused, lastRun: state.lastRun,
-    retiredDrafts: state.retiredDrafts });
+    pendingUndos: state.pendingUndos, retiredDrafts: state.retiredDrafts });
 }
 
 const previewCutoff = () => new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
@@ -88,6 +88,12 @@ export function accountStore(db) {
       FOREIGN KEY (account, list) REFERENCES state_lists(account, name) ON DELETE CASCADE,
       PRIMARY KEY (account, list), UNIQUE (account, uri)
     );
+    CREATE TABLE IF NOT EXISTS state_inspections (
+      account TEXT NOT NULL REFERENCES state_accounts(did), id TEXT NOT NULL,
+      kind TEXT NOT NULL, expires INTEGER NOT NULL, value TEXT NOT NULL,
+      PRIMARY KEY (account, id)
+    );
+    CREATE INDEX IF NOT EXISTS state_inspections_expiration ON state_inspections(expires);
     CREATE TABLE IF NOT EXISTS state_import_reviews (
       account TEXT PRIMARY KEY NOT NULL REFERENCES state_accounts(did), value TEXT NOT NULL
     );
@@ -110,6 +116,24 @@ export function accountStore(db) {
   const review = prepare('SELECT value FROM state_import_reviews WHERE account = ?');
   const putReview = prepare('INSERT OR REPLACE INTO state_import_reviews (account, value) VALUES (?, ?)');
   const dropReview = prepare('DELETE FROM state_import_reviews WHERE account = ?');
+
+  const expireInspections = prepare('DELETE FROM state_inspections WHERE expires <= ?');
+  const lookupInspection = prepare('SELECT value FROM state_inspections WHERE account=? AND id=? AND kind=? AND expires>?');
+  const addInspection = prepare('INSERT INTO state_inspections VALUES (?,?,?,?,?)');
+  const trimInspections = prepare(`DELETE FROM state_inspections WHERE rowid IN
+    (SELECT rowid FROM state_inspections WHERE account=? ORDER BY rowid DESC LIMIT -1 OFFSET 8)`);
+
+  function renameList(did, { from, to }) {
+    // Defer both child constraints until all three names agree. Updating the
+    // existing row keeps its stable ID, token, permissions and receipt scope.
+    db.exec('PRAGMA defer_foreign_keys=ON');
+    if (!prepare('UPDATE state_lists SET name=? WHERE account=? AND name=?').run(to, did, from).changes) {
+      throw new Error('Unknown list.');
+    }
+    prepare('UPDATE state_members SET list=? WHERE account=? AND list=?').run(to, did, from);
+    prepare("UPDATE state_imports SET list=?, value=json_set(value, '$.list', ?) WHERE account=? AND list=?")
+      .run(to, to, did, from);
+  }
 
   function syncLists(did, lists) {
     const wanted = new Set(lists.map(item => item.name));
@@ -210,6 +234,7 @@ export function accountStore(db) {
       transaction(db, () => {
         if (persisted === undefined) insertAccount.run(did, null, next);
         else if (persisted !== next) updateAccount.run(next, did);
+        if (!changedSubject && state.renameList) renameList(did, state.renameList);
         if (!changedSubject && state.syncLists) syncLists(did, state.syncLists);
         if (!changedSubject && state.importReview !== undefined) {
           if (state.importReview === null) dropReview.run(did);
@@ -245,6 +270,7 @@ export function accountStore(db) {
       });
       persisted = next;
       if (!changedSubject) {
+        delete state.renameList;
         delete state.syncLists;
         delete state.addMembers;
         delete state.dropMember;
@@ -275,7 +301,25 @@ export function accountStore(db) {
     importReview: did => JSON.parse(review.get(did)?.value ?? 'null'),
     interruptedPreviews: did => decode(interrupted.all(did)),
     preview: (did, id) => JSON.parse(preview.get(did, id, previewCutoff())?.value ?? 'null'),
-    expirePreviews: () => expirePreviews.run(previewCutoff()).changes,
+    expirePreviews() {
+      expireInspections.run(Date.now());
+      return expirePreviews.run(previewCutoff()).changes;
+    },
+    rememberInspection(did, kind, value) {
+      const id = randomUUID();
+      const now = Date.now();
+      transaction(db, () => {
+        expireInspections.run(now);
+        addInspection.run(did, id, kind, now + 5 * 60_000, JSON.stringify(value));
+        trimInspections.run(did);
+      });
+      return id;
+    },
+    inspection(did, kind, id) {
+      const row = lookupInspection.get(did, id, kind, Date.now());
+      if (!row) throw new Error('This inspection expired. Open it again for fresh results.');
+      return JSON.parse(row.value);
+    },
     rememberPreview(did, value) {
       return transaction(db, () => {
         expirePreviews.run(previewCutoff());

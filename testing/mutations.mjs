@@ -11,6 +11,14 @@ const recovery = 'testing/recovery.test.mjs';
 const browsers = 'testing/browsers.mjs';
 const moderation = 'testing/moderation.test.mjs';
 const cases = [
+  ['prune-review', 'commands.mjs', 'if (review !== input)', 'if (false)',
+    'testing/improvements.test.mjs', 'prune checks every reviewed'],
+  ['list-default', 'hosted/extensions.mjs', 'body.inherit ? undefined : moderation', 'moderation',
+    'testing/improvements.test.mjs', 'post previews inherit defaults'],
+  ['recovery-bound', 'hosted/app.mjs', 'activeRecoveries < maxChecks', 'true',
+    'testing/improvements.test.mjs', 'overlapping recovery passes stay bounded'],
+  ['shared-scope', 'review.mjs', '!uncertainMute && !excluded && managesMute', '!sharedMute && !uncertainMute && !excluded && managesMute',
+    'testing/improvements.property.test.mjs', 'overlapping partial mutes release exactly'],
   ['token-edits', 'dashboard/app.js', 'if (!edited.has(box)) box.checked', 'box.checked',
     browsers, 'chromium token choices survive'],
   ['late-preview', 'dashboard/app.js', "invalidate($('result-view'));", '',
@@ -49,7 +57,7 @@ const cases = [
     recovery, 'policy edits narrow approved jobs'],
   ['recycled-post', 'extension/inline.js', 'target(anchor) !== original', 'false',
     browsers, 'chromium inline controls'],
-  ['list-assignment', 'hosted/extensions.mjs', 'rule.list === list', 'true',
+  ['list-assignment', 'hosted/extensions.mjs', 'item.list === list', 'true',
     host, 'extension manages individual blocks'],
   ['stream-isolation', 'hosted/events.mjs', 'broadcast(group, frame(did, refresh));',
     'for (const target of groups.values()) broadcast(target, frame(did, refresh));',

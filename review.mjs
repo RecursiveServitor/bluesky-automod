@@ -8,15 +8,15 @@ import { destinations } from './lists.mjs';
 import { pageRange } from './history.mjs';
 
 export const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-export const fileRuleActions = ['preview', 'activate'];
+export const fileRuleActions = ['preview', 'activate', 'snapshot'];
 export const plainRuleActions = ['show', 'active', 'status'];
 
 export function validRuleArgs(args) {
   const [, action, argument] = args;
-  return (args.length === 4 && action === 'preview' && typeof args[3] === 'string' &&
+  return (args.length === 4 && ['preview', 'snapshot'].includes(action) && typeof args[3] === 'string' &&
     args[3].startsWith('rule=') && !!args[3].slice(5).trim()) ||
     (args.length === 2 && plainRuleActions.includes(action)) ||
-    (args.length === 3 && (fileRuleActions.includes(action) ||
+    (args.length === 3 && ((fileRuleActions.includes(action) && action !== 'snapshot') ||
       (['once', 'queue', 'discard'].includes(action) && idPattern.test(argument))));
 }
 
@@ -78,8 +78,13 @@ export function capture(plan, revision) {
 }
 
 export async function inspectList(policy, name, submissions, pds, state, page) {
-  const all = await matches(policy, undefined, { submissions, includeDisabled: true });
+  const unavailable = [];
+  const all = await matches(policy, undefined, { submissions, includeDisabled: true,
+    onUnavailable: source => unavailable.push(source) });
   const active = destinations(policy.lists, false);
+  const unknown = unavailable.filter(ref => !ref.source || active.get(ref.source).size);
+  const uncertainBlock = unknown.some(ref => ref.moderation === 'block');
+  const uncertainMute = unknown.some(ref => ref.moderation !== 'block');
   const snapshot = await pds.snapshot();
   const members = [];
   const muteTargets = new Map();
@@ -89,13 +94,14 @@ export async function inspectList(policy, name, submissions, pds, state, page) {
     const sources = evidence.filter(ref => !ref.list || active.get(ref.source).has(ref.list));
     const blockSource = ref => (ref.moderation ?? 'block') === 'block';
     const sharedBlock = sources.some(ref => ref.list !== name && blockSource(ref));
-    const sharedMute = sources.some(ref => ref.list !== name && !blockSource(ref));
+    const otherMutes = sources.filter(ref => ref.list !== name && !blockSource(ref));
+    const sharedMute = otherMutes.length > 0;
     const lists = [...new Set(evidence.map(ref => ref.list).filter(Boolean))];
     const entry = state.entries[did];
     const managed = entry?.provenance?.evidence?.some(ref => ref.list === name && blockSource(ref));
     const excluded = did === policy.accountDid || policy.allow.includes(did);
     let release = false;
-    if (managed && !sharedBlock && !excluded) {
+    if (managed && !sharedBlock && !uncertainBlock && !excluded) {
       const [row] = reconcile(pds, state, snapshot, new Map(), false, did);
       if (row?.action === 'delete') {
         plan.push(row);
@@ -103,10 +109,12 @@ export async function inspectList(policy, name, submissions, pds, state, page) {
       }
     }
     const mute = state.mutes?.[did];
-    if (!sharedMute && !excluded && mute?.kind === 'owned' && muteOwnedByList(mute, name)) {
-      muteTargets.set(did, mute);
+    const managesMute = mute?.kind === 'owned' && muteOwnedByList(mute, name);
+    if (!uncertainMute && !excluded && managesMute) {
+      muteTargets.set(did, { ...mute, otherMutes });
     }
-    members.push({ did, lists, evidence, shared: sharedBlock || sharedMute, excluded, release, ...(mute && { mute }),
+    const deferred = (managed && !sharedBlock && uncertainBlock) || (managesMute && uncertainMute);
+    members.push({ did, lists, evidence, ...(deferred && { deferred }), shared: sharedBlock || sharedMute, excluded, release, ...(mute && { mute }),
       status: state.entries[did]?.kind ?? (snapshot.subjects.has(did) ? 'external' : 'unblocked') });
   }
   const byDid = new Map(members.map(item => [item.did, item]));
@@ -120,13 +128,16 @@ export async function inspectList(policy, name, submissions, pds, state, page) {
   const revision = revisionOf(JSON.stringify(plan.map(({ did, moderation, before, after }) => moderation
     ? [did, moderation, before, after, state.mutes[did].provenance.run]
     : [did, state.entries[did].key, state.entries[did].cid])));
-  const report = { name, members, revision, releasable: plan.length };
-  if (page !== undefined) {
-    report.range = pageRange(members.length, page);
-    members.sort((a, b) => a.did < b.did ? -1 : a.did > b.did ? 1 : 0);
-    report.members = members.slice(report.range.start, report.range.end);
-  }
+  const report = { name, members, revision, releasable: plan.length, ...(unavailable.length && { unavailable }) };
+  if (page !== undefined) membershipPage(report, page);
   return { snapshot, plan, report };
+}
+
+export function membershipPage(report, page) {
+  report.range = pageRange(report.members.length, page);
+  report.members.sort((a, b) => a.did < b.did ? -1 : a.did > b.did ? 1 : 0);
+  report.members = report.members.slice(report.range.start, report.range.end);
+  return report;
 }
 
 // Keep the approved action only if the surviving evidence still calls for it.

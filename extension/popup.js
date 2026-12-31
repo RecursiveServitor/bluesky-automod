@@ -199,7 +199,7 @@ function save(label, action, data) {
     const input = data();
     const destination = input.list ? ' in “' + input.list + '”' : '';
     const description = action === 'watch' ? 'Create “' + input.name + '”' + destination +
-      ' for likes on ' + context.actor + ' / ' + input.key :
+      (input.snapshotId ? ' from the previewed likers only' : ' for current and future likes') + ' on ' + context.actor + ' / ' + input.key :
       action === 'allow' ? 'Allowlist ' + input.actor : 'Include ' + input.actor + destination;
     const warning = status.pending ? ' Pending batches keep their approvals and skip withdrawn matches.' : '';
     ask(description + '?' + (input.moderation ? ' Action: ' + actionLabel(input.moderation) + '.' : '') + ' This updates active rules.' + warning, 'Save and activate', async () => {
@@ -315,6 +315,11 @@ async function post() {
   panel.append(node('h1', 'Post likes'), node('small', context.actor + ' · ' + context.key));
   if (status.scope !== 'manage') return panel.append(node('p', 'Pair with moderation access to manage likers.'));
   const choice = chooseAction();
+  const inherit = new Option('Use list default', '');
+  choice.add(inherit, 0);
+  choice.value = '';
+  let destination = '', ruleName = 'Likes on ' + context.key, mode = 'mirror', defaults = {};
+  const effective = () => choice.value || (destination ? defaults[destination] : 'block');
   choice.onchange = () => task(() => preview());
   panel.append(previewButtons());
   if (['1', 'list'].includes(previewOnOpen)) {
@@ -328,8 +333,8 @@ async function post() {
       button('Add likers to list', () => preview(true)));
   }
 
-  async function preview(focusList = false) {
-    const moderation = choice.value;
+  async function preview(focusList = false, retried = false) {
+    const moderation = effective();
     const blocking = moderation === 'block';
     const control = choice.parentElement;
     choice.disabled = true;
@@ -338,7 +343,16 @@ async function post() {
     let report;
     try {
       report = await command('preview', { actor: context.actor, key: context.key, moderation });
-      if ((report.moderation ?? 'block') !== moderation) throw new Error('Dashboard does not support this action.');
+      if ((report.moderation ?? 'block') !== moderation || !report.defaults) throw new Error('Update the dashboard to use this extension.');
+      defaults = report.defaults;
+      if (destination && !report.lists.includes(destination)) {
+        destination = '';
+        throw new Error('The selected list has been removed. Preview again to choose a list.');
+      }
+      if (effective() !== moderation) {
+        if (retried) throw new Error('List settings changed. Preview this post again.');
+        return preview(focusList, true);
+      }
     } catch (error) {
       if (control.isConnected) panel.append(retry);
       throw error;
@@ -372,20 +386,44 @@ async function post() {
           notice('Queued. Follow progress in Moderation history.');
         }), true)));
     }
-    panel.append(node('h2', 'Recurring rule'), node('small', 'Matches current and future likers.'));
-    const label = node('label', 'Recurring rule name');
+    panel.append(node('h2', 'Save as a rule'));
+    const timing = node('label', 'Membership');
+    const frequency = node('select');
+    frequency.add(new Option('Mirror · Current and future likers', 'mirror'));
+    if (report.snapshotId || mode === 'snapshot') frequency.add(new Option('Snapshot · Previewed likers only', 'snapshot'));
+    frequency.value = mode;
+    timing.append(frequency);
+    panel.append(timing);
+    const label = node('label');
     const input = node('input');
-    input.value = 'Likes on ' + context.key;
-    label.append(input);
+    input.value = ruleName;
+    input.oninput = () => { ruleName = input.value; };
     panel.append(label);
     const select = report.lists?.length ? privateList(report.lists, true) : null;
-    const saveRule = save('Create recurring rule', 'watch', () => ({
-      actor: report.subject, key: context.key, moderation, name: input.value.trim(),
-      ...(select?.value && { list: select.value }),
+    const hint = node('small');
+    const saveRule = save('', 'watch', () => ({
+      actor: report.subject, key: context.key, moderation, name: ruleName.trim(),
+      inherit: !choice.value, ...(mode === 'snapshot' && { snapshotId: report.snapshotId }),
+      ...(destination && { list: destination }),
     }));
-    panel.append(saveRule);
+    function update() {
+      const source = destination ? actionLabel(defaults[destination]) : actionLabel('block');
+      inherit.textContent = (destination ? 'Use list default · ' : 'Default · ') + source;
+      label.replaceChildren(mode === 'snapshot' ? 'Snapshot rule name' : 'Recurring rule name', input);
+      saveRule.hidden = mode === 'snapshot' && !report.snapshotId;
+      hint.textContent = saveRule.hidden ? 'No likers to save in this snapshot.' : report.disabled.includes(destination) ? 'This list is disabled. Saved rules will wait until it is enabled.' : '';
+      saveRule.textContent = destination ? 'Add likers to list' : mode === 'snapshot' ? 'Create snapshot rule' : 'Create recurring rule';
+    }
+    frequency.onchange = () => { mode = frequency.value; update(); };
+    panel.append(hint, saveRule);
+    update();
     if (select) {
-      select.onchange = () => { saveRule.textContent = select.value ? 'Add likers to list' : 'Create recurring rule'; };
+      select.value = destination;
+      select.onchange = () => {
+        destination = select.value;
+        if (effective() !== moderation) task(() => preview(true));
+        else update();
+      };
       if (focusList) select.focus();
     } else if (focusList) {
       const createList = button('Create a private list in the dashboard', () => dashboard('rules'));

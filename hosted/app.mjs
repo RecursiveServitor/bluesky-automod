@@ -1,7 +1,7 @@
 import { actions } from '../actions.mjs';
 import { accountEvents } from './events.mjs';
 import { api, bodyOf, RequestError, responseHeaders, send, serveAsset } from '../dashboard/http.mjs';
-import { runCommand, runStatus } from '../commands.mjs';
+import { runCommand, runStatus, validPruneArgs } from '../commands.mjs';
 import { didPattern, Pds, resolveAccount } from '../pds.mjs';
 import { fileRuleActions, idPattern, validRuleArgs } from '../review.mjs';
 import { SubmissionError } from '../submission.mjs';
@@ -48,13 +48,14 @@ function validRemoteArgs(args, draft) {
     return optionalList && ['status', 'rotate', 'revoke'].includes(argument);
   }
   if (command === 'submit') return optionalList && argument === '-' && !!draft;
+  if (command === 'prune') return validPruneArgs(args);
   if (command === 'lists') return validListArgs(args);
   if (command === 'imports') return validImportArgs(args);
   if (command === 'rules') {
     return validRuleArgs(args) && (!fileRuleActions.includes(argument) ||
       (input === '-' && draft && typeof draft === 'object' && !Array.isArray(draft)));
   }
-  if (command === 'undo') return args.length === 2 && idPattern.test(argument);
+  if (command === 'undo' || command === 'stop') return args.length === 2 && idPattern.test(argument);
   if (command === 'profiles') return args.length >= 2 && args.length <= 26 &&
     args.slice(1).every(did => did.length <= 2048 && didPattern.test(did));
   if (command === 'history') return validHistoryArgs(args);
@@ -69,7 +70,8 @@ function isReadOnly([command, action]) {
   switch (command) {
     case 'history': case 'connection': case 'profiles': case 'plan': case 'progress':
       return true;
-    case 'rules': return ['show', 'active', 'status'].includes(action);
+    case 'prune': return action === 'preview';
+    case 'rules': return ['show', 'active', 'status', 'snapshot'].includes(action);
     case 'lists': return !action || ['why', 'inspect'].includes(action);
     case 'imports': return !action || ['discover', 'verify', 'coverage', 'inspect', 'exceptions'].includes(action);
     case 'submission-token': return action === 'status';
@@ -88,6 +90,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
   const workers = new Map();
   const nextCheck = new Map();
   let activeChecks = 0;
+  let activeRecoveries = 0;
   let latestTick = 0;
   const maxChecks = 4;
   let startingLogins = 0;
@@ -151,7 +154,10 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
   async function stopWorker(did) {
     const worker = workers.get(did);
     if (!worker) return;
-    worker.controller.abort(new Error('Automatic work stopped by operator.'));
+    const reason = new Error(worker.command === 'apply' ? 'Run stopped by operator.' : 'Automatic work stopped by operator.');
+    const activity = running.get(did);
+    if (activity && worker.command === 'apply') activity.stopped ??= reason;
+    worker.controller.abort(reason);
     await worker.done;
   }
 
@@ -171,6 +177,14 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
   }
 
   async function operate(did, args, draft, { signal, submissionRule, started, allowedActions } = {}) {
+    if (args[0] === 'stop') {
+      requireInvite(did);
+      if (workers.get(did)?.command !== 'apply' || running.get(did)?.run?.id !== args[1]) {
+        throw new RequestError(409, 'This run is no longer active.');
+      }
+      await stopWorker(did);
+      return [status(did)];
+    }
     const editsApproval = args[0] === 'undo' || (args[0] === 'rules' && ['discard', 'activate'].includes(args[1]));
     if (['pause', 'disconnect'].includes(args[0]) || (editsApproval && workers.get(did)?.command === 'recover')) {
       await stopWorker(did);
@@ -237,10 +251,16 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
   // Acknowledge only after the run is durably started. Subsequent failures
   // are reported through lastRun, even if the initiating browser goes away.
   function startApply(did) {
+    if (running.has(did) || workers.has(did)) throw new RequestError(409, 'Another command is running for this account. Try again shortly.');
     const started = Promise.withResolvers();
-    const done = operate(did, ['apply'], undefined, { started: started.resolve })
+    const controller = new AbortController();
+    const done = operate(did, ['apply'], undefined, { started: started.resolve, signal: controller.signal })
       .catch(started.reject)
-      .finally(() => background.delete(done));
+      .finally(() => {
+        background.delete(done);
+        workers.delete(did);
+      });
+    workers.set(did, { controller, done, command: 'apply' });
     background.add(done);
     return started.promise;
   }
@@ -484,11 +504,23 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
     closeEvents: events.close,
     async drain() { await Promise.all(background); },
     async recover() {
-      await Promise.all(store.accounts.dueAccounts().map(async did => {
-        if (running.has(did) || !store.admitted(did)) return;
-        if (!await oauth.hasGrant(did) || running.has(did)) return;
-        await startWorker(did, 'recover');
-      }));
+      const due = store.accounts.dueAccounts();
+      let cursor = 0;
+      // Passes may overlap when a large job outlives the recovery timer.
+      async function recoverNext() {
+        while (cursor < due.length && activeRecoveries < maxChecks) {
+          const did = due[cursor++];
+          if (running.has(did) || workers.has(did) || !store.admitted(did)) continue;
+          activeRecoveries++;
+          try {
+            if (!await oauth.hasGrant(did) || running.has(did) || workers.has(did)) continue;
+            await startWorker(did, 'recover');
+          } finally {
+            activeRecoveries--;
+          }
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(maxChecks, due.length) }, recoverNext));
     },
     async tick(interval = 0, scheduledAt = Date.now()) {
       latestTick = Math.max(latestTick, scheduledAt);

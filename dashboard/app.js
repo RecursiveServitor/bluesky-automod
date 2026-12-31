@@ -181,11 +181,12 @@ function renderLists(lists, open) {
     const controls = element('div', undefined, 'button-row');
     if (baseline?.lists?.some(saved => saved.name === list.name)) {
       controls.append(button('Inspect saved members', () => inspectMembers(list.name)));
+      controls.append(button('Rename list', () => renameList(list.name), 'policy'));
     }
     controls.append(button('Remove list', () => {
       const assigned = [...ruleList.querySelectorAll('.rule-list-name')].filter(select => select.value === list.name);
       if (!confirm('Remove “' + list.name + '” and its ' + assigned.length +
-          ' assigned rules? Saving will also remove its daemon members and token. Existing blocks and mutes stay in place.')) return;
+          ' assigned rules? Saving will also remove its imported members, saved exceptions, daemon members and token. Existing blocks and mutes stay in place.')) return;
       for (const select of assigned) select.closest('.rule-card').remove();
       renderLists(editedLists().filter(row => row.name !== list.name));
       markDirty();
@@ -206,8 +207,34 @@ function renderLists(lists, open) {
   filterRules();
 }
 
-function inspectMembers(name, focus = true, page = 1) {
-  return readPanel($('members'), () => api('lists/inspect', { name, page }), (data, current) => {
+function renameList(name) {
+  const to = prompt('New name for “' + name + '”', name)?.trim();
+  if (!to || to === name) return;
+  if (editedLists().some(list => list.name === to)) return report('rename', 'rules', 'Choose an unused list name.', true);
+  report('rename');
+  command('policy', async notify => {
+    const saved = await api('lists/rename', { name, to, revision: baseline.revision });
+    // Preserve unsaved fields, even those edited while the request was in flight.
+    const local = editedRules();
+    for (const list of local.lists) {
+      if (list.name === name) list.name = to;
+      list.includes = list.includes.map(item => item === name ? to : item);
+    }
+    for (const rule of local.rules) if (rule.list === name) rule.list = to;
+    const expanded = openRules();
+    baseline = { revision: saved.revision, lists: saved.lists, allow: saved.allow, rules: saved.rules };
+    loadRules(local, { restoring: true, expanded });
+    updateTokenLists(saved.lists);
+    for (const card of $('list-cards').children) if (card.dataset.name === to) card.open = true;
+    $('import-review').hidden = true;
+    importReview = undefined;
+    notify('Renamed “' + name + '” to “' + to + '”.');
+    await refreshHistory();
+  });
+}
+
+function inspectMembers(name, focus = true, page = 1, snapshotId) {
+  return readPanel($('members'), () => api('lists/inspect', { name, page, snapshotId }), (data, current) => {
     inspected = data;
     renderMembers(name, data);
     if (focus && view === 'rules' && current()) $('members').focus();
@@ -215,12 +242,18 @@ function inspectMembers(name, focus = true, page = 1) {
   }, $('rules-view'));
 }
 
+function partialWarning(report) {
+  if (!report.unavailable?.length) return '';
+  const rules = new Set(report.unavailable.map(item => item.rule));
+  return ' Partial results. Could not check ' + [...rules].join(', ') + '. Uncertain releases are deferred.';
+}
+
 function renderMembers(name, report) {
   $('member-title').textContent = name + ' · Saved membership';
   $('member-summary').textContent = report.range.total + ' members · ' + report.releasable +
-    ' eligible for release across all pages. Shared actions stay in place.';
+    ' eligible for release across all pages. Shared actions stay in place.' + partialWarning(report);
   showPager($('member-pages'), report.range, async page => {
-    await inspectMembers(name, false, page);
+    await inspectMembers(name, false, page, report.snapshotId);
     if (inspected?.name === name) $('member-pages').focus();
   });
   $('member-rows').replaceChildren(...report.members.map(member => {
@@ -259,7 +292,7 @@ function renderMembers(name, report) {
     if (member.releaseMute) changes.push(member.remainingMute
       ? 'Narrow to ' + actionName(member.remainingMute).toLowerCase() : 'Remove mute');
     row.append(who, why, element('td', member.excluded ? 'Excluded' :
-      changes.join(' · ') || (member.shared ? 'Shared' : 'No change')));
+      changes.join(' · ') || (member.deferred ? 'Deferred' : member.shared ? 'Shared' : 'No change')));
     return row;
   }));
   $('members').hidden = false;
@@ -312,6 +345,7 @@ function updateListBadge(card) {
 }
 
 function updateRuleSummary(card) {
+  card.querySelector('.snapshot-rule').hidden = !card.querySelector('.posts').value.trim();
   updateListBadge(card);
   const count = (selector, label) => {
     const n = lines(card.querySelector(selector).value).length;
@@ -391,6 +425,24 @@ function addRule(rule = {}, { open = true, postFirst = !!rule.likesOf?.length } 
   card.querySelector('.subjects').value = (rule.subjects ?? []).join('\n');
   card.querySelector('.posts').value = (rule.likesOf ?? []).join('\n');
   if (postFirst) card.querySelector('.rule-fields').prepend(card.querySelector('.posts').parentElement);
+  bind(card.querySelector('.snapshot-rule'), 'snapshot').onclick = () => {
+    const policy = validatedRules(card);
+    if (!policy) return;
+    const version = editorVersion;
+    command('snapshot', async notify => {
+      const saved = await api('rules/snapshot', { rule: policy.rules[0].name, policy });
+      if (version !== editorVersion || !card.isConnected) throw new Error('The editor changed. Take a new snapshot.');
+      const subjects = saved.rules[0].subjects;
+      if (!confirm('Replace the post links with a fixed set of ' + subjects.length +
+          ' accounts, including any accounts already entered? Future likes will be ignored.')) return;
+      card.querySelector('.subjects').value = subjects.join('\n');
+      card.querySelector('.posts').value = '';
+      updateRuleSummary(card);
+      markDirty();
+      filterRules();
+      notify('Snapshot added to the editor. Preview or save to continue.');
+    });
+  };
   bind(card.querySelector('.preview-rule'), 'preview').onclick = () => previewRules(card);
   card.querySelector('.remove-rule').addEventListener('click', () => {
     card.remove();
@@ -635,6 +687,9 @@ function showProgress({ paused, lastRun }) {
   $('pause').ariaLabel = $('pause').title = paused ? 'Resume automation' : 'Pause automation';
   $('pause-icon').setAttribute('d', paused ? 'M6 4v16l13-8z' : 'M8 5v14M16 5v14');
   const running = lastRun?.status === 'running';
+  const manual = hosted && running && lastRun.background;
+  $('stop').hidden = !manual;
+  $('apply').hidden = !!manual;
   $('apply').disabled = writing('apply') || running;
   const bar = $('run-progress');
   const progress = lastRun?.progress;
@@ -654,20 +709,26 @@ function showProgress({ paused, lastRun }) {
       label = name + ' · Checking accounts…';
     }
   } else if (lastRun) {
-    const result = { review: 'was deferred', partial: 'completed with unavailable posts' }[lastRun.status] ?? lastRun.status;
+    const result = { review: 'was deferred', partial: lastRun.unavailable?.length ? 'completed with unavailable posts' : 'completed with warnings' }[lastRun.status] ?? lastRun.status;
     label = name + ' ' + result;
     if (progress) {
       label += ' · ' + (progress.created - (progress.muted ?? 0)) + ' blocked';
       if (progress.muted) label += ' · ' + progress.muted + ' muted';
       if (progress.removed) label += ' · ' + progress.removed + ' removed';
+      if (progress.skipped) label += ' · ' + progress.skipped + ' skipped';
     }
     label += ' · ' + formatTime(lastRun.finishedAt ?? lastRun.startedAt);
   }
   if ($('last-run').textContent !== label) $('last-run').textContent = label;
   const sources = lastRun?.unavailable ?? [];
-  const message = lastRun?.error ?? (sources.length ? sources.map(source =>
-    source.rule + ' · ' + source.post + ' · ' + source.reason).join('\n') :
-    progress?.needsMuteGrant ? 'Mutes skipped. Enable muting in Settings.' : '');
+  const warnings = [
+    lastRun?.status !== 'stopped' && lastRun?.error,
+    ...sources.map(source => source.rule + ' · ' + source.post + ' · ' + source.reason),
+    ...(lastRun?.staleMirrors ?? []).map(item => item.list + ' · Refresh failed. Using the last saved membership. ' + item.error),
+    ...Object.entries(progress?.skipReasons ?? {}).map(([reason, count]) => count + ' skipped · ' + reason),
+    progress?.needsMuteGrant && !progress.skipReasons && 'Mutes skipped. Enable muting in Settings.',
+  ];
+  const message = warnings.filter(Boolean).join('\n');
   $('run-error').textContent = message;
   $('run-error').hidden = !message;
 }
@@ -790,6 +851,14 @@ function showHistory(data, before) {
   $('account-did').textContent = data.account;
   showProgress(data);
   showBatches(data.interruptedBatches);
+  const undos = data.pendingUndos ?? [];
+  $('pending-undos').hidden = !undos.length;
+  $('pending-undos').replaceChildren(element('h3', 'Unfinished undo'), ...undos.map(job => {
+    const row = element('div', undefined, 'button-row');
+    row.append(element('span', 'Run ' + job.runId.slice(0, 8) + ' · ' + (job.error ?? 'Undo interrupted')),
+      button('Retry undo', () => undo(job.runId), 'undo-' + job.runId));
+    return row;
+  }));
 
   $('history-filter').textContent = data.subject ? 'Showing tracked status and changes for ' + data.subject : '';
   $('history-clear').hidden = !data.subject;
@@ -845,6 +914,7 @@ function showHistory(data, before) {
         () => api('lists/why?did=' + encodeURIComponent(entry.did)), info => {
         current.replaceChildren(element('strong', info.excluded ? 'Excluded' : 'Current matches'),
           info.evidence.length ? ruleEvidence(info) : element('span', 'No current matches', 'detail'));
+        if (info.unavailable) current.append(element('span', partialWarning(info), 'detail'));
         for (const list of info.lists.filter(item => !item.enabled)) {
           current.append(element('span', list.name + ' · Disabled', 'detail'));
         }
@@ -976,6 +1046,7 @@ $('history-clear').addEventListener('click', () => {
 function closeResult() {
   invalidate($('result-view'));
   previewId = undefined;
+  delete $('apply-prune').dataset.revision;
   previewTrigger = undefined;
   $('activate').classList.replace('secondary', 'primary');
   $('result-view').hidden = true;
@@ -1045,6 +1116,7 @@ function outcomeSummary(rows) {
 
 function showPlan(title, rows, id, scope, current) {
   previewId = id;
+  $('apply-prune').hidden = true;
   if (id) {
     bind($('once'), 'batch-' + id);
     bind($('once-top'), 'batch-' + id);
@@ -1124,8 +1196,12 @@ function showTab(name) {
 function undo(id) {
   if (!confirm('Undo this entire run, including accounts outside the current view? Released accounts go on hold. Actions shared with other active lists stay in place.')) return;
   command('undo-' + id, async notify => {
-    const result = await api('undo', { id });
-    await refreshHistory();
+    let result;
+    try {
+      result = await api('undo', { id });
+    } finally {
+      await refreshHistory();
+    }
     const count = result.filter(row => row.applied === 'release').length;
     const skipped = result.filter(row => row.action === 'skipped').length;
     notify('Released ' + count + (count === 1 ? ' action.' : ' actions.') + (skipped ? ' Skipped ' + skipped + '.' : ''));
@@ -1484,16 +1560,38 @@ $('once').addEventListener('click', () => blockOnce(previewId));
 $('refresh-history').addEventListener('click', () => refreshHistory());
 $('preview-prune').addEventListener('click', () => {
   closeResult();
-  readPanel($('result-view'), () => api('plan', { prune: true }), (plan, current) => {
+  readPanel($('result-view'), () => api('prune/preview', {}), ({ revision, changes, unavailable }, current) => {
     previewTrigger = $('preview-prune');
-    const missing = plan.filter(row => row.action === 'source-unavailable');
-    const warning = missing.length ? ' Removals were deferred because these rule sources failed. ' +
-      missing.map(row => row.rule + ' · ' + row.post + ' · ' + row.reason).join(' · ') : '';
-    showPlan('Review additions and removals', plan.filter(row => ['create', 'delete'].includes(row.action)),
-      undefined, 'Review only. The CLI command apply --prune rechecks saved rules and can both add and remove actions.' + warning,
-      current);
+    const warning = unavailable.length ? ' Removals were deferred because these rule sources failed. ' +
+      unavailable.map(row => row.rule + ' · ' + row.post + ' · ' + row.reason).join(' · ') : '';
+    showPlan('Review additions and removals', changes, undefined,
+      'Applies across all pages. The saved rules and affected accounts will be checked again.' + warning, current);
+    const apply = $('apply-prune');
+    apply.hidden = !changes.length;
+    apply.onclick = () => {
+      if (!confirm('Apply all ' + changes.length + ' reviewed changes across all pages, including any public blocks and removals?')) return;
+      command('prune', async notify => {
+        let result;
+        try {
+          result = await api('prune/apply', { revision });
+        } finally {
+          if (apply.dataset.revision === revision) closeResult();
+          await refreshHistory();
+        }
+        notify('Applied ' + result.filter(row => row.applied).length + ' reviewed changes.');
+      });
+    };
+    apply.dataset.revision = revision;
   }, $('history-view'));
 });
+$('stop').onclick = () => {
+  const id = latestRun?.id;
+  if (!id) return;
+  command('stop', async () => {
+    await api('stop', { id });
+    await refreshHistory();
+  });
+};
 $('pause').addEventListener('click', () => command('pause', async () => {
   await api(history.paused ? 'unpause' : 'pause', {});
   await refreshHistory();
@@ -1767,7 +1865,7 @@ function showCoverage(row, result) {
         return line;
       }));
       showPager(pager, data.ranges[field], page => readPanel(section,
-        () => api('imports/coverage', { name: result.list, page }), ([next], current) => {
+        () => api('imports/coverage', { name: result.list, page, snapshotId: result.snapshotId }), ([next], current) => {
           show(next);
           if (current()) pager.focus();
           scheduleProfiles();

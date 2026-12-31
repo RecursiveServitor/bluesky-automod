@@ -58,7 +58,7 @@ export async function planMutes(pds, state, snapshot, wanted, { prune, release, 
       add('hold', { reason: 'Private mute settings unavailable for this account', muteUnavailable: true });
       continue;
     }
-    if (now.byList) { skip('Muted by a Bluesky list. Direct settings are hidden.'); continue; }
+    if (now.byList) { add('hold', { reason: 'Muted by a Bluesky list. Direct settings are hidden.', hiddenMute: true }); continue; }
     if (entry?.kind === 'pending') {
       skip(holdMute(state, did, entry, 'Unconfirmed mute change. Review the current setting before clearing the hold.'));
       continue;
@@ -74,10 +74,22 @@ export async function planMutes(pds, state, snapshot, wanted, { prune, release, 
         if (entry) add('retain');
         continue;
       }
-      const previous = releaseList ? retainedMute(entry, (_, refs) => {
+      let previous = releaseList ? retainedMute(entry, (_, refs) => {
         const kept = refs.filter(ref => ref.list !== releaseList);
         return kept.length || !refs.length ? kept : undefined;
       }) : undo ? entry.previous : independent;
+      // A newly matching list may have needed no write and therefore have
+      // no recorded contribution. Never take away a scope it still needs.
+      if (releaseList && request.otherMutes?.length) {
+        const protectedMask = masks[decision(request.otherMutes)] & now.mask;
+        const kept = previous?.mask ?? entry.baseline;
+        if ((protectedMask & kept) !== protectedMask) {
+          const mask = kept | protectedMask;
+          previous = { ...entry, mask, moderation: muteName(mask), previous,
+            rules: [...new Set(request.otherMutes.map(ref => ref.rule))],
+            provenance: { ...entry.provenance, evidence: request.otherMutes } };
+        }
+      }
       const after = previous?.mask ?? entry.baseline;
       if (after !== now.mask) {
         add('delete', { before: now.mask, after, previous, holdRemaining: !!releaseList,

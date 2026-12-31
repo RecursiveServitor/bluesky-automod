@@ -8,20 +8,22 @@ import { normalizePolicy, policyOf, revisionOf } from './policy.mjs';
 import { planMutes } from './moderation.mjs';
 import { execute, recordEvent, muteEvent } from './reconcile.mjs';
 import {
-  capture, editorRevision, idPattern, inspect, inspectList, narrowApprovedPlan, policyRevision, releasePlan,
+  capture, editorRevision, idPattern, inspect, inspectList, membershipPage, narrowApprovedPlan, policyRevision, releasePlan,
   remainingCandidates, retainApprovals, reviewedPlan, singleRuleDraft, undoPlan, validRuleArgs, withdrawApprovalEvidence,
 } from './review.mjs';
 import { readSubmission, SubmissionError, submissionReceipt, submittedPlan } from './submission.mjs';
 import { accountStore, openDatabase } from './state.mjs';
 import { migrateAccount } from './migration.mjs';
 import { due, scheduleRetry } from './batches.mjs';
-import { validListArgs, validListName } from './lists.mjs';
+import { renamePolicyList, validListArgs, validListName } from './lists.mjs';
 import { masks } from './actions.mjs';
 import { currentImportPlan, importedMemberships, runImports, syncMirrors, validImportArgs } from './imports.mjs';
 
 const usage = `Usage:
   ./automod [--config FILE] release-mute|keep-mute|resume-mute DID
   ./automod [--config FILE] plan [--prune]
+  ./automod [--config FILE] prune preview
+  ./automod [--config FILE] prune apply REVISION
   ./automod [--config FILE] apply [--prune]
   ./automod [--config FILE] tick|recover
   ./automod [--config FILE] pause|unpause
@@ -31,7 +33,8 @@ const usage = `Usage:
   ./automod [--config FILE] undo RUN_ID
   ./automod [--config FILE] submit FILE [LIST]
   ./automod [--config FILE] lists
-  ./automod [--config FILE] lists inspect LIST [PAGE]
+  ./automod [--config FILE] lists inspect LIST [PAGE [snapshot=ID]]
+  ./automod [--config FILE] lists rename LIST NEW_NAME [REVISION]
   ./automod [--config FILE] lists why DID
   ./automod [--config FILE] lists release LIST [REVISION]
   ./automod [--config FILE] lists remove LIST DID
@@ -43,12 +46,13 @@ const usage = `Usage:
   ./automod [--config FILE] imports exceptions LIST [PAGE]
   ./automod [--config FILE] imports skip|restore LIST DID
   ./automod [--config FILE] imports sync|verify [LIST]
-  ./automod [--config FILE] imports coverage PAGE [LIST]
+  ./automod [--config FILE] imports coverage PAGE [LIST [snapshot=ID]]
   ./automod [--config FILE] imports disconnect LIST
   ./automod [--config FILE] imports remove LIST DID
   ./automod [--config FILE] profiles DID [DID ...]
   ./automod [--config FILE] rules show|active|status
   ./automod [--config FILE] rules preview FILE [rule=NAME]
+  ./automod [--config FILE] rules snapshot FILE rule=NAME
   ./automod [--config FILE] rules activate FILE
   ./automod [--config FILE] rules once|queue|discard PREVIEW_ID
   ./automod serve [--config FILE] [--port PORT]
@@ -56,6 +60,7 @@ const usage = `Usage:
   ./automod remote invite|uninvite DID
   ./automod remote DID progress
   ./automod remote DID apply --background
+  ./automod remote DID stop RUN_ID
   ./automod remote DID extension list
   ./automod remote DID extension pair read|manage LABEL
   ./automod remote DID extension revoke DEVICE_ID
@@ -124,6 +129,7 @@ export async function runCommand(args, {
       if (mirrors.length) {
         const results = await syncMirrors(activeConfig(config, state), makePds(config), mirrors, state, save, undefined, true);
         for (const result of results) emit({ action: 'mirror', ...result });
+        context.staleMirrors = results.filter(result => result.error).map(({ list, error, syncedAt }) => ({ list, error, syncedAt }));
       }
       const revision = editorRevision(revisionOf(original), policyOf(activeConfig(config, state)));
       const jobs = recoverOnTick || positionals[0] === 'recover' ? accounts.interruptedPreviews(config.accountDid) : [];
@@ -151,18 +157,19 @@ function activeConfig(config, state) {
   return state.activePolicy ? readConfig({ ...config, lists: [], ...state.activePolicy }) : config;
 }
 
-async function runAccountCommand({ values, automatic, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, activity, submissionRule, allowedActions }) {
+async function runAccountCommand({ values, automatic, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, activity, submissionRule, allowedActions, staleMirrors }) {
   const [command, argument, input] = positionals;
   const did = config.accountDid;
   const page = command === 'history' && argument === 'page'
     ? Object.fromEntries(positionals.slice(2).map(arg => arg.split('='))) : undefined;
   if (page?.account) page.account = await resolveAccount(page.account);
   const revision = revisionOf(original);
-  const includePreviews = command === 'undo' || (command === 'lists' && argument === 'remove') ||
+  const includePreviews = command === 'undo' || (command === 'lists' && ['remove', 'rename'].includes(argument)) ||
     (command === 'submit' && !!input) ||
     (command === 'imports' && ['snapshot', 'mirror', 'sync', 'skip', 'remove'].includes(argument)) ||
     (command === 'rules' && ['queue', 'once', 'discard', 'activate'].includes(argument));
-  const includeEntries = command === 'rules' ? ['preview', 'once'].includes(argument) :
+  const cachedPage = (command === 'lists' && argument === 'inspect' || command === 'imports' && argument === 'coverage') && positionals[4];
+  const includeEntries = cachedPage ? false : command === 'rules' ? ['preview', 'once'].includes(argument) :
     command === 'imports' ? ['verify', 'coverage', 'preview', 'snapshot', 'mirror'].includes(argument) :
     !page && !['profiles', 'pause', 'unpause'].includes(command);
   const subject = ['history', 'keep', 'resume', 'release', 'keep-mute', 'release-mute', 'resume-mute'].includes(command) ? argument : undefined;
@@ -208,6 +215,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
         run.id = preview.runId;
         preview.plan = remaining(preview);
       } else {
+        delete preview.frozen;
         preview.runId = run.id;
         preview.startedAt = run.startedAt;
       }
@@ -237,7 +245,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
           const snapshot = await pds.snapshot();
           const plan = await reviewedPlan(preview, pds, state, snapshot);
           for (const row of plan) {
-            if (row.muteUnavailable) {
+            if (row.moderation && row.action === 'hold') {
               muteEvent(state, 'mute-skipped', row.did, { ...row,
                 provenance: { run: run.id, kind: run.kind, revision: run.revision, evidence: row.evidence } });
             }
@@ -277,6 +285,18 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       if (draft.lists === undefined && active.lists?.length) draft.lists = active.lists;
       if (draft.allow === undefined) draft.allow = active.allow;
     }
+    if (argument === 'snapshot') {
+      const name = positionals[3].slice(5).trim();
+      const policy = await normalizePolicy({ ...config, lists: [] }, draft);
+      const rule = policy.rules.find(item => item.name === name);
+      if (!rule?.likesOf.length) throw new Error('Choose a rule with at least one post.');
+      const members = await matches({ ...policy, rules: [rule], lists: policy.lists.map(list => ({ ...list, subjects: [] })) },
+        undefined, { includeDisabled: true });
+      rule.subjects = [...members.keys()];
+      rule.likesOf = [];
+      emit(policyOf(policy, editRevision));
+      return;
+    }
     const selected = argument === 'preview' && positionals[3]?.slice(5).trim();
     const updated = await normalizePolicy({ ...config, lists: [] },
       selected ? singleRuleDraft(draft, selected, active) : draft);
@@ -287,13 +307,21 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       // Reconciliation can also report unrelated ownership changes.
       const plan = selected ? report.plan.filter(row => row.evidence?.length) : report.plan;
       const candidates = plan.filter(row => row.action === 'create');
-      let previewId;
-      if (candidates.length) {
+      // Keep every observed liker for a fixed membership, even when some
+      // already have the requested action. Only creates can be queued.
+      const posts = selected && updated.rules[0].likesOf;
+      const frozen = posts?.length === 1 && !updated.rules[0].subjects.length
+        ? { post: posts[0], subjects: plan.filter(row => row.evidence?.some(ref => ref.post === posts[0])).map(row => row.did),
+          action: updated.rules[0].action ?? 'block' } : undefined;
+      let previewId, snapshotId;
+      if (candidates.length || frozen?.subjects.length) {
         const preview = capture(candidates, policyRevision(updated));
-        const identity = revisionOf(JSON.stringify([editRevision, preview.revision, candidates]));
-        previewId = accounts.rememberPreview(did, { ...preview, editRevision, identity });
+        const identity = revisionOf(JSON.stringify([editRevision, preview.revision, candidates, frozen]));
+        const id = accounts.rememberPreview(did, { ...preview, editRevision, identity, frozen });
+        if (candidates.length) previewId = id;
+        if (frozen) snapshotId = id;
       }
-      emit({ policy: policyOf(updated, editRevision), plan, previewId, ...(selected && { rule: selected }) });
+      emit({ policy: policyOf(updated, editRevision), plan, previewId, ...(snapshotId && { snapshotId }), ...(selected && { rule: selected }) });
     } else {
       await checkConfig();
       const policy = policyOf(updated);
@@ -316,13 +344,24 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       emit(lists.map(list => ({ ...list, rules: active.rules.filter(rule => rule.list === list.name).map(rule => rule.name) })));
       return;
     }
+    if (argument === 'rename') {
+      if (positionals[4] && positionals[4] !== editRevision) throw new Error('Rules have changed. Reload before renaming.');
+      await checkConfig();
+      const policy = renamePolicyList(state, activePolicy, input, positionals[3], editRevision,
+        updated => editorRevision(revision, updated));
+      await save();
+      emit(policy);
+      return;
+    }
     if (argument === 'why') {
-      const current = await matches(active, undefined, { submissions: submissions(), includeDisabled: true });
+      const unavailable = [];
+      const current = await matches(active, undefined, { submissions: submissions(), includeDisabled: true,
+        onUnavailable: source => unavailable.push(source) });
       const evidence = current.get(input) ?? [];
       const enabled = new Set(lists.filter(item => item.enabled).map(item => item.name));
       emit({ did: input, excluded: active.allow.includes(input) || input === did,
         status: state.entries[input]?.kind ?? 'untracked', mute: state.mutes[input], original: state.entries[input]?.provenance,
-        evidence, lists: [...new Set(evidence.map(ref => ref.list).filter(Boolean))].map(name => ({
+        ...(unavailable.length && { unavailable }), evidence, lists: [...new Set(evidence.map(ref => ref.list).filter(Boolean))].map(name => ({
           name, enabled: enabled.has(name),
         })) });
       return;
@@ -340,9 +379,20 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       emit({ removed });
       return;
     }
-    const { report, snapshot, plan } = await inspectList(active, input, submissions(), pds, state,
-      argument === 'inspect' ? detail : undefined);
-    if (argument === 'inspect') return emit(report);
+    if (cachedPage) {
+      const snapshotId = cachedPage.slice(9);
+      const report = accounts.inspection(did, 'members', snapshotId);
+      if (report.name !== input) throw new Error('Choose the inspected list.');
+      return emit({ ...membershipPage(report, detail), snapshotId });
+    }
+    const { report, snapshot, plan } = await inspectList(active, input, submissions(), pds, state);
+    if (argument === 'inspect') {
+      if (detail) {
+        if (report.members.length > 25) report.snapshotId = accounts.rememberInspection(did, 'members', report);
+        membershipPage(report, detail);
+      }
+      return emit(report);
+    }
     if (detail && report.revision !== detail) throw new Error('The moderation settings have changed. Inspect the list again.');
     await applyPlan(pds, state, snapshot, plan, save, emit);
     return;
@@ -440,6 +490,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     }
     emit({
       ...runStatus(state, activity),
+      ...(state.pendingUndos?.length && { pendingUndos: state.pendingUndos }),
       ...result,
     });
     return;
@@ -511,40 +562,97 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
   if (command === 'undo') {
     const pending = Object.values(state.previews).find(preview => preview.runId === argument);
     const events = accounts.runHistory(did, argument);
-    if (pending) {
+    if (!events.some(event => ['blocked', 'muted'].includes(event.action)) &&
+        !Object.values(state.entries).some(entry => entry.provenance?.run === argument)) {
+      if (!pending && state.pendingUndos?.some(job => job.runId === argument)) {
+        // The last release may have committed just before process exit.
+        state.pendingUndos = state.pendingUndos.filter(job => job.runId !== argument);
+        await save();
+        emit({ completed: argument });
+        return;
+      }
+      if (!pending) throw new Error('This run has no recorded block creates.');
       delete state.previews[pending.id];
       await save();
       emit({ discarded: pending.id });
-      if (!events.some(event => ['blocked', 'muted'].includes(event.action)) &&
-          !Object.values(state.entries).some(entry => entry.provenance?.run === argument)) return;
+      return;
     }
-    const coverage = active.lists?.length ? await matches(active, undefined, { submissions: submissions() }) : new Map();
-    const snapshot = await pds.snapshot();
-    const muteTargets = new Map(), skipped = [];
-    for (const event of events.filter(item => item.action === 'muted')) {
-      const entry = state.mutes[event.did];
-      if (entry?.kind === 'owned' && entry.provenance?.run === argument) muteTargets.set(event.did, entry);
-      else skipped.push({ action: 'skipped', did: event.did, reason: 'This run no longer owns the mute' });
-    }
-    const muteRows = await planMutes(pds, state, snapshot, muteTargets, { release: true, undo: true });
-    const blocks = events.some(item => item.action === 'blocked') ||
-      Object.values(state.entries).some(entry => entry.kind === 'creating' && entry.provenance?.run === argument);
-    const blockRows = blocks || (!muteTargets.size && !skipped.length) ? undoPlan(argument, pds, state, snapshot, events) : [];
-    const plan = [...blockRows, ...muteRows, ...skipped].map(row => {
-      if (row.action !== 'delete') return row;
-      const changed = row.moderation ? row.before & ~row.after : 0;
-      const touchesAction = ref => row.moderation ? !!(masks[ref.moderation] & changed) :
-        (ref.moderation ?? 'block') === 'block';
-      const current = new Set(coverage.get(row.did)?.filter(touchesAction).map(ref => ref.list));
-      const original = ((row.moderation ? state.mutes : state.entries)[row.did].provenance?.evidence ?? [])
-        .filter(touchesAction);
-      const named = original.some(ref => ref.list);
-      if (current.size > 1 || [...current].some(list => list ? !original.some(ref => ref.list === list) : named)) {
-        return { action: 'skipped', did: row.did, reason: 'Another active source still requires this action' };
+    // Cancel forward work and record the reverse operation in a single transaction.
+    // A restart must never cause a requested undo to create more blocks.
+    if (pending) delete state.previews[pending.id];
+    const undo = { runId: argument, startedAt: new Date().toISOString() };
+    state.pendingUndos = [...(state.pendingUndos ?? []).filter(job => job.runId !== argument), undo];
+    await save();
+    if (pending) emit({ discarded: pending.id });
+    try {
+      const unavailable = [];
+      const coverage = active.lists?.length ? await matches(active, undefined, { submissions: submissions(),
+        onUnavailable: source => unavailable.push(source) }) : new Map();
+      const snapshot = await pds.snapshot();
+      const muteTargets = new Map(), skipped = [];
+      for (const event of events.filter(item => item.action === 'muted')) {
+        const entry = state.mutes[event.did];
+        if (entry?.kind === 'owned' && entry.provenance?.run === argument) muteTargets.set(event.did, entry);
+        else skipped.push({ action: 'skipped', did: event.did, reason: 'This run no longer owns the mute' });
       }
-      return row;
+      const muteRows = await planMutes(pds, state, snapshot, muteTargets, { release: true, undo: true });
+      const blocks = events.some(item => item.action === 'blocked') ||
+        Object.values(state.entries).some(entry => entry.kind === 'creating' && entry.provenance?.run === argument);
+      const blockRows = blocks || (!muteTargets.size && !skipped.length) ? undoPlan(argument, pds, state, snapshot, events) : [];
+      const deferred = new Set();
+      const plan = [...blockRows, ...muteRows, ...skipped].map(row => {
+        if (row.action !== 'delete') return row;
+        const changed = row.moderation ? row.before & ~row.after : 0;
+        const touchesAction = ref => row.moderation ? !!(masks[ref.moderation] & changed) :
+          (ref.moderation ?? 'block') === 'block';
+        const uncertain = unavailable.filter(touchesAction);
+        if (uncertain.length) {
+          for (const source of uncertain) deferred.add(source.rule);
+          return { action: 'skipped', did: row.did, reason: 'Source unavailable. Retry Undo.' };
+        }
+        const current = new Set(coverage.get(row.did)?.filter(touchesAction).map(ref => ref.list));
+        const original = ((row.moderation ? state.mutes : state.entries)[row.did].provenance?.evidence ?? [])
+          .filter(touchesAction);
+        const named = original.some(ref => ref.list);
+        if (current.size > 1 || [...current].some(list => list ? !original.some(ref => ref.list === list) : named)) {
+          return { action: 'skipped', did: row.did, reason: 'Another active source still requires this action' };
+        }
+        return row;
+      });
+      await applyPlan(pds, state, snapshot, plan, save, emit);
+      if (muteRows.some(row => row.hiddenMute || row.muteUnavailable)) {
+        throw new Error('Undo incomplete. Retry when direct mute settings are available.');
+      }
+      if (deferred.size) throw new Error('Undo incomplete. Retry when these rules are available: ' + [...deferred].join(', '));
+      state.pendingUndos = state.pendingUndos.filter(job => job !== undo);
+      if (!state.pendingUndos.length) delete state.pendingUndos;
+    } catch (error) {
+      undo.error = error.message;
+      throw error;
+    } finally {
+      await save();
+    }
+    return;
+  }
+
+  if (command === 'prune') {
+    // Bind approval to the exact before/after changes, including the owned
+    // record identities. A subsequent apply always recomputes from live data.
+    const { snapshot, plan, unavailable } = await inspect(active, pds, state, {
+      prune: true, submissions: submissions(), allowPartial: true,
     });
-    await applyPlan(pds, state, snapshot, plan, save, emit);
+    const changes = plan.filter(row => row.action === 'create' || row.action === 'delete');
+    const identity = changes.map(row => [row, row.moderation
+      ? state.mutes[row.did]?.provenance?.run
+      : [state.entries[row.did]?.key, state.entries[row.did]?.cid]]);
+    const review = revisionOf(JSON.stringify([did, editRevision, identity, unavailable]));
+    if (argument === 'preview') return emit({ revision: review, changes, unavailable });
+    if (review !== input) throw new Error('The proposed changes have changed. Review additions and removals again.');
+    await checkConfig();
+    const run = startRun('apply', activeRevision);
+    if (unavailable.length) run.unavailable = unavailable;
+    await runWithStatus(state, run, save, activity, () =>
+      applyPlan(pds, state, snapshot, plan, save, emit, { run, signal, activity }));
     return;
   }
 
@@ -558,6 +666,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
   }
 
   const run = startRun(command, activeRevision);
+  if (staleMirrors?.length) run.staleMirrors = staleMirrors;
   await runWithStatus(state, run, save, activity, async () => {
     signal?.throwIfAborted();
     const { snapshot, plan, unavailable } = await inspect(active, pds, state, {
@@ -602,6 +711,7 @@ function startRun(kind, revision) {
 }
 
 async function runWithStatus(state, run, save, activity, work) {
+  if (activity?.started && run.kind === 'apply') run.background = true;
   state.lastRun = run;
   await save();
   if (activity) {
@@ -611,10 +721,10 @@ async function runWithStatus(state, run, save, activity, work) {
   }
   try {
     await work();
-    run.status = run.unavailable?.length ? 'partial' : 'complete';
+    run.status = run.unavailable?.length || run.staleMirrors?.length || run.progress?.skipped ? 'partial' : 'complete';
   } catch (error) {
-    run.status = 'failed';
-    run.error = error.message;
+    run.status = activity?.stopped && error === activity.stopped ? 'stopped' : 'failed';
+    if (run.status !== 'stopped') run.error = error.message;
     throw error;
   } finally {
     run.finishedAt = new Date().toISOString();
@@ -626,10 +736,16 @@ async function runWithStatus(state, run, save, activity, work) {
   }
 }
 
+export function validPruneArgs(args) {
+  return args[0] === 'prune' && ((args.length === 2 && args[1] === 'preview') ||
+    (args.length === 3 && args[1] === 'apply' && typeof args[2] === 'string' && /^[a-f0-9]{64}$/.test(args[2])));
+}
+
 function validInvocation(args, prune) {
   const [command, argument] = args;
   const count = args.length;
   if (prune && !['plan', 'apply'].includes(command)) return false;
+  if (command === 'prune') return validPruneArgs(args);
   if (command === 'rules') return validRuleArgs(args);
   if (command === 'undo') return count === 2 && idPattern.test(argument);
   if (command === 'submit') return count === 2 || (count === 3 && validListName(args[2]));
@@ -641,12 +757,23 @@ function validInvocation(args, prune) {
   return ['plan', 'apply', 'tick', 'recover', 'pause', 'unpause'].includes(command) && count === 1;
 }
 
+function countSkip(progress, reason) {
+  progress.skipped = (progress.skipped ?? 0) + 1;
+  const counts = progress.skipReasons ??= {};
+  counts[reason] = (counts[reason] ?? 0) + 1;
+}
+
 async function applyPlan(pds, state, snapshot, plan, save, emit, { run, signal, activity } = {}) {
   if (run) {
     const total = plan.reduce((n, row) => n + Number(row.action === 'create' || row.action === 'delete'), 0);
     run.progress = { total, created: 0, removed: 0, includesRemovals: plan.some(row => row.action === 'delete') };
     if (plan.some(row => row.moderation)) run.progress.muted = 0;
     if (plan.some(row => row.needsMuteGrant)) run.progress.needsMuteGrant = true;
+    for (const row of plan) {
+      if (row.action === 'hold' && (row.muteUnavailable || row.needsMuteGrant || row.hiddenMute || run.kind === 'once')) {
+        countSkip(run.progress, row.reason);
+      }
+    }
   }
   for (const item of plan) emit(item);
   await save();
@@ -656,6 +783,7 @@ async function applyPlan(pds, state, snapshot, plan, save, emit, { run, signal, 
     await pds.login(process.env.BSKY_AUTOMOD_APP_PASSWORD);
     // execute emits only after the remote operation and its SQLite checkpoint.
     await execute(pds, state, snapshot, plan, save, event => {
+      if (run && event.action === 'hold') countSkip(run.progress, event.reason);
       if (run && event.applied) {
         run.progress[event.applied === 'create' ? 'created' : 'removed']++;
         if (event.moderation && event.applied === 'create') run.progress.muted = (run.progress.muted ?? 0) + 1;

@@ -82,9 +82,23 @@ export async function extensionRequest({ store, operate, findAccount, token, bod
       }
       const post = 'at://' + actor + '/app.bsky.feed.post/' + key;
       const fallback = policy.lists?.find(item => item.name === list)?.action ?? 'block';
-      if (policy.rules.some(rule => rule.likesOf?.includes(post) && rule.list === list &&
-          (rule.action ?? fallback) === (moderation ?? fallback))) return { changed: false };
-      policy.rules.push({ name: body.name, likesOf: [post], ...selection(moderation), ...(list && { list }) });
+      if (body.inherit !== undefined && typeof body.inherit !== 'boolean') invalid();
+      if (body.inherit && moderation !== fallback) throw new RequestError(409, 'List action changed. Preview this post again.');
+      const rule = { name: body.name, ...selection(body.inherit ? undefined : moderation), ...(list && { list }) };
+      if (body.snapshotId !== undefined) {
+        if (typeof body.snapshotId !== 'string' || !idPattern.test(body.snapshotId) || !store.ownsPreview(id, body.snapshotId)) invalid();
+        const saved = store.accounts.preview(did, body.snapshotId);
+        if (!saved?.frozen || saved.runId || saved.editRevision !== policy.revision ||
+            saved.frozen.post !== post || saved.frozen.action !== (moderation ?? fallback)) {
+          throw new RequestError(409, 'Preview this post again.');
+        }
+        rule.subjects = saved.frozen.subjects;
+      } else {
+        if (policy.rules.some(item => item.likesOf?.includes(post) && item.list === list &&
+            (item.action ?? fallback) === (moderation ?? fallback))) return { changed: false };
+        rule.likesOf = [post];
+      }
+      policy.rules.push(rule);
     } else {
       const members = action === 'allow' ? policy.allow :
         policy.lists?.find(list => list.name === body.list)?.subjects;
@@ -104,13 +118,16 @@ export async function extensionRequest({ store, operate, findAccount, token, bod
     const subject = await resolveSubject();
     const post = 'at://' + subject + '/app.bsky.feed.post/' + key;
     const [policy] = await run(['rules', 'show']);
-    const [report] = await run(['rules', 'preview', '-'], { revision: policy.revision,
+    const [report] = await run(['rules', 'preview', '-', 'rule=Likes on ' + key], { revision: policy.revision,
       allow: policy.allow, lists: [], rules: [{ name: 'Likes on ' + key, likesOf: [post], ...selection(moderation) }] });
     const matches = report.plan.filter(row => row.evidence?.some(item => item.post === post));
     const creates = matches.filter(row => row.action === 'create');
-    if (report.previewId) store.extensionPreview(id, report.previewId);
+    const preview = report.snapshotId ?? report.previewId;
+    if (preview) store.extensionPreview(id, preview);
     return { subject, ...(moderation && { moderation }), previewId: report.previewId, total: matches.length, creates: creates.length,
-      lists: (policy.lists ?? []).map(list => list.name), ...candidatePage(creates, 1) };
+      lists: (policy.lists ?? []).map(list => list.name), snapshotId: report.snapshotId,
+      defaults: Object.fromEntries((policy.lists ?? []).map(list => [list.name, list.action ?? 'block'])),
+      disabled: (policy.lists ?? []).filter(list => !list.enabled).map(list => list.name), ...candidatePage(creates, 1) };
   }
   if (action === 'candidates' || action === 'queue') {
     if (typeof body.id !== 'string' || !idPattern.test(body.id)) invalid();
