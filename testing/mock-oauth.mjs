@@ -1,3 +1,4 @@
+import { applyBatch } from './batched-repository.mjs';
 import assert from 'node:assert/strict';
 import { blockScope, hasBlockGrant, loginScope, moderationScope, hasMuteGrant } from '../hosted/oauth.mjs';
 
@@ -88,7 +89,14 @@ export function mockOAuth(store) {
           const repo = repositories.get(did);
           const uri = 'at://' + did + '/' + collection + '/' + body.rkey;
           assert.equal(body.swapCommit, repo.head);
-          repo.head = 'commit-' + ++next;
+          const head = 'commit-' + ++next;
+          if (path.endsWith('.applyWrites')) {
+            const batch = applyBatch(repo.records, body, head);
+            repo.records = batch.records;
+            repo.head = head;
+            return Response.json(batch.response);
+          }
+          repo.head = head;
           if (path.endsWith('.createRecord')) {
             const record = { uri, cid: 'record-' + next, value: body.record };
             repo.records.set(uri, record);

@@ -293,31 +293,31 @@ for (const engine of [chromium, firefox]) {
     await page.getByText('Blocks enabled', { exact: true }).waitFor();
     await page.click('#add-rule');
     await page.fill('.rule-name', 'Test');
-    await page.fill('.subjects', 'did:plc:a\ndid:plc:b\ndid:plc:c');
+    await page.fill('.subjects', Array.from({ length: 401 }, (_, i) => 'did:plc:a' + i).join('\n'));
     await page.click('#activate');
     await page.getByText('Rules saved and activated.').waitFor();
 
     const second = Promise.withResolvers(), third = Promise.withResolvers();
     repo.beforeWrite = async () => {
-      if (repo.records.size === 1) await second.promise;
-      if (repo.records.size === 2) await third.promise;
+      if (repo.records.size === 200) await second.promise;
+      if (repo.records.size === 400) await third.promise;
     };
     const label = text => page.locator('#last-run').filter({ hasText: text }).waitFor();
     try {
       await page.click('#apply');
-      await label('1 of 3 blocked');
+      await label('200 of 401 blocked');
       assert.ok(await page.isDisabled('#apply'));
       await page.locator('#stop').waitFor();
       await page.reload();
-      await label('1 of 3 blocked');
+      await label('200 of 401 blocked');
       await page.locator('#stop').waitFor();
-      assert.equal(await page.locator('progress').getAttribute('max'), '3');
+      assert.equal(await page.locator('progress').getAttribute('max'), '401');
       await page.click('#history-tab');
       await page.locator('#tracked').getByText('Managed by Automod').first().waitFor();
       second.resolve();
-      await label('2 of 3 blocked');
+      await label('400 of 401 blocked');
       await page.locator('#tracked').getByText('Managed by Automod').nth(1).waitFor();
-      assert.equal(await page.locator('progress').getAttribute('value'), '2');
+      assert.equal(await page.locator('progress').getAttribute('value'), '400');
       await page.click('#rules-tab');
       await page.click('#rules-list summary');
       await page.fill('.rule-name', 'Unsaved change');
@@ -326,14 +326,14 @@ for (const engine of [chromium, firefox]) {
       for (const stream of streams) stream.end();
       await page.locator('#progress-warning').waitFor();
       third.resolve();
-      await label('complete · 3 blocked');
+      await label('complete · 401 blocked');
       assert.ok(connections() > before);
       assert.equal(polls(), 0);
       assert.ok(await page.isHidden('#progress-warning'));
       assert.equal(await page.inputValue('.rule-name'), 'Unsaved change');
       assert.ok(await page.isHidden('#run-progress'));
       assert.ok(await page.isEnabled('#apply'));
-      assert.equal(repo.records.size, 3);
+      assert.equal(repo.records.size, 401);
       assert.deepEqual(errors, []);
     } finally {
       second.resolve();
@@ -1659,13 +1659,13 @@ for (const engine of [chromium, firefox]) {
     await page.click('#connect');
     await page.getByText('Blocks enabled', { exact: true }).waitFor();
     const [preview] = await admin(['rules', 'preview', '-'], {
-      rules: [{ name: 'Interrupted', subjects: [target, 'did:plc:other'] }],
+      rules: [{ name: 'Interrupted', subjects: Array.from({ length: 201 }, (_, i) => 'did:plc:i' + i) }],
     });
     let calls = 0;
     repo.beforeWrite = () => { if (++calls === 2) throw Error('Interrupted'); };
     await assert.rejects(admin(['rules', 'once', preview.previewId]), /Interrupted/);
     delete repo.beforeWrite;
-    assert.equal(repo.records.size, 1);
+    assert.equal(repo.records.size, 200);
     await page.reload();
     await page.click('#history-tab');
     await page.locator('#batch-list summary').click();

@@ -289,7 +289,7 @@ export function accountStore(db) {
     }
 
     function changes(values, before, key, mutes) {
-      const keys = key ? [key] : (mutes && dirty) || new Set([...before.keys(), ...Object.keys(values ?? {}), ...Object.keys(mutes ?? {})]);
+      const keys = key ? [].concat(key) : (mutes && dirty) || new Set([...before.keys(), ...Object.keys(values ?? {}), ...Object.keys(mutes ?? {})]);
       return [...keys].map(id => {
         const value = mutes?.[id] ? { ...(values[id] ?? { kind: 'mute' }), mute: mutes[id] } : values?.[id];
         return [id, JSON.stringify(value)];
@@ -339,8 +339,9 @@ export function accountStore(db) {
           updateSubmission.run(did, state.submission.key, JSON.stringify(state.submission.value));
         }
       });
-      if (changedSubject) dirty?.delete(changedSubject);
-      else dirty?.clear();
+      if (changedSubject) {
+        for (const id of [].concat(changedSubject)) dirty?.delete(id);
+      } else dirty?.clear();
       persisted = next;
       if (!changedSubject) {
         delete state.renameList;

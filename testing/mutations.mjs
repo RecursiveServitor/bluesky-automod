@@ -11,7 +11,16 @@ const recovery = 'testing/recovery.test.mjs';
 const browsers = 'testing/browsers.mjs';
 const moderation = 'testing/moderation.test.mjs';
 const perf = 'testing/performance.test.mjs';
+const batches = 'testing/batched.property.test.mjs';
 const cases = [
+  ['batch-commit', 'pds.mjs', 'swapCommit: contentId(commit)', "swapCommit: 'stale'",
+    batches, '1000 blocks and unblocks'],
+  ['batch-result-uri', 'pds.mjs', 'row.uri !== this.uri(write.rkey)', 'false',
+    batches, 'an unexpected result URI'],
+  ['mute-concurrency', 'reconcile.mjs', 'const muteConcurrency = 4', 'const muteConcurrency = 8',
+    moderation, 'private mute waves'],
+  ['mute-refresh', 'pds.mjs', 'this.refreshing ??= xrpc', 'this.refreshing = xrpc',
+    batches, 'overlapping mute calls'],
   ['source-bound', 'pds.mjs', 'Math.min(inputs.length, 4)', 'inputs.length',
     perf, 'public reads stop scheduling'],
   ['scoped-submit', 'commands.mjs', 'subjects: submission?.dids', 'subjects: undefined',

@@ -14,7 +14,7 @@ const automated = 'did:plc:automated';
 const collection = 'app.bsky.graph.block';
 const launcher = fileURLToPath(new URL('./automod', import.meta.url));
 
-function installMock() {
+function installMock(applyBatch) {
   if (process.env.AUTOMOD_TEST_WARNING) console.error('Test runtime warning before CLI output.');
   globalThis.fetch = async (url, options) => {
     const { readFileSync, writeFileSync } = await import('node:fs');
@@ -83,8 +83,18 @@ function installMock() {
     }
     const body = JSON.parse(options.body);
     assert.equal(body.repo, repo.account);
-    assert.equal(body.collection, repo.collection);
     assert.equal(body.swapCommit, repo.commit);
+    if (method === 'com.atproto.repo.applyWrites') {
+      const batch = applyBatch(Object.entries(repo.records), body, repo.commit + '-batch');
+      repo.records = Object.fromEntries(batch.records);
+      repo.commit = batch.response.commit.cid;
+      writeFileSync(path, JSON.stringify(repo));
+      if (repo.disconnectOnCreate && body.writes.some(write => write.value)) {
+        throw new Error('test disconnected after remote create');
+      }
+      return respond(batch.response);
+    }
+    assert.equal(body.collection, repo.collection);
     const uri = 'at://' + repo.account + '/' + repo.collection + '/' + body.rkey;
     if (method === 'com.atproto.repo.createRecord') {
       assert.equal(repo.records[uri], undefined);
@@ -114,7 +124,8 @@ function fixture(t, options = {}) {
   const preload = join(temp, 'mock.mjs');
   const stateDir = join(temp, 'state');
   const manualUri = 'at://' + account + '/' + collection + '/3jzfcijpj2z2a';
-  writeFileSync(preload, '(' + installMock.toString() + ')()');
+  const batchMock = new URL('./testing/batched-repository.mjs', import.meta.url);
+  writeFileSync(preload, `import { applyBatch } from '${batchMock}';\n(${installMock})(applyBatch)`);
   writeFileSync(repositoryPath, JSON.stringify({
     account, collection, commit: 'initial', ...options,
     records: { [manualUri]: {
@@ -425,11 +436,11 @@ test('one-time approval uses the reviewed accounts and undo leaves later runs al
 });
 
 test('Block once resumes the frozen batch after a lost response and keeps one undo across attempts', t => {
-  const second = 'did:plc:second';
   const third = 'did:plc:third';
+  const likers = [automated, ...Array.from({ length: 399 }, (_, i) => 'did:plc:member' + i), third].sort();
   const post = 'at://' + manual + '/app.bsky.feed.post/3jzfcijpj2z2a';
   const { configPath, repositoryPath, configure, run, manualUri } = fixture(t, {
-    post, likers: [automated, second, third], disconnectOnCreate: true,
+    post, likers, disconnectOnCreate: true,
   });
   configure([]);
   const edit = configPath + '.edit';
@@ -441,16 +452,16 @@ test('Block once resumes the frozen batch after a lost response and keeps one un
   const runId = interrupted.lastRun.id;
   assert.equal(interrupted.interruptedBatches[0].runId, runId);
   assert.equal(interrupted.interruptedBatches[0].previewId, previewId);
-  assert.equal(interrupted.interruptedBatches[0].remaining.length, 3);
+  assert.equal(interrupted.interruptedBatches[0].remaining.length, likers.length);
 
-  // The next attempt recovers the first write and loses the second response.
+  // The next attempt recovers 200 creates and loses the second batch response.
   assert.match(attempt().stderr, /disconnected after remote create/);
   plan(run('release', automated));
   plan(run('resume', automated));
   plan(run('tick'));
   const [check] = plan(run('history'));
   assert.notEqual(check.lastRun.id, runId);
-  // The scheduled check already confirmed the second create, without applying the preview.
+  // The scheduled check already confirmed the second batch, without applying the preview.
   assert.deepEqual(check.interruptedBatches[0].remaining.map(row => row.did), [third]);
   const repo = JSON.parse(readFileSync(repositoryPath, 'utf8'));
   repo.disconnectOnCreate = false;
@@ -462,7 +473,7 @@ test('Block once resumes the frozen batch after a lost response and keeps one un
   assert.equal(after.lastRun.status, 'complete');
   assert.deepEqual(after.interruptedBatches, []);
   const events = after.events.filter(event => event.action === 'blocked');
-  assert.deepEqual(events.map(event => event.did), [third, second, automated]);
+  assert.deepEqual(events.map(event => event.did), [...likers].reverse());
   assert.ok(events.every(event => event.provenance.run === runId && event.provenance.evidence[0].post === post));
   assert.equal(attempt().status, 1);
   plan(run('undo', runId));

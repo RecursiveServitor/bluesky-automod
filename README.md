@@ -4,7 +4,7 @@ Bluesky automod lets you mute or block a group of accounts without publishing a 
 
 Enter a few usernames, paste a post link to find people who liked it, or [import a Bluesky moderation list](#import-from-bluesky). Preview who would be affected, then apply the changes once or let Automod check for new matches automatically.
 
-**Mutes are private. Individual blocks are public on Bluesky.** Automod keeps your rules, [private lists](#private-lists) and moderation history on the computer running the dashboard. Choose a host you trust.
+**Mutes are private. Individual blocks are public on Bluesky.** People watching public repository updates can see which blocks were added or removed together. Automod keeps your rules, [private lists](#private-lists) and moderation history on the computer running the dashboard. Choose a host you trust.
 
 [Use the dashboard](#hosted-dashboard) · [Browser extension](#browser-extension) · [Host your own](#run-a-hosted-instance) · [Run locally](#standalone-mode) · [CLI](#cli-reference) · [Daemon integration](#daemon-integration)
 
@@ -42,7 +42,7 @@ Open **Moderation history** to see which rule matched each account and [restore 
 
 The one-time button reads **Block once** for blocks or **Apply once** for a mix of blocks and mutes. The full preview counts public blocks, private mutes, holds and exclusions separately. It includes manual list members, imports and daemon submissions.
 
-On the hosted dashboard, **Run saved rules** starts a background check. You can close the tab or reload it. **Stop run** finishes the current write and stops that run. It leaves the schedule on if it was already on. To stop the run and suspend scheduled work, choose **Pause**. The status bar shows when accounts are being checked, then counts confirmed changes for this attempt against the planned total. Already blocked, held and excluded accounts do not count as new blocks. Read-only operations such as browsing history and inspecting lists remain available. Concurrent writes, including saving a preview, still require exclusive access to the account.
+On the hosted dashboard, **Run saved rules** starts a background check. You can close the tab or reload it. **Stop run** lets the current group finish (up to 200 block changes or four mute changes) and stops before the next group. It leaves the schedule on if it was already on. To stop the run and suspend scheduled work, choose **Pause**. The status bar shows when accounts are being checked, then counts confirmed changes for this attempt against the planned total. Already blocked, held and excluded accounts do not count as new blocks. Read-only operations such as browsing history and inspecting lists remain available. Concurrent writes, including saving a preview, still require exclusive access to the account.
 
 **Enable automation** requests only block creation and deletion. Existing grants keep working. To use mutes, select **Settings → Enable muting** and approve the additional Bluesky permissions to read viewer settings and mute or unmute accounts. This grant also supports blocks. Check it with `./automod remote DID connection` (`muteAuthorized: true`). The interactive grant stays in the browser. Signing out ends the browser session. **Disconnect automation** stops scheduled writes and asks Bluesky to revoke the grant.
 
@@ -116,7 +116,7 @@ The hosted dashboard checks the current repository commit on every block invento
 
 Configure the reverse proxy to stream `text/event-stream` responses without buffering and allow idle intervals longer than the 15-second heartbeat. The server rechecks the session before each update and heartbeat. The CLI and other clients can continue requesting individual snapshots.
 
-The account must sign in once before you can manage its rules and history. The host checks connected, unpaused accounts every 15 minutes by default. It runs up to four scheduled checks and up to four batch recoveries concurrently, including overlapping timer passes. Each account keeps one writer. **Pause** lets an in-flight write finish and stops further scheduled writes for that account. Change the interval with `--interval-seconds`. Use `./automod remote uninvite DID` to withdraw access and disconnect automation. Existing blocks and history are retained.
+The account must sign in once before you can manage its rules and history. The host checks connected, unpaused accounts every 15 minutes by default. It runs up to four scheduled checks and up to four batch recoveries concurrently, including overlapping timer passes. Each account keeps one writer. **Pause** lets an in-flight group finish and stops further scheduled writes for that account. Change the interval with `--interval-seconds`. Use `./automod remote uninvite DID` to withdraw access and disconnect automation. Existing blocks and history are retained.
 
 ### Sessions and devices
 
@@ -352,7 +352,7 @@ Open **Moderation history → Pending batches** to see remaining accounts and re
 
 Scheduled rule checks leave pending accounts to their approved batches. Overlapping batches respect an existing retry deadline for the same account and can still process other candidates. The run status shows `waiting`, the remaining count and the next retry time while those accounts wait. An explicit retry with `rules once` runs immediately.
 
-Pausing stops automatic retries after any write in progress. **Discard remaining** leaves completed blocks and mutes alone. **Undo batch** cancels the rest and reverses eligible actions across all attempts. The CLI equivalent is `./automod undo RUN_ID`. If Undo loses its connection, scheduled checks keep the cancelled create on hold. Use **Retry undo** in history once the connection returns.
+Pausing stops automatic retries after the current group finishes. **Discard remaining** leaves completed blocks and mutes alone. **Undo batch** cancels the rest and reverses eligible actions across all attempts. The CLI equivalent is `./automod undo RUN_ID`. If Undo loses its connection, scheduled checks keep the cancelled create on hold. Use **Retry undo** in history once the connection returns.
 
 If mute access is missing, reviews show which mute changes are deferred. Block cleanup can proceed separately. Enable muting in Settings and review cleanup again or retry a pending Undo.
 
@@ -499,7 +499,13 @@ An upgrade imports legacy per-account JSON once, leaves the original files in pl
 
 Run `node testing/performance.mjs` to time submissions, scheduled checks, previews, history, saved membership and queue discovery against 10,000 synthetic accounts. Pass a different size as the first argument. The benchmark reports the median of seven warm samples. It uses in-memory SQLite, a simulated repository and twelve simulated post reads with 10 ms of latency each. It never contacts Bluesky.
 
-Automod reads up to four independent public posts or handles concurrently per operation. Multiple rules referencing the same post share one lookup per check. Pagination stays sequential within a post. Moderation writes still run one at a time with a durable checkpoint for each change.
+Automod reads up to four independent public posts or handles concurrently per operation. Multiple rules referencing the same post share one lookup per check. Pagination stays sequential within a post.
+
+Automod sends up to 200 consecutive block additions and removals in a single `com.atproto.repo.applyWrites` request. A single change uses `createRecord` or `deleteRecord`. Each group checks the repository revision. Automod also verifies the subject and record CID of every removal against its snapshot. A run with 1,000 new blocks needs five write requests. Bluesky still charges the rate limit per record.
+
+Before each request, Automod saves all intended changes in one SQLite transaction. It saves confirmed ownership and individual history entries together before reporting progress. If a response is lost or incomplete, the next check reconciles the saved keys against the repository before continuing.
+
+Private mute settings use separate AppView requests. Automod rechecks up to four accounts together, sends independent changes concurrently and waits for all results before continuing. If one fails, confirmed changes are kept and no new group starts in that attempt.
 
 ## Tests
 

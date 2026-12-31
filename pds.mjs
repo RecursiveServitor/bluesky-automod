@@ -2,6 +2,8 @@ import { validAction } from './actions.mjs';
 import { destinations, validateLists } from './lists.mjs';
 
 const blockCollection = 'app.bsky.graph.block';
+const batchMethod = 'com.atproto.repo.applyWrites';
+export const blockBatchSize = 200;
 export const publicApi = 'https://public.api.bsky.app';
 export const didPattern = /^did:[a-z]+:[A-Za-z0-9._:%-]+$/;
 const postPattern = /^at:\/\/(did:[a-z]+:[A-Za-z0-9._:%-]+)\/app\.bsky\.feed\.post\/[A-Za-z0-9._~:-]+$/;
@@ -347,7 +349,7 @@ export class Pds {
   }
 
   async write(method, body) {
-    const input = { repo: this.account, collection: blockCollection, ...body };
+    const input = { repo: this.account, ...body };
     if (this.oauthSession) {
       return xrpc(this.snapshotOrigin, 'com.atproto.repo.' + method, {
         body: input,
@@ -362,16 +364,44 @@ export class Pds {
   }
 
   async refreshPasswordSession() {
-    if (Date.now() - this.sessionTime > 60_000) {
-      this.acceptSession(await xrpc(this.origin, 'com.atproto.server.refreshSession', {
-        methodType: 'POST', token: this.session.refreshJwt,
-      }));
+    if (Date.now() - this.sessionTime <= 60_000) return;
+    // Concurrent AppView requests must share one rotation of the refresh JWT.
+    this.refreshing ??= xrpc(this.origin, 'com.atproto.server.refreshSession', {
+      methodType: 'POST', token: this.session.refreshJwt,
+    }).then(response => this.acceptSession(response)).finally(() => { this.refreshing = undefined; });
+    await this.refreshing;
+  }
+
+  async applyWrites(operations, commit) {
+    if (!operations.length || operations.length > blockBatchSize) throw new Error('Invalid block batch size.');
+    const writes = operations.map(({ action, did, entry }) => {
+      const record = { collection: blockCollection, rkey: entry.key };
+      if (action === 'delete') return { $type: batchMethod + '#delete', ...record };
+      if (action !== 'create') throw new Error('Unexpected block operation.');
+      return { $type: batchMethod + '#create', ...record,
+        value: { $type: blockCollection, subject: did, createdAt: entry.createdAt } };
+    });
+    const result = await this.write('applyWrites', { swapCommit: contentId(commit), validate: true, writes });
+    // Older servers may omit metadata. Leave the durable intents for snapshot
+    // reconciliation rather than guessing ownership or the next swapCommit.
+    if (!Array.isArray(result.results) || result.results.length !== writes.length) {
+      throw new Error('Incomplete block batch results. Recheck the repository before continuing.');
     }
+    const next = contentId(result.commit?.cid);
+    if (next === commit) throw new Error('Block batch did not advance the repository.');
+    const cids = writes.map((write, index) => {
+      const row = result.results[index];
+      if (row?.$type !== write.$type + 'Result') throw new Error('Unexpected block batch result.');
+      if (write.$type === batchMethod + '#delete') return;
+      if (row.uri !== this.uri(write.rkey)) throw new Error('Unexpected URI for created block.');
+      return contentId(row.cid);
+    });
+    return { commit: next, cids };
   }
 
   async create(did, entry, commit) {
     const result = await this.write('createRecord', {
-      rkey: entry.key, swapCommit: commit, validate: true,
+      collection: blockCollection, rkey: entry.key, swapCommit: commit, validate: true,
       record: { $type: blockCollection, subject: did, createdAt: entry.createdAt },
     });
     if (result.uri !== this.uri(entry.key)) throw new Error('Unexpected URI for created block.');
@@ -380,7 +410,7 @@ export class Pds {
 
   async remove(entry, commit) {
     const result = await this.write('deleteRecord', {
-      rkey: entry.key, swapRecord: entry.cid, swapCommit: commit,
+      collection: blockCollection, rkey: entry.key, swapRecord: entry.cid, swapCommit: commit,
     });
     return contentId(result.commit?.cid);
   }

@@ -1,3 +1,4 @@
+import { blockBatchSize } from './pds.mjs';
 import { muteName } from './actions.mjs';
 import { randomInt } from 'node:crypto';
 
@@ -133,67 +134,93 @@ export function reconcile(pds, state, snapshot, desired, prune, releaseDid, only
   return plan;
 }
 
+const muteConcurrency = 4;
+const isMute = row => !!row.moderation && row.moderation !== 'block';
+
 export async function execute(pds, state, snapshot, plan, save, emit = value => console.log(JSON.stringify(value)), run, signal) {
   let commit = snapshot.commit;
-  for (const row of plan) {
-    const { action, did, rules, mode, evidence } = row;
+  const writes = plan.filter(row => row.action === 'create' || row.action === 'delete');
+  for (let index = 0; index < writes.length;) {
     signal?.throwIfAborted();
-    if (row.moderation && row.moderation !== 'block') {
-      if (action === 'create' || action === 'delete') await writeMute(pds, state, row, save, emit, run, signal);
-      continue;
+    const mute = isMute(writes[index]);
+    const limit = mute ? muteConcurrency : pds.applyWrites ? blockBatchSize : 1;
+    const subjects = new Set();
+    const group = [];
+    while (index < writes.length && group.length < limit) {
+      const row = writes[index];
+      if (isMute(row) !== mute || subjects.has(row.did)) break;
+      subjects.add(row.did);
+      group.push(row);
+      index++;
     }
-    if (action === 'create') {
-      const previous = state.entries[did];
-      const provenance = run && { run: run.id, kind: run.kind, revision: run.revision, evidence };
-      // A retry shares its run's durable identity. A different run attempting
-      // a genuinely missing block needs its own key, evidence and undo scope.
-      const retry = previous && previous.provenance?.run === run?.id;
-      const intent = retry ? previous : { key: newKey(), createdAt: new Date().toISOString(), rules, provenance };
-      const entry = { ...intent, kind: 'creating', baseCommit: commit };
-      delete entry.rejected;
-      state.entries[did] = entry;
-      await save(did);
-      let result;
-      try {
-        result = await pds.create(did, entry, commit);
-      } catch (error) {
-        // A definitive refusal is safe to retry after an unrelated write.
-        // Never erase uncertainty from a previous lost response.
-        if ([401, 403, 429].includes(error.httpStatus) && (!previous || previous.rejected)) {
-          entry.rejected = true;
-          await save(did);
-        } else if (error.xrpcCode === 'InvalidSwap' && !retry) {
-          if (previous) state.entries[did] = previous;
-          else delete state.entries[did];
-          await save(did);
-        }
-        throw error;
-      }
-      state.entries[did] = trackBlock(pds, state, did, entry, result.cid);
-      commit = result.commit;
-      await save(did);
-      emit({ applied: 'create', did });
-    } else if (action === 'delete') {
-      const previous = state.entries[did];
-      const entry = { ...previous, kind: 'deleting', deleteMode: mode ?? 'prune' };
-      state.entries[did] = entry;
-      await save(did);
-      try {
-        commit = await pds.remove(entry, commit);
-      } catch (error) {
-        if (error.xrpcCode === 'InvalidSwap' && previous.kind === 'owned') {
-          state.entries[did] = previous;
-          await save(did);
-        }
-        throw error;
-      }
-      const remaining = finishDelete(pds, state, did, entry);
-      if (remaining) state.entries[did] = remaining;
-      else delete state.entries[did];
-      await save(did);
-      emit({ applied: mode === 'release' ? 'release' : 'delete', did });
-    }
+    if (mute) await writeMutes(pds, state, group, save, emit, run, signal);
+    else commit = await writeBlocks(pds, state, snapshot, group, commit, save, emit, run);
   }
+}
+
+function prepareBlock(pds, state, snapshot, { action, did, mode, evidence, rules }, commit, run) {
+  const previous = state.entries[did];
+  if (action === 'delete') {
+    // applyWrites has no per-record swapRecord. Check the exact record at the
+    // snapshot head, then chain only our own conditional commits from it.
+    const record = previous?.key && snapshot.records.get(pds.uri(previous.key));
+    if (!record || !['owned', 'deleting'].includes(previous.kind) ||
+        record.cid !== previous.cid || record.value.subject !== did) {
+      throw new Error('Cannot remove a block that no longer matches the owned record.');
+    }
+    const entry = { ...previous, kind: 'deleting', deleteMode: mode ?? 'prune' };
+    return { action, did, previous, entry };
+  }
+  const provenance = run && { run: run.id, kind: run.kind, revision: run.revision, evidence };
+  // A retry shares its run's durable identity. A different run attempting
+  // a genuinely missing block needs its own key, evidence and undo scope.
+  const retry = previous && previous.provenance?.run === run?.id;
+  const intent = retry ? previous : { key: newKey(), createdAt: new Date().toISOString(), rules, provenance };
+  const entry = { ...intent, kind: 'creating', baseCommit: commit };
+  delete entry.rejected;
+  return { action, did, previous, entry };
+}
+
+async function sendBlocks(pds, operations, commit) {
+  if (operations.length > 1) return pds.applyWrites(operations, commit);
+  const { action, did, entry } = operations[0];
+  if (action === 'delete') return { commit: await pds.remove(entry, commit) };
+  const result = await pds.create(did, entry, commit);
+  return { commit: result.commit, cids: [result.cid] };
+}
+
+async function writeBlocks(pds, state, snapshot, group, commit, save, emit, run) {
+  const operations = group.map(row => prepareBlock(pds, state, snapshot, row, commit, run));
+  const subjects = group.map(row => row.did);
+  const checkpoint = subjects.length === 1 ? subjects[0] : subjects;
+  for (const { did, entry } of operations) state.entries[did] = entry;
+  await save(checkpoint);
+  let result;
+  try {
+    result = await sendBlocks(pds, operations, commit);
+  } catch (error) {
+    // Roll back definitive refusals as a unit. Preserve any uncertainty
+    // from an earlier request, including a retry of the same intent.
+    const conflict = error.xrpcCode === 'InvalidSwap';
+    if (conflict || [401, 403, 429].includes(error.httpStatus)) {
+      for (const { action, did, previous, entry } of operations) {
+        if (!conflict && action === 'create' && (!previous || previous.rejected)) entry.rejected = true;
+        else if (previous) state.entries[did] = previous;
+        else delete state.entries[did];
+      }
+      await save(checkpoint);
+    }
+    throw error;
+  }
+  for (const [index, { action, did, entry }] of operations.entries()) {
+    const remaining = action === 'create' ? trackBlock(pds, state, did, entry, result.cids[index])
+      : finishDelete(pds, state, did, entry);
+    if (remaining) state.entries[did] = remaining;
+    else delete state.entries[did];
+  }
+  await save(checkpoint);
+  for (const { action, did, mode } of group) emit({ applied: mode === 'release' ? 'release' : action, did });
+  return result.commit;
 }
 
 export function muteEvent(state, action, did, entry) {
@@ -208,7 +235,22 @@ export function holdMute(state, did, entry, reason) {
   return reason;
 }
 
-async function writeMute(pds, state, row, save, emit, run, signal) {
+async function writeMutes(pds, state, group, save, emit, run, signal) {
+  // Recheck each wave just before dispatch. AppView offers no conditional
+  // write, so even this cannot detect an identical manual re-mute.
+  const current = await pds.muteStates(group.map(row => row.did));
+  signal?.throwIfAborted();
+  const results = await Promise.allSettled(group.map(row =>
+    writeMute(pds, state, row, current.get(row.did), save, emit, run)));
+  // Never release the account lock or start another wave with writes in flight.
+  const failures = results.filter(result => result.status === 'rejected').map(result => result.reason);
+  if (failures.length) {
+    throw failures.find(error => error.authorization || [401, 403].includes(error.httpStatus)) ??
+      failures.sort((a, b) => (b.retryAfter ?? 0) - (a.retryAfter ?? 0))[0];
+  }
+}
+
+async function writeMute(pds, state, row, current, save, emit, run) {
   const { did, before, after, rules, evidence, moderation, mode } = row;
   const old = state.mutes[did];
   const provenance = run && { run: run.id, kind: run.kind, revision: run.revision, evidence };
@@ -216,16 +258,12 @@ async function writeMute(pds, state, row, save, emit, run, signal) {
     ? { kind: 'owned', mask: after, baseline: row.baseline, moderation: muteName(after), rules, provenance,
         ...(old?.kind === 'owned' && { previous: old }) }
     : old;
-  // Recheck immediately before replacement. Unlike a record, a mute has no
-  // conditional write, so even this cannot detect an identical manual re-mute.
-  const current = (await pds.muteStates([did])).get(did);
   if (!current || current.byList || current.mask !== before) {
     const reason = holdMute(state, did, old ?? entry, 'Mute changed during this run');
     await save(did);
     emit({ action: 'hold', did, moderation, reason });
     return;
   }
-  signal?.throwIfAborted();
   state.mutes[did] = { ...entry, kind: 'pending', before, after };
   await save(did);
   try {

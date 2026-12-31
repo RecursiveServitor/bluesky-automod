@@ -558,7 +558,8 @@ test('hosted worker retries only approved due jobs after browser logout, pause a
     body: { rules: [{ name: 'Review', subjects }] },
   })).data.previewId;
   await preview([bob]);
-  const id = await preview([target, outsider]);
+  const subjects = Array.from({ length: 201 }, (_, i) => 'did:plc:s' + i);
+  const id = await preview(subjects);
   const [job] = (await a.send('/api/rules/queue', { body: { id } })).data;
   const repo = oauth.repositories.get(alice);
   await app.recover();
@@ -578,29 +579,29 @@ test('hosted worker retries only approved due jobs after browser logout, pause a
     } };
   };
   await app.recover();
-  assert.equal(repo.records.size, 1);
+  assert.equal(repo.records.size, 200);
   const history = async () => (await app.admin({ did: alice, args: ['history'] }))[0];
   const [retry] = (await history()).interruptedBatches;
   assert.equal(retry.failures, 1);
   assert.ok(Date.parse(retry.retryAt) > Date.now());
   oauth.connect = connect;
   await app.recover();
-  assert.equal(repo.records.size, 1);
+  assert.equal(repo.records.size, 200);
   const { state, save } = store.accounts.load(alice, { includePreviews: true });
   state.previews[id].retryAt = new Date(0).toISOString();
   save();
   await app.recover();
   const after = await history();
   assert.deepEqual(after.interruptedBatches, []);
-  assert.equal(after.events.length, 2);
+  assert.equal(after.events.length, 201);
   assert.ok(after.events.every(event => event.provenance.run === job.runId));
-  assert.deepEqual(new Set([...repo.records.values()].map(row => row.value.subject)), new Set([target, outsider]));
+  assert.deepEqual(new Set([...repo.records.values()].map(row => row.value.subject)), new Set(subjects));
   await signIn(a, alice);
   const next = await preview([bob]);
   const [queued] = (await a.send('/api/rules/queue', { body: { id: next } })).data;
   await a.send('/api/undo', { body: { id: queued.runId } });
   await app.recover();
-  assert.equal(repo.records.size, 2);
+  assert.equal(repo.records.size, 201);
   assert.deepEqual((await history()).interruptedBatches, []);
 });
 
@@ -611,7 +612,7 @@ test('pause waits for a write in flight, then stops the worker before the next w
   await signIn(a, alice);
   await a.send(await begin(a, 'grant', alice), { expected: 303 });
   const { data: { previewId } } = await a.send('/api/rules/preview', {
-    body: { rules: [{ name: 'Batch', subjects: [target, outsider] }] },
+    body: { rules: [{ name: 'Batch', subjects: Array.from({ length: 201 }, (_, i) => 'did:plc:s' + i) }] },
   });
   await a.send('/api/rules/queue', { body: { id: previewId } });
   const started = Promise.withResolvers();
@@ -637,7 +638,7 @@ test('pause waits for a write in flight, then stops the worker before the next w
     });
     assert.equal(status.pending, 1);
     assert.equal(status.lastRun.status, 'running');
-    assert.equal(status.lastRun.progress.total, 2);
+    assert.equal(status.lastRun.progress.total, 201);
     assert.equal(status.lastRun.progress.created, 0);
     pausing = app.admin({ did: alice, args: ['pause'] });
   } finally {
@@ -645,15 +646,15 @@ test('pause waits for a write in flight, then stops the worker before the next w
     await Promise.all([working, pausing]);
   }
   await app.recover();
-  assert.equal(oauth.repositories.get(alice).records.size, 1);
+  assert.equal(oauth.repositories.get(alice).records.size, 200);
   const paused = (await a.send('/api/history')).data;
   assert.equal(paused.interruptedBatches[0].remaining.length, 1);
   assert.equal(paused.lastRun.status, 'stopped');
   assert.equal(paused.lastRun.error, undefined);
-  assert.equal(paused.lastRun.progress.created, 1);
+  assert.equal(paused.lastRun.progress.created, 200);
   await a.send('/api/unpause', { body: {} });
   await app.recover();
-  assert.equal(oauth.repositories.get(alice).records.size, 2);
+  assert.equal(oauth.repositories.get(alice).records.size, 201);
 });
 
 test('bulk migration freezes the preview, preserves private names and queues each eligible DID once', async t => {
@@ -1163,13 +1164,13 @@ for (const mode of ['dashboard', 'operator', 'scheduled', 'submission']) {
       await signIn(browser, did);
     }
     await a.send(await begin(a, 'grant', alice), { expected: 303 });
-    const subjects = [target, outsider];
-    const policy = { rules: [{ name: 'Two', subjects }], lists: [{ name: 'Test' }] };
+    const subjects = Array.from({ length: 201 }, (_, i) => 'did:plc:s' + i);
+    const policy = { rules: [{ name: 'Two batches', subjects }], lists: [{ name: 'Test' }] };
     await a.send('/api/rules/activate', { body: policy });
     const repo = oauth.repositories.get(alice);
     const entered = Promise.withResolvers(), resume = Promise.withResolvers();
     repo.beforeWrite = async () => {
-      if (repo.records.size === 1) {
+      if (repo.records.size === 200) {
         entered.resolve();
         await resume.promise;
         if (mode === 'operator') throw new Error('Rejected second write');
@@ -1186,7 +1187,7 @@ for (const mode of ['dashboard', 'operator', 'scheduled', 'submission']) {
       if (mode === 'submission') working = app.admin({ did: alice, args: ['submit', '-'], draft: { dids: subjects } });
       await entered.promise;
       const status = (await a.send('/api/progress')).data;
-      assert.deepEqual(status.lastRun.progress, { total: 2, created: 1, removed: 0, includesRemovals: false });
+      assert.deepEqual(status.lastRun.progress, { total: 201, created: 200, removed: 0, includesRemovals: false });
       assert.equal(status.lastRun.status, 'running');
       const start = await events.next();
       assert.equal(start.lastRun.id, status.lastRun.id);
@@ -1197,7 +1198,8 @@ for (const mode of ['dashboard', 'operator', 'scheduled', 'submission']) {
       assert.equal((await b.send('/api/progress')).data.lastRun, undefined);
       assert.deepEqual((await admin('progress'))[0], status);
       const page = (await a.send('/api/history/page', { body: {} })).data;
-      assert.equal(page.events.length, 1);
+      assert.equal(page.events.length, 25);
+      assert.equal(page.events.every(event => event.action === 'blocked'), true);
       assert.deepEqual(page.lastRun, status.lastRun);
       for (const path of ['rules', 'rules/active', 'rules/status', 'imports', 'lists', 'session', 'history']) {
         await a.send('/api/' + path);
@@ -1217,7 +1219,7 @@ for (const mode of ['dashboard', 'operator', 'scheduled', 'submission']) {
     assert.deepEqual(await events.next(), { account: alice, paused: false, lastRun, refresh: true });
     assert.equal(lastRun.status, mode === 'operator' ? 'failed' : 'complete');
     if (mode === 'operator') assert.match(lastRun.error, /Rejected second write/);
-    assert.equal(lastRun.progress.created, mode === 'operator' ? 1 : 2);
+    assert.equal(lastRun.progress.created, mode === 'operator' ? 200 : 201);
     assert.equal(lastRun.progress.created, repo.records.size);
     assert.ok(lastRun.finishedAt);
   });
@@ -1392,7 +1394,8 @@ test('a slow scheduled account can be paused while another account finishes its 
     await signIn(browser, did);
     await browser.send(await begin(browser, 'grant', did), { expected: 303 });
     await app.admin({ did, args: ['rules', 'activate', '-'],
-      draft: { rules: [{ name: 'Blocks', subjects: [target, outsider] }] } });
+      draft: { rules: [{ name: 'Blocks', subjects: did === alice
+        ? Array.from({ length: 201 }, (_, i) => 'did:plc:s' + i) : [target, outsider] }] } });
   }
   const repo = oauth.repositories.get(alice);
   repo.beforeWrite = async () => { entered.resolve(); await finish.promise; };
@@ -1415,8 +1418,8 @@ test('a slow scheduled account can be paused while another account finishes its 
     finish.resolve();
     await Promise.all([scheduled, pausing]);
   }
-  assert.equal(repo.records.size, 1, 'pause took effect at the write checkpoint');
+  assert.equal(repo.records.size, 200, 'pause took effect at the write checkpoint');
   assert.equal((await app.admin({ did: alice, args: ['progress'] }))[0].paused, true);
   await app.admin({ did: alice, args: ['apply'] });
-  assert.equal(repo.records.size, 2, 'explicit apply remains available when paused');
+  assert.equal(repo.records.size, 201, 'explicit apply remains available when paused');
 });

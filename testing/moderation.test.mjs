@@ -355,3 +355,61 @@ test('scoped approvals exclude saved daemon members even on the selected list', 
   assert.deepEqual(result.plan.map(row => row.did), [target]);
   assert.equal(repo.records.size, 1);
 });
+
+test('private mute waves recheck four at once and drain in-flight writes before reporting failure', async t => {
+  const { command, run, repo, settings } = setup(t);
+  const subjects = Array.from({ length: 10 }, (_, i) => 'did:plc:s' + i);
+  await command(activate, { rules: [{ ...rule('mute-reposts'), subjects }] });
+  const read = repo.muteStates, set = repo.setMute;
+  const reads = [], started = [];
+  let active = 0, peak = 0;
+  repo.muteStates = async dids => {
+    reads.push(dids);
+    return read(dids);
+  };
+  repo.setMute = async (did, mask) => {
+    started.push(did);
+    peak = Math.max(peak, ++active);
+    try {
+      await Promise.resolve();
+      if (did === subjects[0]) throw Object.assign(Error('Slow down'), { httpStatus: 429, retryAfter: 80 });
+      if (did === subjects[1]) throw Object.assign(Error('Wait longer'), { httpStatus: 429, retryAfter: 110 });
+      await new Promise(resolve => setImmediate(resolve));
+      await set(did, mask);
+    } finally {
+      active--;
+    }
+  };
+  await assert.rejects(run('apply'), { retryAfter: 110 });
+  assert.equal(peak, 4);
+  assert.equal(active, 0);
+  assert.deepEqual(started, subjects.slice(0, 4));
+  assert.deepEqual(reads.at(-1), started);
+  assert.deepEqual([...settings.keys()], subjects.slice(2, 4));
+  assert.deepEqual(Object.keys(repo.durable.mutes), subjects.slice(2, 4));
+  repo.setMute = set;
+  await run('apply');
+  assert.equal(settings.size, 10);
+  assert.equal((await run('history')).events.filter(row => row.action === 'muted').length, 10);
+});
+
+test('a change during the mute recheck protects that subject without dropping the rest of the wave', async t => {
+  const { command, run, repo, settings, writes } = setup(t);
+  const subjects = Array.from({ length: 9 }, (_, i) => 'did:plc:s' + i);
+  await command(activate, { rules: [{ ...rule('mute-quotes'), subjects }] });
+  const read = repo.muteStates;
+  const waves = [];
+  repo.muteStates = async dids => {
+    if (dids.length < subjects.length) {
+      waves.push(dids.length);
+      if (dids.includes(subjects[5])) settings.set(subjects[5], 7);
+    }
+    return read(dids);
+  };
+  await run('apply');
+  assert.deepEqual(waves, [4, 4, 1]);
+  assert.equal(repo.durable.mutes[subjects[5]].kind, 'held');
+  assert.equal(settings.get(subjects[5]), 7);
+  assert.equal(writes.length, 8);
+  assert.equal(repo.records.size, 0);
+});
