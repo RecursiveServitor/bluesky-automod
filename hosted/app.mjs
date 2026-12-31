@@ -1,4 +1,5 @@
 import { actions } from '../actions.mjs';
+import { inventoryCache } from './inventory.mjs';
 import { accountEvents } from './events.mjs';
 import { api, bodyOf, RequestError, responseHeaders, send, serveAsset } from '../dashboard/http.mjs';
 import { runCommand, runStatus, validPruneArgs } from '../commands.mjs';
@@ -80,6 +81,7 @@ function isReadOnly([command, action]) {
 }
 
 export function createHostedApp({ origin, store, oauth, findAccount = resolveAccount, run = runCommand }) {
+  const inventory = inventoryCache();
   const running = new Map();
   function status(did) {
     const { state } = store.accounts.load(did, { includeEntries: false });
@@ -143,6 +145,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
   }
 
   async function revokeGrant(did, credential) {
+    inventory.drop(did);
     try {
       if (credential) await oauth.revokeGrant(did, credential);
       return { authorized: false, revocationConfirmed: true };
@@ -156,7 +159,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
     if (!worker) return;
     const reason = new Error(worker.command === 'apply' ? 'Run stopped by operator.' : 'Automatic work stopped by operator.');
     const activity = running.get(did);
-    if (activity && worker.command === 'apply') activity.stopped ??= reason;
+    if (activity) activity.stopped ??= reason;
     worker.controller.abort(reason);
     await worker.done;
   }
@@ -228,7 +231,7 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
           emit: started ? () => {} : row => result.push(row),
           inputText: draft === undefined ? undefined : JSON.stringify(draft),
           makePds: config => new Pds(config, {
-            readFetch: oauth.safeFetch,
+            inventory, readFetch: oauth.safeFetch,
             canMute: () => muteGrant ??= oauth.hasMutes(did),
             resolveOrigin: () => oauth.resolvePds(did),
             openOAuthSession: async pdsOrigin => {

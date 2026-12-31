@@ -251,7 +251,8 @@ function partialWarning(report) {
 function renderMembers(name, report) {
   $('member-title').textContent = name + ' · Saved membership';
   $('member-summary').textContent = report.range.total + ' members · ' + report.releasable +
-    ' eligible for release across all pages. Shared actions stay in place.' + partialWarning(report);
+    ' eligible for release across all pages. Shared actions stay in place.' + partialWarning(report) +
+    (report.deferredMutes ? ' Mute changes deferred for ' + report.deferredMutes + ' accounts. See each row for details.' : '');
   showPager($('member-pages'), report.range, async page => {
     await inspectMembers(name, false, page, report.snapshotId);
     if (inspected?.name === name) $('member-pages').focus();
@@ -268,27 +269,28 @@ function renderMembers(name, report) {
     why.append(ruleEvidence(member));
     if (member.evidence.some(item => item.source === name && item.kind === 'daemon')) {
       why.append(button('Remove daemon membership', () => command('list-members', async notify => {
-        await api('lists/remove', { name, did: member.did });
+        await api('lists/remove', { name, did: member.did, membershipRevision: report.membershipRevision });
         if (inspected === report && !reading($('members'))) await inspectMembers(name, false, report.range.page);
         notify('Daemon membership removed. Existing blocks and mutes are unchanged.');
       }), 'list-members'));
     }
     if (member.evidence.some(item => item.source === name && ['mirror', 'snapshot'].includes(item.kind))) {
       why.append(button('Skip for this import', () => command('list-members', async notify => {
-        await api('imports/skip', { name, did: member.did });
+        await api('imports/skip', { name, did: member.did, membershipRevision: report.membershipRevision });
         if (inspected === report && !reading($('members'))) await inspectMembers(name, false, report.range.page);
         notify('Skipped for this import. Other sources and existing settings are unchanged.');
       }), 'list-members'));
     }
     if (member.evidence.some(item => item.source === name && item.kind === 'snapshot')) {
       why.append(button('Remove from snapshot', () => command('list-members', async notify => {
-        await api('imports/remove', { name, did: member.did });
+        await api('imports/remove', { name, did: member.did, membershipRevision: report.membershipRevision });
         if (inspected === report && !reading($('members'))) await inspectMembers(name, false, report.range.page);
         notify('Snapshot membership removed. Existing blocks and mutes are unchanged.');
       }), 'list-members'));
     }
     const changes = [];
     if (member.release) changes.push('Unblock');
+    if (member.muteWarning) changes.push(member.muteWarning);
     if (member.releaseMute) changes.push(member.remainingMute
       ? 'Narrow to ' + actionName(member.remainingMute).toLowerCase() : 'Remove mute');
     row.append(who, why, element('td', member.excluded ? 'Excluded' :
@@ -668,6 +670,7 @@ function showBatches(batches) {
       await refreshHistory();
       notify('Remaining batch discarded. Existing blocks and mutes are unchanged.');
     }), 'batch-' + previewId));
+    if (!running) controls.append(button('Undo batch', () => undo(runId, true), 'undo-' + runId));
     const status = running ? 'Running' : history.paused ? 'Automation paused' : suspended === 'authorization' ? 'Reconnect automation to retry' :
       suspended ? 'Manual retry needed' : retryAt ? 'Next retry after ' + formatTime(retryAt) :
       hosted && !$('connection').classList.contains('connected') ? 'Enable automation to start' :
@@ -709,7 +712,7 @@ function showProgress({ paused, lastRun }) {
       label = name + ' · Checking accounts…';
     }
   } else if (lastRun) {
-    const result = { review: 'was deferred', partial: lastRun.unavailable?.length ? 'completed with unavailable posts' : 'completed with warnings' }[lastRun.status] ?? lastRun.status;
+    const result = { waiting: 'waiting to retry', review: 'was deferred', partial: lastRun.unavailable?.length ? 'completed with unavailable posts' : 'completed with warnings' }[lastRun.status] ?? lastRun.status;
     label = name + ' ' + result;
     if (progress) {
       label += ' · ' + (progress.created - (progress.muted ?? 0)) + ' blocked';
@@ -717,7 +720,8 @@ function showProgress({ paused, lastRun }) {
       if (progress.removed) label += ' · ' + progress.removed + ' removed';
       if (progress.skipped) label += ' · ' + progress.skipped + ' skipped';
     }
-    label += ' · ' + formatTime(lastRun.finishedAt ?? lastRun.startedAt);
+    if (lastRun.status === 'waiting') label += ' · ' + lastRun.waiting + ' remaining · Retry after ' + formatTime(lastRun.retryAt);
+    else label += ' · ' + formatTime(lastRun.finishedAt ?? lastRun.startedAt);
   }
   if ($('last-run').textContent !== label) $('last-run').textContent = label;
   const sources = lastRun?.unavailable ?? [];
@@ -1193,8 +1197,9 @@ function showTab(name) {
   scheduleProfiles();
 }
 
-function undo(id) {
-  if (!confirm('Undo this entire run, including accounts outside the current view? Released accounts go on hold. Actions shared with other active lists stay in place.')) return;
+function undo(id, batch = false) {
+  const question = batch ? 'Cancel remaining work and undo the entire batch?' : 'Undo this entire run, including accounts outside the current view?';
+  if (!confirm(question + ' Released accounts go on hold. Actions shared with other active lists stay in place.')) return;
   command('undo-' + id, async notify => {
     let result;
     try {
@@ -1204,7 +1209,8 @@ function undo(id) {
     }
     const count = result.filter(row => row.applied === 'release').length;
     const skipped = result.filter(row => row.action === 'skipped').length;
-    notify('Released ' + count + (count === 1 ? ' action.' : ' actions.') + (skipped ? ' Skipped ' + skipped + '.' : ''));
+    notify((result.some(row => row.discarded) ? 'Remaining batch cancelled. ' : '') +
+      'Released ' + count + (count === 1 ? ' action.' : ' actions.') + (skipped ? ' Skipped ' + skipped + '.' : ''));
   });
 }
 
@@ -1560,12 +1566,14 @@ $('once').addEventListener('click', () => blockOnce(previewId));
 $('refresh-history').addEventListener('click', () => refreshHistory());
 $('preview-prune').addEventListener('click', () => {
   closeResult();
-  readPanel($('result-view'), () => api('prune/preview', {}), ({ revision, changes, unavailable }, current) => {
+  readPanel($('result-view'), () => api('prune/preview', {}), ({ revision, changes, unavailable, skipped = [] }, current) => {
     previewTrigger = $('preview-prune');
     const warning = unavailable.length ? ' Removals were deferred because these rule sources failed. ' +
       unavailable.map(row => row.rule + ' · ' + row.post + ' · ' + row.reason).join(' · ') : '';
+    const muteWarning = skipped.length ? ' Mute changes skipped for ' + skipped.length +
+      (skipped.length === 1 ? ' account. ' : ' accounts. ') + [...new Set(skipped.map(row => row.reason))].join(' ') : '';
     showPlan('Review additions and removals', changes, undefined,
-      'Applies across all pages. The saved rules and affected accounts will be checked again.' + warning, current);
+      'Applies across all pages. The saved rules and affected accounts will be checked again.' + warning + muteWarning, current);
     const apply = $('apply-prune');
     apply.hidden = !changes.length;
     apply.onclick = () => {

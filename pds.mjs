@@ -205,7 +205,8 @@ async function likes(uri) {
 }
 
 export class Pds {
-  constructor(config, { readFetch, resolveOrigin, openOAuthSession, canMute } = {}) {
+  constructor(config, { readFetch, resolveOrigin, openOAuthSession, canMute, inventory } = {}) {
+    this.inventory = inventory;
     this.canMute = canMute;
     this.origin = config.pds;
     this.account = config.accountDid;
@@ -231,7 +232,10 @@ export class Pds {
     this.snapshotOrigin = origin;
     const prefix = this.uri('');
     for (let attempt = 0; attempt < 3; attempt++) {
+      // Resolve the host and ask the PDS for its live head on every read.
       const commit = await this.head(origin);
+      const cached = this.inventory?.get(this.account, origin, commit);
+      if (cached) return cached;
       const records = new Map();
       const subjects = new Set();
       const query = { repo: this.account, collection: blockCollection };
@@ -245,7 +249,11 @@ export class Pds {
         records.set(uri, { cid: contentId(record.cid), value });
         subjects.add(value.subject);
       }
-      if (commit === await this.head(origin)) return { commit, records, subjects };
+      if (commit === await this.head(origin)) {
+        const snapshot = { commit, records, subjects };
+        this.inventory?.put(this.account, origin, snapshot);
+        return snapshot;
+      }
     }
     throw new Error('The account changed during all three inventory reads. Try again.');
   }

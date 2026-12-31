@@ -94,5 +94,6 @@ export function validListArgs(args) {
   return validListName(name) && (['inspect', 'release'].includes(action) && args.length === 3 ||
     action === 'inspect' && args.length === 4 && /^[1-9]\d*$/.test(args[3]) && Number.isSafeInteger(Number(args[3])) ||
     action === 'release' && args.length === 4 && /^[0-9a-f]{64}$/.test(args[3]) ||
-    action === 'remove' && args.length === 4 && /^did:[a-z]+:[A-Za-z0-9._:%-]+$/.test(args[3]));
+    action === 'remove' && (args.length === 4 || (args.length === 5 && /^[a-f0-9]{64}$/.test(args[4]))) &&
+      /^did:[a-z]+:[A-Za-z0-9._:%-]+$/.test(args[3]));
 }

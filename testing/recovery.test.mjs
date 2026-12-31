@@ -3,6 +3,28 @@ import assert from 'node:assert/strict';
 import { fixture, target } from './fixture.mjs';
 
 for (const phase of ['before', 'after']) {
+  test('an offline Undo prevents replay ' + phase + ' the remote write', async t => {
+    const { repo, run, preview, command } = fixture(t);
+    await command(['rules', 'activate', '-'], { rules: [{ name: 'One', subjects: [target] }] });
+    const { runId } = await run('rules', 'queue', await preview());
+    repo.fault = { number: 0, phase };
+    await run('recover');
+    const snapshot = repo.snapshot.bind(repo);
+    repo.snapshot = () => { throw new Error('Offline'); };
+    await assert.rejects(run('undo', runId), /Offline/);
+    repo.snapshot = snapshot;
+    await run('tick');
+    await run('apply');
+    assert.equal(repo.writes, 1, 'replayed a cancelled create');
+    assert.equal(repo.durable.pendingUndos[0].runId, runId);
+    assert.equal((await run('history')).interruptedBatches.length, 0);
+    await run('undo', runId);
+    await run('tick');
+    assert.equal(repo.records.size, 0);
+    assert.equal(repo.durable.entries[target].kind, 'held');
+    assert.equal(repo.writes, phase === 'before' ? 1 : 2);
+  });
+
   test('Release survives recovery after interruption ' + phase + ' the remote write', async t => {
     const { repo, run, preview, makeDue } = fixture(t);
     const id = await preview();
@@ -173,6 +195,11 @@ test('overlapping batches respect a shared retry deadline without stalling unrel
   };
   await run('recover');
   assert.deepEqual(attempts, [target, unrelated]);
+  const { lastRun } = await run('history');
+  assert.equal(lastRun.status, 'waiting');
+  assert.equal(lastRun.waiting, 1);
+  assert.equal(Date.parse(lastRun.retryAt), Date.now() + 60000);
+  assert.equal(lastRun.progress.created, 1);
   t.mock.timers.tick(59999);
   await run('tick');
   assert.deepEqual(attempts, [target, unrelated]);

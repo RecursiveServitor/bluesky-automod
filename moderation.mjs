@@ -32,14 +32,18 @@ function retainedMute(entry, select) {
 
 // The appview replaces the entire scope. Preserve the observed manual
 // baseline and never infer ownership from a successful read alone.
-export async function planMutes(pds, state, snapshot, wanted, { prune, release, undo, releaseList } = {}) {
+export async function planMutes(pds, state, snapshot, wanted, { prune, release, undo, releaseList, allowPartial = false } = {}) {
   const ledger = state.mutes ??= {};
   const ids = new Set(wanted.keys());
   if (prune) for (const did of Object.keys(ledger)) ids.add(did);
   if (!ids.size) return [];
   const read = [...ids].filter(did => ledger[did]?.kind !== 'held' &&
     (release || (!ledger[did]?.hold && (!snapshot.subjects.has(did) || !wanted.has(did)))));
-  const current = read.length ? await pds.muteStates(read) : new Map();
+  // A grant can change after the last mute rule was removed. Include
+  // ledger-only cleanup in this check. Reviewed one-time jobs must still
+  // fail before writing if they cannot verify all approved actions.
+  const missingGrant = read.length && allowPartial && pds.canMute && !await pds.canMute();
+  const current = read.length && !missingGrant ? await pds.muteStates(read) : new Map();
   const result = [];
   for (const did of ids) {
     const entry = ledger[did];
@@ -51,6 +55,10 @@ export async function planMutes(pds, state, snapshot, wanted, { prune, release, 
     if (entry?.kind === 'held' || (!release && entry?.hold)) { skip(entry.reason); continue; }
     if (!release && request && snapshot.subjects.has(did)) {
       add('existing', { reason: 'Already blocked' });
+      continue;
+    }
+    if (missingGrant) {
+      add('hold', { needsMuteGrant: true, reason: 'Enable muting in Settings to use mute actions.' });
       continue;
     }
     const now = current.get(did);
@@ -128,13 +136,7 @@ export async function planActions(pds, state, snapshot, desired, evidence, { pru
     if (moderation === 'block') blocks.set(did, rules);
     else mutes.set(did, { moderation, rules: [...rules], evidence: refs });
   }
-  // A block-only grant can still service ordinary rules. A one-time job,
-  // import or submission must keep its approval until it can be checked.
-  const missingGrant = !only && mutes.size && pds.canMute && !await pds.canMute();
-  const muted = missingGrant
-    ? [...mutes].map(([did, row]) => ({ did, ...row, action: 'hold', needsMuteGrant: true,
-        reason: 'Enable muting in Settings to use mute actions.' }))
-    : await planMutes(pds, state, snapshot, mutes, { prune });
+  const muted = await planMutes(pds, state, snapshot, mutes, { prune, allowPartial: !only });
   const plan = reconcile(pds, state, snapshot, blocks, prune, undefined, only ? [...blocks.keys()] : undefined)
     .filter(row => !mutes.has(row.did) || row.mode === 'release')
     .map(row => ({ ...row, evidence: evidence.get(row.did) }));

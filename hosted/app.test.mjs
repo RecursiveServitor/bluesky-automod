@@ -519,6 +519,10 @@ test('list tokens, membership, overlapping releases and request IDs are isolated
   assert.equal((await b.send('/api/lists/inspect', { body: { name: second } })).data.members.length, 0);
   assert.ok([...repo.records.values()].every(item => !JSON.stringify(item).includes(first)));
   await app.admin({ did: alice, args: ['submit', '-', first], draft: { dids: [another] } });
+  await a.send('/api/lists/remove', {
+    body: { name: first, did: single, membershipRevision: report.membershipRevision }, expected: 422,
+  });
+  assert.ok((await inspect(first)).members.some(member => member.did === single));
   await a.send('/api/lists/release', { body: { name: first, revision: report.revision }, expected: 422 });
   assert.equal(targets().length, 4);
   await a.send('/api/lists/release', { body: { name: first, revision: (await inspect(first)).revision } });
@@ -526,7 +530,8 @@ test('list tokens, membership, overlapping releases and request IDs are isolated
   await a.send('/api/rules/activate', { body: { ...policy, rules: [] } });
   await app.admin({ did: alice, args: ['apply', '--prune'] });
   assert.deepEqual(targets(), [manual, target], 'the other list still requires the rule-created record');
-  await a.send('/api/lists/remove', { body: { name: second, did: target } });
+  await a.send('/api/lists/remove', { body: { name: second, did: target,
+    membershipRevision: (await inspect(second)).membershipRevision } });
   assert.equal((await inspect(second)).members.length, 0);
   await app.admin({ did: alice, args: ['apply', '--prune'] });
   assert.deepEqual(targets(), [manual]);
@@ -641,7 +646,11 @@ test('pause waits for a write in flight, then stops the worker before the next w
   }
   await app.recover();
   assert.equal(oauth.repositories.get(alice).records.size, 1);
-  assert.equal((await a.send('/api/history')).data.interruptedBatches[0].remaining.length, 1);
+  const paused = (await a.send('/api/history')).data;
+  assert.equal(paused.interruptedBatches[0].remaining.length, 1);
+  assert.equal(paused.lastRun.status, 'stopped');
+  assert.equal(paused.lastRun.error, undefined);
+  assert.equal(paused.lastRun.progress.created, 1);
   await a.send('/api/unpause', { body: {} });
   await app.recover();
   assert.equal(oauth.repositories.get(alice).records.size, 2);

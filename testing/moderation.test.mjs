@@ -68,6 +68,52 @@ test('block-only grants still apply blocks without treating a missing mute grant
   assert.equal(settings.get(target), 7);
 });
 
+test('a missing mute grant defers ledger-only pruning and still allows reviewed blocks', async t => {
+  const { command, run, repo, settings } = setup(t);
+  await command(activate, draft('mute'));
+  await run('apply');
+  await command(activate, { rules: [rule('block', other)] });
+  repo.canMute = async () => false;
+  const read = repo.muteStates;
+  repo.muteStates = async () => assert.fail('requested private settings without a grant');
+  const review = await run('prune', 'preview');
+  assert.deepEqual(review.changes.map(row => row.did), [other]);
+  assert.equal(review.skipped[0].did, target);
+  assert.equal(review.skipped[0].needsMuteGrant, true);
+  await run('prune', 'apply', review.revision);
+  assert.deepEqual([...repo.snapshot().subjects], [other]);
+  assert.equal(settings.get(target), 7);
+  assert.equal((await run('history')).lastRun.status, 'partial');
+  const stale = await run('prune', 'preview');
+  repo.canMute = async () => true;
+  repo.muteStates = read;
+  await assert.rejects(run('prune', 'apply', stale.revision), /changed/);
+  const updated = await run('prune', 'preview');
+  await run('prune', 'apply', updated.revision);
+  assert.equal(settings.size, 0);
+});
+
+test('missing mute access permits list inspection and the block half of Undo, then resumes safely', async t => {
+  const { command, run, repo, settings } = setup(t);
+  await command(activate, { lists: [{ name: 'A' }], rules: [rule('mute', target, 'A'), rule('block', other, 'A')] });
+  await run('apply');
+  const runId = (await run('history')).lastRun.id;
+  repo.canMute = async () => false;
+  const report = await run('lists', 'inspect', 'A');
+  assert.equal(report.releasable, 1);
+  assert.equal(report.deferredMutes, 1);
+  assert.match(report.members.find(member => member.did === target).muteWarning, /Enable muting/);
+  await assert.rejects(run('undo', runId), /Enable muting/);
+  assert.equal(repo.records.size, 0);
+  assert.equal(settings.get(target), 7);
+  assert.equal(repo.durable.pendingUndos[0].runId, runId);
+  repo.canMute = async () => true;
+  await run('undo', runId);
+  assert.equal(repo.durable.pendingUndos?.length ?? 0, 0);
+  assert.equal(settings.size, 0);
+  assert.equal(repo.writes, 2);
+});
+
 test('release and undo restore manual scopes while keeping block ownership independent', async t => {
   const { command, run, settings, repo } = setup(t);
   settings.set(target, 1);

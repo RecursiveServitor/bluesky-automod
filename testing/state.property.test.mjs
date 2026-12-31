@@ -240,3 +240,25 @@ test('run summaries and details page independently across retries, releases, fil
   assert.equal(store.historyPage(second, { run }).events.length, 1);
   assert.equal(store.historyPage(owner, { group: 'runs', changes: 9999 }).changes.page, 2);
 });
+
+test('mute ownership in grouped history uses an indexed lookup on an existing database', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const run = '12345678-9abc-4def-abcd-000000000001';
+  const provenance = { run };
+  accountStore(db).importAccount(owner, '{}', {
+    entries: { [subjects[0]]: { mute: { kind: 'owned', mask: 1, baseline: 0, provenance } } },
+    history: [{ action: 'muted', did: subjects[0], provenance }],
+  });
+  db.exec('DROP INDEX state_owned_mute_run');
+  const prepare = db.prepare.bind(db);
+  let lookup;
+  t.mock.method(db, 'prepare', sql => {
+    if (sql.includes('UNION ALL SELECT 1 FROM state_entries')) lookup = sql;
+    return prepare(sql);
+  });
+  const store = accountStore(db);
+  assert.deepEqual(store.historyPage(owner, { group: 'runs' }).undoableRuns, [run]);
+  const plan = prepare('EXPLAIN QUERY PLAN ' + lookup).all(owner, run, owner, run);
+  assert.ok(plan.some(row => /SEARCH .*state_owned_mute_run/.test(row.detail)), JSON.stringify(plan));
+});

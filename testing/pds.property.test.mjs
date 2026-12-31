@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as fc from 'fast-check';
+import { inventoryCache } from '../hosted/inventory.mjs';
 import { Pds } from '../pds.mjs';
 import { check } from './property.mjs';
 
@@ -15,13 +16,73 @@ const record = (attempt, ordinal, subject) => ({
   value: { $type: collection, subject, createdAt: date },
 });
 
+test('inventory reuse requires a live matching head, account and PDS, even across clients', async () => {
+  const inventory = inventoryCache();
+  let heads = 0, pages = 0, host = origin, cid = 'v1';
+  const client = (accountDid = did) => new Pds({ ...config, accountDid }, {
+    inventory, resolveOrigin: async () => host,
+    readFetch: async url => {
+      assert.equal(url.origin, host);
+      if (url.pathname.endsWith('.getLatestCommit')) {
+        heads++;
+        if (!cid) throw new Error('Offline');
+        return Response.json({ cid });
+      }
+      pages++;
+      const page = Number(url.searchParams.get('cursor') ?? 0);
+      const records = Array.from({ length: 100 }, (_, i) => {
+        const row = record(cid, page * 100 + i, 'did:plc:user' + (page * 100 + i));
+        return { ...row, uri: row.uri.replace(did, accountDid) };
+      });
+      return Response.json({ records, cursor: page === 99 ? undefined : String(page + 1) });
+    },
+  });
+  const first = await client().snapshot();
+  assert.equal(first.records.size, 10000);
+  assert.deepEqual([heads, pages], [2, 100]);
+  first.records.clear();
+  first.subjects.clear();
+  const second = await client().snapshot();
+  assert.deepEqual([heads, pages], [3, 100]);
+  assert.equal(second.records.size, 10000);
+  assert.equal(second.subjects.size, 10000);
+  cid = null;
+  await assert.rejects(client().snapshot(), /Offline/);
+  cid = 'v2';
+  assert.equal((await client().snapshot()).commit, cid);
+  assert.equal(pages, 200);
+  host = 'https://moved.example';
+  await client().snapshot();
+  assert.equal(pages, 300);
+  const other = await client('did:plc:other').snapshot();
+  assert.match(other.records.keys().next().value, /^at:\/\/did:plc:other\//);
+  assert.equal(pages, 400);
+  inventory.drop(did);
+  await client().snapshot();
+  assert.equal(pages, 500);
+});
+
+test('inventory storage evicts least recently used accounts and bypasses oversized snapshots', () => {
+  const value = { commit: 'a', records: new Map(), subjects: new Set() };
+  const small = inventoryCache(1024, 2);
+  for (const key of ['a', 'b']) small.put(key, origin, value);
+  assert.deepEqual(small.get('a', origin, 'a'), value);
+  small.put('c', origin, value);
+  assert.equal(small.get('b', origin, 'a'), undefined);
+  assert.deepEqual(small.get('a', origin, 'a'), value);
+  small.put('a', origin, { ...value, extra: 'x'.repeat(1024) });
+  assert.equal(small.get('a', origin, 'a'), undefined);
+  assert.deepEqual(small.get('c', origin, 'a'), value);
+});
+
 test('inventory reads every page and discards every snapshot taken during a repo change', async () => {
   const accounts = fc.array(fc.constantFrom('did:plc:ava', 'did:plc:bea', 'did:plc:cam'), { maxLength: 30 });
   await check(fc.asyncProperty(accounts, fc.integer({ min: 1, max: 10 }), fc.integer({ min: 0, max: 3 }),
     async (subjects, pageSize, changing) => {
       let heads = 0;
       const lists = new Map();
-      const pds = new Pds(config, { readFetch: async (url, init) => {
+      const inventory = inventoryCache();
+      const pds = new Pds(config, { inventory, readFetch: async (url, init) => {
         assert.equal(url.origin, origin);
         assert.equal(init.method, 'GET');
         assert.equal(init.headers.authorization, undefined);
@@ -56,6 +117,7 @@ test('inventory reads every page and discards every snapshot taken during a repo
           return [uri, content];
         }));
       }
+      for (let i = 0; i < changing; i++) assert.equal(inventory.get(did, origin, 'rev-' + i), undefined);
       assert.equal(heads, Math.min(3, changing + 1) * 2);
       for (const [attempt, pages] of lists) {
         const size = subjects.length + Number(attempt < changing);

@@ -118,17 +118,19 @@ export async function inspectList(policy, name, submissions, pds, state, page) {
       status: state.entries[did]?.kind ?? (snapshot.subjects.has(did) ? 'external' : 'unblocked') });
   }
   const byDid = new Map(members.map(item => [item.did, item]));
-  for (const row of await planMutes(pds, state, snapshot, muteTargets, { release: true, releaseList: name })) {
+  for (const row of await planMutes(pds, state, snapshot, muteTargets, { release: true, releaseList: name, allowPartial: true })) {
+    const member = byDid.get(row.did);
+    if (row.action === 'hold') member.muteWarning = row.reason;
     if (row.action !== 'delete') continue;
     plan.push(row);
-    const member = byDid.get(row.did);
     member.releaseMute = true;
     if (row.after) member.remainingMute = muteName(row.after);
   }
   const revision = revisionOf(JSON.stringify(plan.map(({ did, moderation, before, after }) => moderation
     ? [did, moderation, before, after, state.mutes[did].provenance.run]
     : [did, state.entries[did].key, state.entries[did].cid])));
-  const report = { name, members, revision, releasable: plan.length, ...(unavailable.length && { unavailable }) };
+  const deferredMutes = members.filter(member => member.muteWarning).length;
+  const report = { name, members, revision, releasable: plan.length, ...(deferredMutes && { deferredMutes }), ...(unavailable.length && { unavailable }) };
   if (page !== undefined) membershipPage(report, page);
   return { snapshot, plan, report };
 }

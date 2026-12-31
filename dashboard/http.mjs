@@ -118,8 +118,10 @@ export async function api(run, method, url, body) {
           if (!Array.isArray(body.except)) throw new RequestError(400, 'Expected a list of skipped DIDs.');
           if (body.except.length) args = args.concat('except', body.except);
         }
-      } else if (['remove', 'skip', 'restore'].includes(action)) args.push(body.name, body.did);
-      else if (body.name !== undefined) args.push(body.name);
+      } else if (['remove', 'skip', 'restore'].includes(action)) {
+        args.push(body.name, body.did);
+        if (body.membershipRevision !== undefined) args.push(body.membershipRevision);
+      } else if (body.name !== undefined) args.push(body.name);
       if (!validImportArgs(args)) throw new RequestError(400, 'Invalid import request.');
       return (await run(args))[0];
     }
@@ -138,6 +140,7 @@ export async function api(run, method, url, body) {
           args.push('snapshot=' + body.snapshotId);
         }
       } else if (action !== 'inspect') args.push(action === 'remove' ? body.did : body.revision);
+      if (action === 'remove' && body.membershipRevision !== undefined) args.push(body.membershipRevision);
       if (!args.every(item => typeof item === 'string') || !validListArgs(args)) throw new RequestError(400, 'Invalid list request.');
       const result = await run(args);
       return action === 'release' ? result : result[0];

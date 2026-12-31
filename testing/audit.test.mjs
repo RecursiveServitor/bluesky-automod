@@ -303,3 +303,38 @@ test('saved membership pages share the full release revision and coverage pages 
   assert.deepEqual(coverage[0].missing, missing.slice(50));
   assert.deepEqual((await run('imports', 'verify', 'Source'))[0].missing, missing);
 });
+
+test('recreating a list invalidates its old release, membership edits and cached pages', async t => {
+  const { activate, submit, run, repo } = setup(t);
+  const readers = Array.from({ length: 26 }, (_, i) => 'did:plc:reader' + i);
+  const lists = [list('Books', 'block', readers)];
+  await activate([], lists);
+  await submit('block', 'Books');
+  await run('apply');
+  const first = await run('lists', 'inspect', 'Books', '1');
+  assert.equal(first.releasable, 27);
+  await activate([]);
+  await activate([], lists);
+  await submit('block', 'Books');
+  await assert.rejects(run('lists', 'inspect', 'Books', '2', 'snapshot=' + first.snapshotId), /Membership changed/);
+  await assert.rejects(run('lists', 'release', 'Books', first.revision), /changed/);
+  await assert.rejects(run('lists', 'remove', 'Books', target, first.membershipRevision), /Membership changed/);
+  assert.equal(repo.records.size, 27);
+  const fresh = await run('lists', 'inspect', 'Books');
+  assert.equal(fresh.releasable, 27);
+  assert.ok((await run('lists', 'remove', 'Books', target, fresh.membershipRevision)).removed);
+});
+
+test('mirror changes invalidate obsolete membership edits but an unchanged sync preserves them', async t => {
+  const { run, members } = setup(t);
+  await run('imports', 'mirror', 'disabled', uri);
+  const first = await run('lists', 'inspect', 'Source');
+  await run('imports', 'sync', 'Source');
+  assert.equal((await run('lists', 'inspect', 'Source')).membershipRevision, first.membershipRevision);
+  members.add(second);
+  await run('imports', 'sync', 'Source');
+  await assert.rejects(run('imports', 'skip', 'Source', target, first.membershipRevision), /Membership changed/);
+  const latest = await run('lists', 'inspect', 'Source');
+  await run('imports', 'skip', 'Source', target, latest.membershipRevision);
+  assert.deepEqual((await run('imports', 'exceptions', 'Source')).subjects, [target]);
+});

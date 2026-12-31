@@ -37,18 +37,19 @@ const usage = `Usage:
   ./automod [--config FILE] lists rename LIST NEW_NAME [REVISION]
   ./automod [--config FILE] lists why DID
   ./automod [--config FILE] lists release LIST [REVISION]
-  ./automod [--config FILE] lists remove LIST DID
+  ./automod [--config FILE] lists remove LIST DID [MEMBERSHIP_REVISION]
   ./automod [--config FILE] imports [discover]
   ./automod [--config FILE] imports preview [block|mute|mute-reposts|mute-quotes] all|URL...
   ./automod [--config FILE] imports inspect PREVIEW_ID [all|create|blocked|held|excluded|overlap|HANDLE_OR_DID] [PAGE]
   ./automod [--config FILE] imports snapshot|mirror [disabled] PREVIEW_ID [except DID ...]
   ./automod [--config FILE] imports snapshot|mirror [disabled] [block|mute|mute-reposts|mute-quotes] all|URL...
   ./automod [--config FILE] imports exceptions LIST [PAGE]
-  ./automod [--config FILE] imports skip|restore LIST DID
+  ./automod [--config FILE] imports skip LIST DID [MEMBERSHIP_REVISION]
+  ./automod [--config FILE] imports restore LIST DID
   ./automod [--config FILE] imports sync|verify [LIST]
   ./automod [--config FILE] imports coverage PAGE [LIST [snapshot=ID]]
   ./automod [--config FILE] imports disconnect LIST
-  ./automod [--config FILE] imports remove LIST DID
+  ./automod [--config FILE] imports remove LIST DID [MEMBERSHIP_REVISION]
   ./automod [--config FILE] profiles DID [DID ...]
   ./automod [--config FILE] rules show|active|status
   ./automod [--config FILE] rules preview FILE [rule=NAME]
@@ -187,7 +188,19 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       throw new Error('Rules have changed. Reload them before saving.');
     }
   }
+  // A list can be deleted and recreated with an identical name and policy.
+  // Pin stale dashboard actions to the original list and its saved sources.
+  function membershipRevision() {
+    const source = accounts.imports(did).find(item => item.list === input);
+    return revisionOf(JSON.stringify([did, input, accounts.listId(did, input), editRevision,
+      accounts.members(did).filter(member => member.list === input),
+      source && [source.uri, source.mode, source.subjects, source.exceptions]]));
+  }
+  function checkMembership(expected) {
+    if (expected !== membershipRevision()) throw new Error('Membership changed. Inspect the list again.');
+  }
   if (command === 'imports') {
+    if (['remove', 'skip'].includes(argument) && positionals[4]) checkMembership(positionals[4]);
     emit(await runImports({ args: positionals, active, accounts, state, save, pds, revision, editRevision, checkConfig }));
     return;
   }
@@ -269,6 +282,8 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
           if (preview.plan.length) {
             const next = preview.plan.reduce((min, row) => Math.min(min, delays.get(row.did)), Infinity);
             preview.retryAt = new Date(next).toISOString();
+            run.waiting = preview.plan.length;
+            run.retryAt = preview.retryAt;
           } else delete state.previews[input];
         } catch (error) {
           if (!signal?.aborted) scheduleRetry(preview, error);
@@ -369,6 +384,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     if (!lists.some(list => list.name === input)) throw new Error('Unknown list.');
     const detail = positionals[3];
     if (argument === 'remove') {
+      if (positionals[4]) checkMembership(positionals[4]);
       const removed = accounts.members(did).some(member => member.list === input && member.did === detail);
       if (removed) {
         withdrawApprovalEvidence(state.previews, (ref, subject) =>
@@ -383,9 +399,13 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       const snapshotId = cachedPage.slice(9);
       const report = accounts.inspection(did, 'members', snapshotId);
       if (report.name !== input) throw new Error('Choose the inspected list.');
+      checkMembership(report.membershipRevision);
       return emit({ ...membershipPage(report, detail), snapshotId });
     }
+    const stamp = membershipRevision();
     const { report, snapshot, plan } = await inspectList(active, input, submissions(), pds, state);
+    report.membershipRevision = stamp;
+    report.revision = revisionOf(JSON.stringify([stamp, report.revision]));
     if (argument === 'inspect') {
       if (detail) {
         if (report.members.length > 25) report.snapshotId = accounts.rememberInspection(did, 'members', report);
@@ -595,7 +615,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
         if (entry?.kind === 'owned' && entry.provenance?.run === argument) muteTargets.set(event.did, entry);
         else skipped.push({ action: 'skipped', did: event.did, reason: 'This run no longer owns the mute' });
       }
-      const muteRows = await planMutes(pds, state, snapshot, muteTargets, { release: true, undo: true });
+      const muteRows = await planMutes(pds, state, snapshot, muteTargets, { release: true, undo: true, allowPartial: true });
       const blocks = events.some(item => item.action === 'blocked') ||
         Object.values(state.entries).some(entry => entry.kind === 'creating' && entry.provenance?.run === argument);
       const blockRows = blocks || (!muteTargets.size && !skipped.length) ? undoPlan(argument, pds, state, snapshot, events) : [];
@@ -620,6 +640,9 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
         return row;
       });
       await applyPlan(pds, state, snapshot, plan, save, emit);
+      if (muteRows.some(row => row.needsMuteGrant)) {
+        throw new Error('Undo incomplete. Enable muting in Settings and retry Undo.');
+      }
       if (muteRows.some(row => row.hiddenMute || row.muteUnavailable)) {
         throw new Error('Undo incomplete. Retry when direct mute settings are available.');
       }
@@ -646,7 +669,10 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       ? state.mutes[row.did]?.provenance?.run
       : [state.entries[row.did]?.key, state.entries[row.did]?.cid]]);
     const review = revisionOf(JSON.stringify([did, editRevision, identity, unavailable]));
-    if (argument === 'preview') return emit({ revision: review, changes, unavailable });
+    if (argument === 'preview') {
+      const skipped = plan.filter(row => row.needsMuteGrant || row.muteUnavailable || row.hiddenMute);
+      return emit({ revision: review, changes, unavailable, ...(skipped.length && { skipped }) });
+    }
     if (review !== input) throw new Error('The proposed changes have changed. Review additions and removals again.');
     await checkConfig();
     const run = startRun('apply', activeRevision);
@@ -721,7 +747,8 @@ async function runWithStatus(state, run, save, activity, work) {
   }
   try {
     await work();
-    run.status = run.unavailable?.length || run.staleMirrors?.length || run.progress?.skipped ? 'partial' : 'complete';
+    run.status = run.waiting ? 'waiting' :
+      run.unavailable?.length || run.staleMirrors?.length || run.progress?.skipped ? 'partial' : 'complete';
   } catch (error) {
     run.status = activity?.stopped && error === activity.stopped ? 'stopped' : 'failed';
     if (run.status !== 'stopped') run.error = error.message;

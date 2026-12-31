@@ -102,7 +102,11 @@ export function reconcile(pds, state, snapshot, desired, prune, releaseDid, only
         plan.push({ action: 'existing', did, rules });
         break;
       case 'creating':
-        if (wanted && !existing) plan.push({ action: 'create', did, rules });
+        // Undo is durable before its first network read. Preserve the intent
+        // for late-write recovery, but never send it again while Undo is pending.
+        if (state.pendingUndos?.some(job => job.runId === entry.provenance?.run)) {
+          plan.push({ action: 'hold', did, reason: 'Undo pending for this run', rules });
+        } else if (wanted && !existing) plan.push({ action: 'create', did, rules });
         else plan.push({ action: 'hold', did, reason: 'A prior create may still be in flight', rules });
         break;
       case 'deleting':

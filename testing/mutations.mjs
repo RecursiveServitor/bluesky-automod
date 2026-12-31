@@ -11,6 +11,18 @@ const recovery = 'testing/recovery.test.mjs';
 const browsers = 'testing/browsers.mjs';
 const moderation = 'testing/moderation.test.mjs';
 const cases = [
+  ['pause-recovery', 'hosted/app.mjs', 'if (activity) activity.stopped', "if (activity && worker.command === 'apply') activity.stopped",
+    host, 'pause waits for a write'],
+  ['pending-undo', 'reconcile.mjs', 'if (state.pendingUndos?.some', 'if (false && state.pendingUndos?.some',
+    recovery, 'an offline Undo prevents replay before'],
+  ['inventory-host', 'hosted/inventory.mjs', ' || entry.origin !== origin', '',
+    'testing/pds.property.test.mjs', 'inventory reuse requires'],
+  ['inventory-head', 'hosted/inventory.mjs', ' || entry.commit !== commit', '',
+    'testing/pds.property.test.mjs', 'inventory reuse requires'],
+  ['prune-grant', 'moderation.mjs', 'read.length && allowPartial', 'wanted.size && allowPartial',
+    moderation, 'a missing mute grant defers'],
+  ['reviewed-list', 'commands.mjs', '[stamp, report.revision]', '[report.revision]',
+    'testing/audit.test.mjs', 'recreating a list invalidates'],
   ['prune-review', 'commands.mjs', 'if (review !== input)', 'if (false)',
     'testing/improvements.test.mjs', 'prune checks every reviewed'],
   ['list-default', 'hosted/extensions.mjs', 'body.inherit ? undefined : moderation', 'moderation',

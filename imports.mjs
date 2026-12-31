@@ -28,7 +28,10 @@ export function validImportArgs(args) {
     (inputs.length === 1 || inputs.length === 2 && validListName(inputs[1]));
   if (['sync', 'verify'].includes(action)) return !inputs.length || (inputs.length === 1 && validListName(inputs[0]));
   if (action === 'disconnect') return inputs.length === 1 && validListName(inputs[0]);
-  if (['remove', 'skip', 'restore'].includes(action)) return inputs.length === 2 && validListName(inputs[0]) && didPattern.test(inputs[1]);
+  if (['remove', 'skip', 'restore'].includes(action)) {
+    return validListName(inputs[0]) && didPattern.test(inputs[1]) &&
+      (inputs.length === 2 || (action !== 'restore' && inputs.length === 3 && /^[a-f0-9]{64}$/.test(inputs[2])));
+  }
   if (!['preview', 'snapshot', 'mirror'].includes(action)) return false;
   if (action !== 'preview' && inputs[0] === 'disabled') inputs.shift();
   if (actions.includes(inputs[0])) {

@@ -112,6 +112,8 @@ Use `./automod remote DID apply --background` to start the same check and get it
 
 The hosted dashboard subscribes to `GET /api/events` using server-sent events. The signed-in browser session selects the account. Each connection starts with the current progress snapshot, so a tab that reconnects after a run finishes immediately sees the outcome. Run boundaries are sent immediately. Rapid writes are combined into at most one progress update every 250 ms. A `refresh` flag tells the dashboard when to refresh detailed history. Hidden tabs close their streams and reconnect when visible.
 
+The hosted dashboard checks the current repository commit on every block inventory read. If the account, PDS and commit still match, it can reuse the public block records in memory. The cache holds up to 16 accounts and 32 MiB of serialized data. Disconnecting automation or revoking an invitation clears that account’s entry. Private mutes and post likes are read separately.
+
 Configure the reverse proxy to stream `text/event-stream` responses without buffering and allow idle intervals longer than the 15-second heartbeat. The server rechecks the session before each update and heartbeat. The CLI and other clients can continue requesting individual snapshots.
 
 The account must sign in once before you can manage its rules and history. The host checks connected, unpaused accounts every 15 minutes by default. It runs up to four scheduled checks and up to four batch recoveries concurrently, including overlapping timer passes. Each account keeps one writer. **Pause** lets an in-flight write finish and stops further scheduled writes for that account. Change the interval with `--interval-seconds`. Use `./automod remote uninvite DID` to withdraw access and disconnect automation. Existing blocks and history are retained.
@@ -213,6 +215,8 @@ ssh -N -L 8787:127.0.0.1:8787 your-server
 3. Open a list and choose **Inspect saved members** for the current matches, including disabled sources. In **Moderation history**, **Check membership** shows current sources alongside the original reason for a tracked block.
 
 Choose **Rename list** on a saved list to change the name immediately. This preserves rules, included lists, imports, exceptions, daemon credentials and queued work. Historical events keep the name used when the action happened. Use the new name for subsequent CLI commands.
+
+The dashboard checks saved membership again before removing a daemon or snapshot member, skipping someone or releasing actions. If the list changed, reopen **Inspect saved members**. In the CLI, pass the `membershipRevision` from `lists inspect` as the optional final argument to `lists remove`, `imports remove` or `imports skip` for the same check. Use the separate `revision` for `lists release`.
 
 Several lists can share a block or mute. Saved membership displays 25 accounts per page. The release count and confirmation cover the entire list. **Release exclusive actions** checks block and mute ownership separately. It releases actions owned by the selected list, preserves settings required by other sources, and puts the released action on hold. A mute can narrow while another source keeps part of it. An individual **Unblock and hold** or **Restore previous mute** overrides all lists. Removing a list and saving removes its assigned rules, imported members, exceptions, daemon memberships and token. Existing blocks remain until you release or prune them.
 
@@ -346,9 +350,13 @@ The host saves the approved batch in SQLite before responding. You can close the
 
 Open **Moderation history → Pending batches** to see remaining accounts and retry status. Retries reuse the run ID and frozen candidates, recheck holds, blocks and mute scopes, and skip confirmed creates even after release. Transient errors back off from 30 seconds to one hour, honoring longer server delays. Reconnect automation after an authorization failure. Other rejected requests can require a manual retry.
 
-Scheduled rule checks leave pending accounts to their approved batches. Overlapping batches respect an existing retry deadline for the same account and can still process other candidates. An explicit retry with `rules once` runs immediately.
+Scheduled rule checks leave pending accounts to their approved batches. Overlapping batches respect an existing retry deadline for the same account and can still process other candidates. The run status shows `waiting`, the remaining count and the next retry time while those accounts wait. An explicit retry with `rules once` runs immediately.
 
-Pausing stops automatic retries after any write in progress. **Discard remaining** leaves existing blocks alone. **Undo entire run** covers all attempts. Changing rules or lists expires unapproved previews. Queued and interrupted batches keep their original approvals, including after rule renames. Allowlisting an account, removing a matching source or disabling a list can narrow pending work. Skipping an imported member, removing a daemon member or syncing a mirror that dropped a member also withdraws that source’s approval. Batches keep matches backed by another source if the approved action still applies. Restoring a membership cannot add it back to an older approval. Preview alone never queues work.
+Pausing stops automatic retries after any write in progress. **Discard remaining** leaves completed blocks and mutes alone. **Undo batch** cancels the rest and reverses eligible actions across all attempts. The CLI equivalent is `./automod undo RUN_ID`. If Undo loses its connection, scheduled checks keep the cancelled create on hold. Use **Retry undo** in history once the connection returns.
+
+If mute access is missing, reviews show which mute changes are deferred. Block cleanup can proceed separately. Enable muting in Settings and review cleanup again or retry a pending Undo.
+
+**Undo entire run** in history also covers all attempts. Changing rules or lists expires unapproved previews. Queued and interrupted batches keep their original approvals, including after rule renames. Allowlisting an account, removing a matching source or disabling a list can narrow pending work. Skipping an imported member, removing a daemon member or syncing a mirror that dropped a member also withdraws that source’s approval. Batches keep matches backed by another source if the approved action still applies. Restoring a membership cannot add it back to an older approval. Preview alone never queues work.
 
 From the CLI, find the `previewId` in `./automod history page` under `interruptedBatches`. Use `./automod history page batch=PREVIEW_ID` to inspect the remaining candidates. Run `./automod rules once PREVIEW_ID` again to resume, or `./automod rules discard PREVIEW_ID` to stop.
 

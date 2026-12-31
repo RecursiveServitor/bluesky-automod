@@ -52,6 +52,8 @@ export function accountStore(db) {
     );
     CREATE INDEX IF NOT EXISTS state_owned_run ON state_entries(account, json_extract(value, '$.provenance.run'))
       WHERE json_extract(value, '$.kind') IN ('owned','creating','deleting');
+    CREATE INDEX IF NOT EXISTS state_owned_mute_run ON state_entries(account, json_extract(value, '$.mute.provenance.run'))
+      WHERE json_extract(value, '$.mute.kind') = 'owned';
     CREATE TABLE IF NOT EXISTS state_events (
       id INTEGER PRIMARY KEY, account TEXT NOT NULL REFERENCES state_accounts(did),
       subject TEXT NOT NULL, run TEXT, value TEXT NOT NULL

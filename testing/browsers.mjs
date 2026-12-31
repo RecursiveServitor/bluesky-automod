@@ -1644,3 +1644,40 @@ test('dashboard pages saved members and import coverage and shows additions in t
   await pager.getByText('26–50 of 57').waitFor();
   assert.equal(await page.locator('.coverage a[data-did]').count(), 25);
 });
+
+for (const engine of [chromium, firefox]) {
+  test(engine.name() + ' undoes a partially written batch from Pending batches', async t => {
+    const { origin, app, repo } = await host(t);
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ ignoreHTTPSErrors: true });
+    page.setDefaultTimeout(6000);
+    const admin = (args, draft) => app.admin({ did: alice, args, draft });
+    await page.goto(origin);
+    await page.fill('#account', alice);
+    await page.click('#sign-in');
+    await page.click('#connect');
+    await page.getByText('Blocks enabled', { exact: true }).waitFor();
+    const [preview] = await admin(['rules', 'preview', '-'], {
+      rules: [{ name: 'Interrupted', subjects: [target, 'did:plc:other'] }],
+    });
+    let calls = 0;
+    repo.beforeWrite = () => { if (++calls === 2) throw Error('Interrupted'); };
+    await assert.rejects(admin(['rules', 'once', preview.previewId]), /Interrupted/);
+    delete repo.beforeWrite;
+    assert.equal(repo.records.size, 1);
+    await page.reload();
+    await page.click('#history-tab');
+    await page.locator('#batch-list summary').click();
+    let question;
+    page.once('dialog', async dialog => {
+      question = dialog.message();
+      await dialog.accept();
+    });
+    await page.getByRole('button', { name: 'Undo batch', exact: true }).click();
+    await page.locator('#batches').waitFor({ state: 'hidden' });
+    assert.match(question, /Cancel remaining work/);
+    assert.equal(repo.records.size, 0);
+    assert.deepEqual((await admin(['history']))[0].interruptedBatches, []);
+  });
+}
