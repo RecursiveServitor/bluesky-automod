@@ -495,6 +495,12 @@ Only the private operator socket can change signing keys. These keys identify th
 
 An upgrade imports legacy per-account JSON once, leaves the original files in place for recovery, and preserves differing old drafts in the database as inactive data.
 
+## Performance checks
+
+Run `node testing/performance.mjs` to time submissions, scheduled checks, previews, history, saved membership and queue discovery against 10,000 synthetic accounts. Pass a different size as the first argument. The benchmark reports the median of seven warm samples. It uses in-memory SQLite, a simulated repository and twelve simulated post reads with 10 ms of latency each. It never contacts Bluesky.
+
+Automod reads up to four independent public posts or handles concurrently per operation. Multiple rules referencing the same post share one lookup per check. Pagination stays sequential within a post. Moderation writes still run one at a time with a durable checkpoint for each change.
+
 ## Tests
 
 ```bash

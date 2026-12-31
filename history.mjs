@@ -1,7 +1,8 @@
 import { didPattern, validAccount } from './pds.mjs';
 import { idPattern } from './review.mjs';
 
-const size = 25;
+export const pageSize = 25;
+const size = pageSize;
 const writes = "json_extract(value, '$.action') IN ('blocked','muted')";
 // Use the identical expression for SQLite's covering index and GROUP BY.
 export const historyGroup = 'CASE WHEN run IS NOT NULL AND ' + writes + ' THEN run ELSE id END';
@@ -49,11 +50,22 @@ export function historyReader(db) {
           FROM state_events WHERE ${where}
             AND id <= (SELECT id FROM state_events WHERE ${where} ORDER BY id DESC LIMIT 1 OFFSET ?)
           GROUP BY ${historyGroup}
-        ), page AS (
-          SELECT *, count(*) OVER () AS total FROM groups ORDER BY latest DESC LIMIT ? OFFSET ?
         )
-        SELECT value, n, blocked, total FROM page JOIN state_events ON id = latest ORDER BY latest DESC`),
+        SELECT *, count(*) OVER () AS total FROM groups ORDER BY latest DESC LIMIT ? OFFSET ?`),
     };
+  }
+  // Events are append-only. A pinned page's group boundaries never move,
+  // even when new writes land. Retain only IDs and counts, never ownership,
+  // evidence or complete event records. Recheck Undo availability each time.
+  const recent = new Map();
+  const byId = db.prepare('SELECT value FROM state_events WHERE account = ? AND id = ?');
+  function grouped(feed, args, through, offset, start) {
+    const key = JSON.stringify([args, through, start]);
+    if (recent.has(key)) return recent.get(key);
+    const groups = feed.groups.all(...args, ...args, offset, size, start);
+    if (recent.size >= 32) recent.delete(recent.keys().next().value);
+    recent.set(key, groups);
+    return groups;
   }
   const allEvents = { all: reader(false, false), account: reader(true, false) };
   const runEvents = { all: reader(false, true), account: reader(true, true) };
@@ -77,14 +89,14 @@ export function historyReader(db) {
     let changes = pageRange(through, options.changes);
     let values;
     if (options.group === 'runs') {
-      const read = start => feed.groups.all(...args, ...args, total - through, size, start);
+      const read = start => grouped(feed, args, through, total - through, start);
       let groups = read(changes.start);
       if (!groups.length && changes.start) groups = read(0);
       const range = pageRange(groups[0]?.total ?? 0, options.changes);
       if (range.start !== changes.start && range.start) groups = read(range.start);
       changes = { ...range, through };
-      values = groups.map(({ value, n, blocked }) => {
-        const event = JSON.parse(value);
+      values = groups.map(({ latest, n, blocked }) => {
+        const event = JSON.parse(byId.get(did, latest).value);
         if (event.provenance?.run && ['blocked', 'muted'].includes(event.action)) {
           event.group = { blocked, muted: n - blocked };
         }

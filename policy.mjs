@@ -1,6 +1,6 @@
 import { selection } from './actions.mjs';
 import { createHash } from 'node:crypto';
-import { readConfig, resolveAccount } from './pds.mjs';
+import { didPattern, publicReads, readConfig, resolveAccount } from './pds.mjs';
 
 export const revisionOf = text => createHash('sha256').update(text).digest('hex');
 
@@ -38,9 +38,9 @@ export async function normalizePolicy(config, draft, resolve = resolveAccount) {
   }
 
   async function normalize(values, convert) {
-    const result = new Set();
-    for (const value of inputs(values)) result.add(await convert(value));
-    return [...result];
+    const unique = [...new Set(inputs(values))];
+    if (resolve === resolveAccount && convert === account && unique.every(value => didPattern.test(value))) return unique;
+    return [...new Set(await publicReads(unique, convert))];
   }
 
   const lists = [];

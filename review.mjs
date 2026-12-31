@@ -39,12 +39,13 @@ export function editorRevision(configRevision, policy) {
   return revisionOf(JSON.stringify([configRevision, policy]));
 }
 
-export async function inspect(policy, pds, state, { prune = false, excluded = false, submissions, allowPartial = false } = {}) {
+export async function inspect(policy, pds, state, { prune = false, excluded = false, submissions, allowPartial = false, loadMatches, signal } = {}) {
   const unavailable = [];
   const evidence = await matches(policy, undefined, {
-    submissions, onUnavailable: allowPartial ? source => unavailable.push(source) : undefined,
+    submissions, signal, onUnavailable: allowPartial ? source => unavailable.push(source) : undefined,
   });
   const desired = eligibleTargets(policy, evidence);
+  if (loadMatches) Object.assign(state, loadMatches([...desired.keys()]));
   const deferred = [];
   if (unavailable.length) {
     // A missing post may contain any account. An addition can proceed if
@@ -89,6 +90,7 @@ export async function inspectList(policy, name, submissions, pds, state, page) {
   const members = [];
   const muteTargets = new Map();
   const plan = [];
+  const allowed = new Set(policy.allow);
   for (const [did, evidence] of all) {
     if (!evidence.some(ref => ref.list === name)) continue;
     const sources = evidence.filter(ref => !ref.list || active.get(ref.source).has(ref.list));
@@ -99,7 +101,7 @@ export async function inspectList(policy, name, submissions, pds, state, page) {
     const lists = [...new Set(evidence.map(ref => ref.list).filter(Boolean))];
     const entry = state.entries[did];
     const managed = entry?.provenance?.evidence?.some(ref => ref.list === name && blockSource(ref));
-    const excluded = did === policy.accountDid || policy.allow.includes(did);
+    const excluded = did === policy.accountDid || allowed.has(did);
     let release = false;
     if (managed && !sharedBlock && !uncertainBlock && !excluded) {
       const [row] = reconcile(pds, state, snapshot, new Map(), false, did);

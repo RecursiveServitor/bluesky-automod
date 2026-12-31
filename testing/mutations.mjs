@@ -10,7 +10,18 @@ const host = 'hosted/app.test.mjs';
 const recovery = 'testing/recovery.test.mjs';
 const browsers = 'testing/browsers.mjs';
 const moderation = 'testing/moderation.test.mjs';
+const perf = 'testing/performance.test.mjs';
 const cases = [
+  ['source-bound', 'pds.mjs', 'Math.min(inputs.length, 4)', 'inputs.length',
+    perf, 'public reads stop scheduling'],
+  ['scoped-submit', 'commands.mjs', 'subjects: submission?.dids', 'subjects: undefined',
+    perf, 'small submissions and rule previews'],
+  ['pending-summary', 'commands.mjs', 'if (!done.size && page.batch !== preview.id)', 'if (false)',
+    perf, 'pending summaries avoid reading'],
+  ['cached-tenant', 'history.mjs', '[args, through, start]', '[through, start]',
+    perf, 'cached history rechecks ownership'],
+  ['dirty-rollback', 'state.mjs', 'if (rows[id] !== value) dirty.add(id);', 'if (false) dirty.add(id);',
+    perf, 'selective checkpoints preserve independent scopes'],
   ['pause-recovery', 'hosted/app.mjs', 'if (activity) activity.stopped', "if (activity && worker.command === 'apply') activity.stopped",
     host, 'pause waits for a write'],
   ['pending-undo', 'reconcile.mjs', 'if (state.pendingUndos?.some', 'if (false && state.pendingUndos?.some',

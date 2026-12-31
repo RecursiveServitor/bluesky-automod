@@ -86,8 +86,10 @@ export function reconcile(pds, state, snapshot, desired, prune, releaseDid, only
     if (entry?.kind === 'held' && previous?.kind !== 'held' && entry.reason !== 'Released by the user') {
       recordEvent(state, 'held', did, entry);
     }
-    if (entry) state.entries[did] = entry;
-    else delete state.entries[did];
+    if (entry !== previous) {
+      if (entry) state.entries[did] = entry;
+      else delete state.entries[did];
+    }
 
     if ((releaseDid || cancelled) && (entry?.kind === 'owned' || entry?.kind === 'deleting')) {
       plan.push({ action: 'delete', mode: 'release', did, rules: entry.rules ?? [] });

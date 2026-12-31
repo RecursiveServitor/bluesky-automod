@@ -1,7 +1,7 @@
 import { chmodSync, closeSync, lstatSync, openSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { historyGroup, historyReader } from './history.mjs';
+import { historyGroup, historyReader, pageRange, pageSize } from './history.mjs';
 
 export function openDatabase(path) {
   try {
@@ -41,6 +41,11 @@ function metadata(state) {
 
 const previewCutoff = () => new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
 
+// The scheduler and collapsed history cards need job headers, not the
+// candidates' full evidence. Keep these expressions identical to the index.
+const jobFields = ['runId', 'startedAt', 'retryAt', 'suspended', 'failures', 'error'];
+const jobColumn = field => `json_extract(value, '$.${field}')`;
+
 export function accountStore(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS state_accounts (
@@ -68,6 +73,11 @@ export function accountStore(db) {
     );
     CREATE INDEX IF NOT EXISTS state_previews_interrupted ON state_previews(account)
       WHERE json_extract(value, '$.runId') IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS state_preview_headers ON state_previews(
+      account, json_extract(value, '$.editRevision'), id, ${jobFields.map(jobColumn).join(', ')}, json_array_length(value, '$.plan'))
+      WHERE json_extract(value, '$.runId') IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS state_previews_due ON state_previews(coalesce(json_extract(value, '$.retryAt'), ''), account)
+      WHERE json_extract(value, '$.runId') IS NOT NULL AND json_extract(value, '$.suspended') IS NULL;
     CREATE INDEX IF NOT EXISTS state_previews_identity ON state_previews(account, json_extract(value, '$.identity'))
       WHERE json_extract(value, '$.runId') IS NULL;
     CREATE INDEX IF NOT EXISTS state_previews_expiration ON state_previews(coalesce(json_extract(value, '$.at'), ''))
@@ -96,6 +106,11 @@ export function accountStore(db) {
       PRIMARY KEY (account, id)
     );
     CREATE INDEX IF NOT EXISTS state_inspections_expiration ON state_inspections(expires);
+    CREATE TABLE IF NOT EXISTS state_member_pages (
+      account TEXT NOT NULL, inspection TEXT NOT NULL, page INTEGER NOT NULL, value TEXT NOT NULL,
+      PRIMARY KEY (account, inspection, page),
+      FOREIGN KEY (account, inspection) REFERENCES state_inspections(account, id) ON DELETE CASCADE
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS state_import_reviews (
       account TEXT PRIMARY KEY NOT NULL REFERENCES state_accounts(did), value TEXT NOT NULL
     );
@@ -108,11 +123,15 @@ export function accountStore(db) {
   const names = prepare('SELECT name FROM state_lists WHERE account = ?');
   const createList = prepare('INSERT INTO state_lists (account, name, id) VALUES (?, ?, ?)');
   const deleteList = prepare('DELETE FROM state_lists WHERE account = ? AND name = ?');
-  const members = prepare('SELECT list, subject AS did, run, action FROM state_members WHERE account = ? ORDER BY rowid');
+  const memberQuery = 'SELECT list, subject AS did, run, action FROM state_members WHERE account = ?';
+  const members = prepare(memberQuery + ' ORDER BY rowid');
+  const listMembers = prepare(memberQuery + ' AND list = ? ORDER BY rowid');
+  const selectedMembers = prepare(memberQuery + ' AND list = ? AND subject IN (SELECT value FROM json_each(?))');
   const addMember = prepare(`INSERT INTO state_members (account, list, subject, run, action) VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(account,list,subject) DO UPDATE SET action=excluded.action, run=excluded.run WHERE action IS NOT excluded.action`);
   const dropMember = prepare('DELETE FROM state_members WHERE account = ? AND list = ? AND subject = ?');
   const imports = prepare('SELECT value FROM state_imports WHERE account = ? ORDER BY rowid');
+  const listImport = prepare('SELECT value FROM state_imports WHERE account = ? AND list = ?');
   const putImport = prepare(`INSERT INTO state_imports (account, list, uri, value) VALUES (?, ?, ?, ?)
     ON CONFLICT(account, list) DO UPDATE SET value = excluded.value WHERE uri = excluded.uri`);
   const review = prepare('SELECT value FROM state_import_reviews WHERE account = ?');
@@ -122,6 +141,8 @@ export function accountStore(db) {
   const expireInspections = prepare('DELETE FROM state_inspections WHERE expires <= ?');
   const lookupInspection = prepare('SELECT value FROM state_inspections WHERE account=? AND id=? AND kind=? AND expires>?');
   const addInspection = prepare('INSERT INTO state_inspections VALUES (?,?,?,?,?)');
+  const addPage = prepare('INSERT INTO state_member_pages VALUES (?,?,?,?)');
+  const getPage = prepare('SELECT value FROM state_member_pages WHERE account=? AND inspection=? AND page=?');
   const trimInspections = prepare(`DELETE FROM state_inspections WHERE rowid IN
     (SELECT rowid FROM state_inspections WHERE account=? ORDER BY rowid DESC LIMIT -1 OFFSET 8)`);
 
@@ -150,6 +171,8 @@ export function accountStore(db) {
   const updateAccount = prepare('UPDATE state_accounts SET metadata = ? WHERE did = ?');
   const entries = prepare('SELECT subject AS key, value FROM state_entries WHERE account = ? ORDER BY rowid');
   const subjectEntry = prepare('SELECT subject AS key, value FROM state_entries WHERE account = ? AND subject = ?');
+  const selectedEntries = prepare(`SELECT subject AS key, value FROM state_entries WHERE account = ?
+    AND subject IN (SELECT value FROM json_each(?))`);
   const updateEntry = prepare(`INSERT INTO state_entries (account, subject, value) VALUES (?, ?, ?)
     ON CONFLICT (account, subject) DO UPDATE SET value = excluded.value`);
   const removeEntry = prepare('DELETE FROM state_entries WHERE account = ? AND subject = ?');
@@ -168,7 +191,15 @@ export function accountStore(db) {
     AND coalesce(json_extract(value, '$.at'), '') <= ?`);
   const interrupted = prepare(`SELECT value FROM state_previews
     WHERE account = ? AND json_extract(value, '$.runId') IS NOT NULL ORDER BY rowid DESC`);
-  const pending = prepare(`SELECT DISTINCT p.account FROM state_previews p
+  const headers = prepare(`SELECT id, ${jobFields.map(field => jobColumn(field) + ' AS ' + field).join(', ')},
+    json_array_length(value, '$.plan') AS count FROM state_previews INDEXED BY state_preview_headers
+    WHERE account = ? AND json_extract(value, '$.editRevision') = ? AND json_extract(value, '$.runId') IS NOT NULL
+    ORDER BY rowid DESC`);
+  const jobCount = prepare(`SELECT count(*) AS n FROM state_previews
+    WHERE account = ? AND json_extract(value, '$.editRevision') = ? AND json_extract(value, '$.runId') IS NOT NULL`);
+  // Deduplicate after the deadline range scan. DISTINCT on account makes
+  // SQLite prefer the account index and parse every queued plan each tick.
+  const pending = prepare(`SELECT p.account FROM state_previews p
     JOIN state_accounts a ON a.did = p.account
     WHERE json_extract(p.value, '$.runId') IS NOT NULL
       AND json_extract(p.value, '$.suspended') IS NULL
@@ -196,31 +227,69 @@ export function accountStore(db) {
     });
   }
 
-  function load(did, { includeEntries = true, subject, includePreviews = false, previewId } = {}) {
-    const row = account.get(did);
-    let persisted = row?.metadata;
-    const entryRows = includeEntries ? (subject ? subjectEntry.all(did, subject) : entries.all(did)) : [];
-    const previewRows = !includePreviews ? [] : previewId
-      ? preview.all(did, previewId, previewCutoff()) : previews.all(did);
-    const index = rows => new Map(rows.map(({ key, value }) => [key, value]));
-    const entryIndex = index(entryRows);
-    const previewIndex = index(previewRows);
-    const unpack = rows => Object.fromEntries(rows.map(({ key, value }) => [key, JSON.parse(value)]));
-    const state = { ...JSON.parse(persisted ?? '{}'), account: did,
-      entries: unpack(entryRows), previews: includePreviews ? unpack(previewRows) : undefined };
-
+  function ownership(did, subjects, index) {
+    const rows = subjects === undefined ? entries.all(did) :
+      subjects.length === 1 ? subjectEntry.all(did, subjects[0]) :
+      subjects.length ? selectedEntries.all(did, JSON.stringify(subjects)) : [];
     // Blocks and mutes have independent ownership and holds, but checkpoint
     // together in the same subject row so history paging stays account-based.
-    state.mutes = {};
-    for (const [id, entry] of Object.entries(state.entries)) {
-      if (!entry.mute) continue;
-      state.mutes[id] = entry.mute;
-      if (entry.kind === 'mute') delete state.entries[id];
-      else delete entry.mute;
+    const blocks = {}, mutes = {};
+    for (const { key, value } of rows) {
+      index?.set(key, value);
+      const entry = JSON.parse(value);
+      if (entry.mute) {
+        mutes[key] = entry.mute;
+        if (entry.kind === 'mute') continue;
+        delete entry.mute;
+      }
+      blocks[key] = entry;
+    }
+    return { entries: blocks, mutes };
+  }
+
+  function load(did, { includeEntries = true, subject, subjects, includePreviews = false,
+    previewId, previewSubjects = false, trackReplacements = false } = {}) {
+    const row = account.get(did);
+    let persisted = row?.metadata;
+    const entryIndex = new Map(), previewIndex = new Map();
+    const state = { ...JSON.parse(persisted ?? '{}'), account: did, previews: undefined };
+    function loadPreviews() {
+      if (state.previews) return state.previews;
+      const rows = previewId ? preview.all(did, previewId, previewCutoff()) : previews.all(did);
+      state.previews = {};
+      for (const { key, value } of rows) {
+        previewIndex.set(key, value);
+        state.previews[key] = JSON.parse(value);
+      }
+      return state.previews;
+    }
+    if (includePreviews) loadPreviews();
+    // A reviewed job may narrow its candidate set, never expand it.
+    if (previewSubjects) subjects = state.previews[previewId]?.plan.map(row => row.did) ?? [];
+    Object.assign(state, ownership(did, !includeEntries ? [] : subject ? [subject] : subjects, entryIndex));
+
+    // Reconciliation replaces entire ownership records. Only those commands
+    // opt in. General edits (including list renames) can mutate nested fields
+    // and still compare the complete ledger against the saved rows.
+    const dirty = trackReplacements ? new Set() : undefined;
+    if (dirty) {
+      const track = {
+        set(rows, id, value) {
+          if (rows[id] !== value) dirty.add(id);
+          rows[id] = value;
+          return true;
+        },
+        deleteProperty(rows, id) {
+          if (Object.hasOwn(rows, id)) dirty.add(id);
+          return delete rows[id];
+        },
+      };
+      state.entries = new Proxy(state.entries, track);
+      state.mutes = new Proxy(state.mutes, track);
     }
 
     function changes(values, before, key, mutes) {
-      const keys = key ? [key] : new Set([...before.keys(), ...Object.keys(values ?? {}), ...Object.keys(mutes ?? {})]);
+      const keys = key ? [key] : (mutes && dirty) || new Set([...before.keys(), ...Object.keys(values ?? {}), ...Object.keys(mutes ?? {})]);
       return [...keys].map(id => {
         const value = mutes?.[id] ? { ...(values[id] ?? { kind: 'mute' }), mute: mutes[id] } : values?.[id];
         return [id, JSON.stringify(value)];
@@ -231,7 +300,7 @@ export function accountStore(db) {
     function save(changedSubject) {
       const next = changedSubject && persisted !== undefined ? persisted : metadata(state);
       const entryChanges = includeEntries ? changes(state.entries, entryIndex, changedSubject, state.mutes) : [];
-      const previewChanges = includePreviews && !changedSubject ? changes(state.previews, previewIndex) : [];
+      const previewChanges = state.previews && !changedSubject ? changes(state.previews, previewIndex) : [];
       const pending = state.history ?? [];
       transaction(db, () => {
         if (persisted === undefined) insertAccount.run(did, null, next);
@@ -270,6 +339,8 @@ export function accountStore(db) {
           updateSubmission.run(did, state.submission.key, JSON.stringify(state.submission.value));
         }
       });
+      if (changedSubject) dirty?.delete(changedSubject);
+      else dirty?.clear();
       persisted = next;
       if (!changedSubject) {
         delete state.renameList;
@@ -288,18 +359,22 @@ export function accountStore(db) {
       state.history = [];
     }
 
-    return { state, save };
+    return { state, save, loadPreviews };
   }
 
   return {
     config: did => account.get(did)?.config,
     exists: did => !!account.get(did),
     initialized: () => ids.all().map(row => row.did),
-    importAccount, load,
+    importAccount, load, ownership,
     listId: (did, name) => list.get(did, name)?.id,
     listNames: did => names.all(did).map(row => row.name),
-    members: did => members.all(did).map(({ action, ...row }) => action ? { ...row, action } : row),
-    imports: did => decode(imports.all(did)),
+    members(did, name, subjects) {
+      const rows = subjects ? selectedMembers.all(did, name, JSON.stringify(subjects)) :
+        name ? listMembers.all(did, name) : members.all(did);
+      return rows.map(({ action, ...row }) => action ? { ...row, action } : row);
+    },
+    imports: (did, name) => decode(name ? listImport.all(did, name) : imports.all(did)),
     importReview: did => JSON.parse(review.get(did)?.value ?? 'null'),
     interruptedPreviews: did => decode(interrupted.all(did)),
     preview: (did, id) => JSON.parse(preview.get(did, id, previewCutoff())?.value ?? 'null'),
@@ -312,15 +387,31 @@ export function accountStore(db) {
       const now = Date.now();
       transaction(db, () => {
         expireInspections.run(now);
-        addInspection.run(did, id, kind, now + 5 * 60_000, JSON.stringify(value));
+        const { members, ...header } = kind === 'members' ? value : {};
+        const data = members ? { ...header, memberCount: members.length } : value;
+        addInspection.run(did, id, kind, now + 5 * 60_000, JSON.stringify(data));
+        if (members) {
+          for (let i = 0; i < members.length; i += pageSize) {
+            addPage.run(did, id, 1 + i / pageSize, JSON.stringify(members.slice(i, i + pageSize)));
+          }
+        }
         trimInspections.run(did);
       });
       return id;
     },
-    inspection(did, kind, id) {
+    inspection(did, kind, id, page) {
       const row = lookupInspection.get(did, id, kind, Date.now());
       if (!row) throw new Error('This inspection expired. Open it again for fresh results.');
-      return JSON.parse(row.value);
+      const report = JSON.parse(row.value);
+      if (kind === 'members' && report.memberCount !== undefined) {
+        const range = pageRange(report.memberCount, page);
+        const part = getPage.get(did, id, range.page);
+        if (!part) throw new Error('This inspection expired. Open it again for fresh results.');
+        delete report.memberCount;
+        report.range = range;
+        report.members = JSON.parse(part.value);
+      }
+      return report;
     },
     rememberPreview(did, value) {
       return transaction(db, () => {
@@ -332,7 +423,14 @@ export function accountStore(db) {
         return value.id;
       });
     },
-    dueAccounts: () => pending.all(new Date().toISOString()).map(row => row.account),
+    dueAccounts: () => [...new Set(pending.all(new Date().toISOString()).map(row => row.account))],
+    pendingCount: (did, revision) => jobCount.get(did, revision).n,
+    pendingJobs(did, revision) {
+      return headers.all(did, revision).map(row => {
+        for (const field of jobFields) if (row[field] === null) delete row[field];
+        return row;
+      });
+    },
     historyPage: historyReader(db),
     completedSubjects: (did, run) => new Set(completed.all(did, run).map(row => row.subject)),
     history: (did, subject) => decode(subject ? subjectEvents.all(did, subject) : events.all(did)),

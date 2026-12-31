@@ -45,10 +45,10 @@ export async function extensionRequest({ store, operate, findAccount, token, bod
   };
   if (action === 'disconnect') return { revoked: store.revokeExtension(did, id) };
   if (action === 'status') {
-    const [page] = await run(['history', 'page']);
+    const [status] = await run(['rules', 'status']);
     const [connection] = await run(['connection']);
-    return { did, scope, authorized: connection.authorized, ...(connection.muteAuthorized && { muteAuthorized: true }), paused: page.paused,
-      pending: page.interruptedBatches.length, lastRun: page.lastRun };
+    return { did, scope, authorized: connection.authorized, ...(connection.muteAuthorized && { muteAuthorized: true }), paused: status.paused,
+      pending: status.pending, lastRun: status.lastRun };
   }
   if (action === 'profile' || action === 'list') {
     const subject = await resolveSubject();

@@ -132,14 +132,14 @@ export async function runCommand(args, {
         for (const result of results) emit({ action: 'mirror', ...result });
         context.staleMirrors = results.filter(result => result.error).map(({ list, error, syncedAt }) => ({ list, error, syncedAt }));
       }
-      const revision = editorRevision(revisionOf(original), policyOf(activeConfig(config, state)));
-      const jobs = recoverOnTick || positionals[0] === 'recover' ? accounts.interruptedPreviews(config.accountDid) : [];
+      const jobs = recoverOnTick || positionals[0] === 'recover'
+        ? accounts.pendingJobs(config.accountDid, editorRevision(revisionOf(original), policyOf(activeConfig(config, state)))) : [];
       for (const preview of jobs.reverse()) {
         if (signal?.aborted) break;
         if (configPath && preview.suspended === 'authorization' && process.env.BSKY_AUTOMOD_APP_PASSWORD) {
           delete preview.suspended;
         }
-        if (preview.editRevision !== revision || !due(preview)) continue;
+        if (!due(preview)) continue;
         try {
           await runAccountCommand({ ...context, automatic: true, positionals: ['rules', 'once', preview.id] });
         } catch (error) {
@@ -165,17 +165,24 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     ? Object.fromEntries(positionals.slice(2).map(arg => arg.split('='))) : undefined;
   if (page?.account) page.account = await resolveAccount(page.account);
   const revision = revisionOf(original);
+  const submission = command === 'submit'
+    ? readSubmission(JSON.parse(argument === '-' && inputText !== undefined ? inputText : await readDraft(argument)))
+    : undefined;
+  const scopedPreview = command === 'rules' && argument === 'preview' && !!positionals[3];
   const includePreviews = command === 'undo' || (command === 'lists' && ['remove', 'rename'].includes(argument)) ||
-    (command === 'submit' && !!input) ||
     (command === 'imports' && ['snapshot', 'mirror', 'sync', 'skip', 'remove'].includes(argument)) ||
     (command === 'rules' && ['queue', 'once', 'discard', 'activate'].includes(argument));
   const cachedPage = (command === 'lists' && argument === 'inspect' || command === 'imports' && argument === 'coverage') && positionals[4];
-  const includeEntries = cachedPage ? false : command === 'rules' ? ['preview', 'once'].includes(argument) :
+  const includeEntries = cachedPage || scopedPreview ? false :
+    command === 'lists' ? ['rename', 'why', 'inspect', 'release'].includes(argument) :
+    command === 'rules' ? ['preview', 'once'].includes(argument) :
     command === 'imports' ? ['verify', 'coverage', 'preview', 'snapshot', 'mirror'].includes(argument) :
     !page && !['profiles', 'pause', 'unpause'].includes(command);
-  const subject = ['history', 'keep', 'resume', 'release', 'keep-mute', 'release-mute', 'resume-mute'].includes(command) ? argument : undefined;
+  const subject = command === 'lists' && argument === 'why' ? input : ['history', 'keep', 'resume', 'release', 'keep-mute', 'release-mute', 'resume-mute'].includes(command) ? argument : undefined;
   const previewId = command === 'rules' && ['queue', 'once', 'discard'].includes(argument) ? input : undefined;
-  const { state, save } = accounts.load(did, { includeEntries, includePreviews, subject, previewId });
+  const { state, save, loadPreviews } = accounts.load(did, { includeEntries, includePreviews, subject, previewId,
+    subjects: submission?.dids, previewSubjects: command === 'rules' && argument === 'once',
+    trackReplacements: ['apply', 'tick', 'prune'].includes(command) });
   const pds = makePds(config);
   const active = activeConfig(config, state);
   const submissions = () => [...accounts.members(did), ...importedMemberships(accounts.imports(did))];
@@ -191,9 +198,9 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
   // A list can be deleted and recreated with an identical name and policy.
   // Pin stale dashboard actions to the original list and its saved sources.
   function membershipRevision() {
-    const source = accounts.imports(did).find(item => item.list === input);
+    const [source] = accounts.imports(did, input);
     return revisionOf(JSON.stringify([did, input, accounts.listId(did, input), editRevision,
-      accounts.members(did).filter(member => member.list === input),
+      accounts.members(did, input),
       source && [source.uri, source.mode, source.subjects, source.exceptions]]));
   }
   function checkMembership(expected) {
@@ -210,7 +217,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       return;
     }
     if (argument === 'status') {
-      emit({ activeRevision });
+      emit({ activeRevision, pending: accounts.pendingCount(did, editRevision), ...runStatus(state, activity) });
       return;
     }
     if (argument === 'discard') {
@@ -269,9 +276,9 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
           // same DID. Run the independent rows now and retain only the overlap.
           const delays = new Map();
           if (automatic) {
-            for (const other of accounts.interruptedPreviews(did)) {
-              if (other.id === preview.id || other.editRevision !== editRevision || !other.retryAt || due(other)) continue;
-              for (const row of remaining(other)) {
+            for (const other of accounts.pendingJobs(did, editRevision)) {
+              if (other.id === preview.id || !other.retryAt || due(other)) continue;
+              for (const row of remaining(accounts.preview(did, other.id))) {
                 delays.set(row.did, Math.max(delays.get(row.did) ?? 0, Date.parse(other.retryAt)));
               }
             }
@@ -316,7 +323,9 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     const updated = await normalizePolicy({ ...config, lists: [] },
       selected ? singleRuleDraft(draft, selected, active) : draft);
     if (argument === 'preview') {
-      const report = await inspect(updated, pds, structuredClone(state), {
+      // This command owns a detached view and only persists the approval.
+      const report = await inspect(updated, pds, state, {
+        loadMatches: selected ? subjects => accounts.ownership(did, subjects) : undefined,
         excluded: true, submissions: selected ? [] : submissions(),
       });
       // Reconciliation can also report unrelated ownership changes.
@@ -385,7 +394,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     const detail = positionals[3];
     if (argument === 'remove') {
       if (positionals[4]) checkMembership(positionals[4]);
-      const removed = accounts.members(did).some(member => member.list === input && member.did === detail);
+      const removed = accounts.members(did, input, [detail]).length > 0;
       if (removed) {
         withdrawApprovalEvidence(state.previews, (ref, subject) =>
           ref.kind === 'daemon' && ref.source === input && subject === detail);
@@ -397,10 +406,12 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     }
     if (cachedPage) {
       const snapshotId = cachedPage.slice(9);
-      const report = accounts.inspection(did, 'members', snapshotId);
+      const report = accounts.inspection(did, 'members', snapshotId, detail);
       if (report.name !== input) throw new Error('Choose the inspected list.');
       checkMembership(report.membershipRevision);
-      return emit({ ...membershipPage(report, detail), snapshotId });
+      // Older five-minute snapshots stored every member in one record.
+      if (!report.range) membershipPage(report, detail);
+      return emit({ ...report, snapshotId });
     }
     const stamp = membershipRevision();
     const { report, snapshot, plan } = await inspectList(active, input, submissions(), pds, state);
@@ -408,8 +419,11 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     report.revision = revisionOf(JSON.stringify([stamp, report.revision]));
     if (argument === 'inspect') {
       if (detail) {
-        if (report.members.length > 25) report.snapshotId = accounts.rememberInspection(did, 'members', report);
+        const members = report.members;
         membershipPage(report, detail);
+        if (report.range.pages > 1) {
+          report.snapshotId = accounts.rememberInspection(did, 'members', { ...report, members });
+        }
       }
       return emit(report);
     }
@@ -424,8 +438,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
   }
 
   if (command === 'submit') {
-    const body = JSON.parse(argument === '-' && inputText !== undefined ? inputText : await readDraft(argument));
-    const { dids, digest, key: requestKey, action: requested } = readSubmission(body);
+    const { dids, digest, key: requestKey, action: requested } = submission;
     const list = input && active.lists?.find(item => item.name === input);
     const scope = input && accounts.listId(did, input);
     if (input && (!list || !scope)) throw new SubmissionError(404, 'Unknown list.');
@@ -458,8 +471,8 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
       const snapshot = await pds.snapshot();
       // A late retry cannot restore removed members or overwrite an action
       // since changed by a newer submission to the same list.
-      const current = list && previous?.membersRegistered && new Set(accounts.members(did)
-        .filter(member => member.list === input && member.action === action).map(member => member.did));
+      const current = list && previous?.membersRegistered && new Set(accounts.members(did, input, dids)
+        .filter(member => member.action === action).map(member => member.did));
       const completed = previous ? accounts.completedSubjects(did, run.id) : new Set();
       const eligible = dids.filter(subject => !completed.has(subject) && (!current || current.has(subject)));
       const plan = await submittedPlan(active, eligible, pds, state, snapshot, submissionRule, moderation);
@@ -469,10 +482,10 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
         }
         if (!current) {
           const subjects = plan.map(row => row.did);
-          const changed = new Set(accounts.members(did).filter(member => member.list === input &&
+          const changed = new Set(accounts.members(did, input, subjects).filter(member =>
             (member.action ?? list.action ?? 'block') !== moderation).map(member => member.did));
           const replaced = new Set(subjects.filter(subject => changed.has(subject)));
-          if (replaced.size) withdrawApprovalEvidence(state.previews,
+          if (replaced.size) withdrawApprovalEvidence(loadPreviews(),
             (ref, subject) => ref.kind === 'daemon' && ref.source === input && replaced.has(subject));
           state.addMembers = { name: input, action, subjects, run: run.id };
         }
@@ -495,18 +508,19 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     };
     for (const entry of result.entries) if (entry.key) entry.uri = pds.uri(entry.key);
     if (page || !argument) {
-      result.interruptedBatches = accounts.interruptedPreviews(did)
-        .filter(preview => preview.editRevision === editRevision)
-        .map(preview => {
-          const batch = { previewId: preview.id, runId: preview.runId, startedAt: preview.startedAt,
-            retryAt: preview.retryAt, suspended: preview.suspended, failures: preview.failures, error: preview.error };
-          if (!page) return { ...batch, remaining: remaining(preview) };
-          const done = accounts.completedSubjects(did, preview.runId);
-          const pending = preview.plan.filter(row => !done.has(row.did));
-          const candidates = pageRange(pending.length, page.batch === preview.id ? page.candidates : 1);
-          return { ...batch, candidates, remaining: page.batch === preview.id
-            ? pending.slice(candidates.start, candidates.end) : undefined };
-        });
+      result.interruptedBatches = accounts.pendingJobs(did, editRevision).map(preview => {
+        const batch = { previewId: preview.id, runId: preview.runId, startedAt: preview.startedAt,
+          retryAt: preview.retryAt, suspended: preview.suspended, failures: preview.failures, error: preview.error };
+        if (!page) return { ...batch, remaining: remaining(accounts.preview(did, preview.id)) };
+        const done = accounts.completedSubjects(did, preview.runId);
+        if (!done.size && page.batch !== preview.id) return { ...batch, candidates: pageRange(preview.count) };
+        // Edits can narrow a plan after some writes. Subtract only completed
+        // DIDs that still belong to this particular approval.
+        const pending = accounts.preview(did, preview.id).plan.filter(row => !done.has(row.did));
+        const candidates = pageRange(pending.length, page.batch === preview.id ? page.candidates : 1);
+        return { ...batch, candidates, remaining: page.batch === preview.id
+          ? pending.slice(candidates.start, candidates.end) : undefined };
+      });
     }
     emit({
       ...runStatus(state, activity),
@@ -696,7 +710,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
   await runWithStatus(state, run, save, activity, async () => {
     signal?.throwIfAborted();
     const { snapshot, plan, unavailable } = await inspect(active, pds, state, {
-      prune: values.prune, submissions: submissions(), allowPartial: true,
+      signal, prune: values.prune, submissions: submissions(), allowPartial: true,
     });
     signal?.throwIfAborted();
     if (unavailable.length) {
@@ -706,7 +720,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     // Hosted recovery and policy checks run on separate clocks. Re-read the
     // approved jobs after recovery, including any delays just set by this tick.
     const reserved = new Set();
-    if (command === 'tick') {
+    if (command === 'tick' && plan.some(row => row.action === 'create')) {
       for (const job of accounts.interruptedPreviews(did)) {
         if (job.editRevision !== editRevision) continue;
         for (const row of remaining(job)) reserved.add(row.did);

@@ -119,9 +119,29 @@ export async function* pages(origin, method, query, field, fetcher, validate) {
   } while (cursor);
 }
 
-export async function matches(config, listLikes = likes, { submissions = [], includeDisabled = false, onUnavailable } = {}) {
+// Public lookups are independent. Retain input order and drain outstanding
+// reads on failure. Pages of a single source still follow its cursor in order.
+export async function publicReads(inputs, read, signal) {
+  const values = new Array(inputs.length);
+  let next = 0, failure;
+  async function worker() {
+    while (!failure && !signal?.aborted && next < inputs.length) {
+      const index = next++;
+      try {
+        values[index] = await read(inputs[index]);
+      } catch (error) {
+        if (!failure || index < failure.index) failure = { index, error };
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(inputs.length, 4) }, worker));
+  signal?.throwIfAborted();
+  if (failure) throw failure.error;
+  return values;
+}
+
+export async function matches(config, listLikes = likes, { submissions = [], includeDisabled = false, onUnavailable, signal } = {}) {
   const result = new Map();
-  const observed = new Map();
   const lists = config.lists ?? [];
   const routes = destinations(lists, includeDisabled);
 
@@ -148,18 +168,19 @@ export async function matches(config, listLikes = likes, { submissions = [], inc
     if (mode) match(did, mode === 'mirror' ? 'Bluesky mirror' : 'Bluesky snapshot', undefined, list, mode, undefined, uri);
     else match(did, 'Daemon submission', undefined, list, 'daemon', run, undefined, action);
   }
-  for (const rule of config.rules) {
-    if (rule.list && !routes.get(rule.list).size) continue;
+  const enabled = config.rules.filter(rule => !rule.list || routes.get(rule.list).size);
+  const posts = [...new Set(enabled.flatMap(rule => rule.likesOf ?? []))];
+  const observed = new Map(await publicReads(posts, async post => {
+    try {
+      return [post, { dids: await listLikes(post) }];
+    } catch (error) {
+      if (!onUnavailable) throw error;
+      return [post, { error: error.message }];
+    }
+  }, signal));
+  for (const rule of enabled) {
     for (const did of rule.subjects ?? []) match(did, rule.name, undefined, rule.list, undefined, undefined, undefined, rule.action);
     for (const post of rule.likesOf ?? []) {
-      if (!observed.has(post)) {
-        try {
-          observed.set(post, { dids: await listLikes(post) });
-        } catch (error) {
-          if (!onUnavailable) throw error;
-          observed.set(post, { error: error.message });
-        }
-      }
       const result = observed.get(post);
       if (result.dids) {
         for (const did of result.dids) match(did, rule.name, post, rule.list, undefined, undefined, undefined, rule.action);
@@ -175,8 +196,11 @@ export async function matches(config, listLikes = likes, { submissions = [], inc
 
 export function eligibleTargets(config, evidence) {
   const allowed = new Set([config.accountDid, ...config.allow]);
-  return new Map([...evidence].filter(([did]) => !allowed.has(did))
-    .map(([did, references]) => [did, new Set(references.map(item => item.rule))]));
+  const desired = new Map();
+  for (const [did, references] of evidence) {
+    if (!allowed.has(did)) desired.set(did, new Set(references.map(item => item.rule)));
+  }
+  return desired;
 }
 
 export async function targets(config, listLikes = likes) {
