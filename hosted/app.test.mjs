@@ -1423,3 +1423,49 @@ test('a slow scheduled account can be paused while another account finishes its 
   await app.admin({ did: alice, args: ['apply'] });
   assert.equal(repo.records.size, 201, 'explicit apply remains available when paused');
 });
+
+test('like scan metrics stay account-local across SSE reconnect and Stop aborts the active request', { timeout: 10000 }, async t => {
+  const { app, oauth, newBrowser } = await fixture(t);
+  const a = newBrowser(), b = newBrowser();
+  for (const [did, browser] of [[alice, a], [bob, b]]) {
+    await app.admin({ did, args: ['invite'] });
+    await signIn(browser, did);
+  }
+  await a.send(await begin(a, 'grant', alice), { expected: 303 });
+  const post = 'at://' + target + '/app.bsky.feed.post/liked';
+  await a.send('/api/rules/activate', { body: { rules: [{ name: 'Scan', likesOf: [post] }] } });
+  const pending = Promise.withResolvers();
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+    requests++;
+    if (requests === 1) return Response.json({ likes: [{ actor: { did: target } }], cursor: 'next' });
+    pending.resolve(signal);
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  });
+  const { data: { runId } } = await a.send('/api/apply/start', { body: {}, expected: 202 });
+  const signal = await pending.promise;
+  const stream = await a.events();
+  const other = await b.events();
+  try {
+    const current = (await stream.next()).lastRun;
+    assert.equal(current.id, runId);
+    assert.equal(current.metrics.phase, 'likes');
+    assert.equal(current.metrics.likes, 1);
+    assert.equal(current.metrics.postsChecked, 0);
+    assert.equal(current.metrics.readRequests, 2);
+    assert.equal((await other.next()).lastRun, undefined);
+    assert.deepEqual((await app.admin({ did: alice, args: ['progress'] }))[0].lastRun, current);
+    await a.send('/api/stop', { body: { id: runId } });
+    assert.ok(signal.aborted);
+    const stopped = (await a.send('/api/progress')).data.lastRun;
+    assert.equal(stopped.status, 'stopped');
+    assert.equal(stopped.metrics.phase, undefined);
+    assert.equal(stopped.metrics.writeRequests, 0);
+    assert.equal(stopped.unavailable, undefined);
+    assert.equal(requests, 2);
+    assert.equal(oauth.repositories.get(alice).records.size, 0);
+  } finally {
+    stream.close();
+    other.close();
+  }
+});

@@ -126,7 +126,9 @@ export async function syncMirrors(active, pds, sources, state, save, name, sched
     let added = 0;
     let removed = 0;
     try {
+      pds.scan?.signal?.throwIfAborted();
       const [next] = await read(source.uri);
+      pds.scan?.signal?.throwIfAborted();
       const old = new Set(included(source));
       Object.assign(updated, next, { syncedAt: updated.checkedAt });
       const fresh = new Set(included(updated));
@@ -136,6 +138,7 @@ export async function syncMirrors(active, pds, sources, state, save, name, sched
       if (removed) withdrawApprovalEvidence(state.previews, (ref, did) => ref.uri === source.uri && withdrawn.has(did));
       delete updated.error;
     } catch (error) {
+      pds.scan?.signal?.throwIfAborted();
       updated.error = error.message;
     }
     state.importChanges = [updated];

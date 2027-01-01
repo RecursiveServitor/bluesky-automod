@@ -43,6 +43,14 @@
         <button id="connect" type="button" class="button secondary" hidden data-command="authorization">Enable automation</button>
         <span id="schedule">Loading schedule status…</span>
         <span id="last-run" role="status"></span>
+        <button id="run-details" type="button" aria-expanded="false" aria-controls="run-metrics" hidden>Run details</button>
+        <dl id="run-metrics" hidden>
+          <div><dt>Sources</dt><dd id="metric-sources"></dd></div>
+          <div><dt>Accounts</dt><dd id="metric-accounts"></dd></div>
+          <div><dt>Bluesky requests</dt><dd id="metric-requests"></dd></div>
+          <div><dt>Block inventory</dt><dd id="metric-cache"></dd></div>
+          <div><dt>Time by phase</dt><dd id="metric-timing"></dd></div>
+        </dl>
         <span id="progress-warning" hidden>Live updates unavailable. Retrying…</span>
         <progress id="run-progress" aria-labelledby="last-run" hidden></progress>
         <span id="run-error" hidden></span>

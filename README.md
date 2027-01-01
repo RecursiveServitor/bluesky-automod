@@ -42,7 +42,7 @@ Open **Moderation history** to see which rule matched each account and [restore 
 
 The one-time button reads **Block once** for blocks or **Apply once** for a mix of blocks and mutes. The full preview counts public blocks, private mutes, holds and exclusions separately. It includes manual list members, imports and daemon submissions.
 
-On the hosted dashboard, **Run saved rules** starts a background check. You can close the tab or reload it. **Stop run** lets the current group finish (up to 200 block changes or four mute changes) and stops before the next group. It leaves the schedule on if it was already on. To stop the run and suspend scheduled work, choose **Pause**. The status bar shows when accounts are being checked, then counts confirmed changes for this attempt against the planned total. Already blocked, held and excluded accounts do not count as new blocks. Read-only operations such as browsing history and inspecting lists remain available. Concurrent writes, including saving a preview, still require exclusive access to the account.
+On the hosted dashboard, **Run saved rules** starts a background check. You can close the tab or reload it. **Stop run** cancels active lookups. If a group of writes is already in flight, it finishes that group (up to 200 block changes or four mute changes) and stops before the next one. It leaves the schedule on if it was already on. To stop the run and suspend scheduled work, choose **Pause**. The status bar shows how many posts and likes have been checked, then counts confirmed changes against the planned total. Expand **Run details** to see how many accounts matched, how many requests Automod made, and where the time went. Already blocked, held and excluded accounts do not count as new blocks. Read-only operations such as browsing history and inspecting lists remain available. Concurrent writes, including saving a preview, still require exclusive access to the account.
 
 **Enable automation** requests only block creation and deletion. Existing grants keep working. To use mutes, select **Settings → Enable muting** and approve the additional Bluesky permissions to read viewer settings and mute or unmute accounts. This grant also supports blocks. Check it with `./automod remote DID connection` (`muteAuthorized: true`). The interactive grant stays in the browser. Signing out ends the browser session. **Disconnect automation** stops scheduled writes and asks Bluesky to revoke the grant.
 
@@ -497,6 +497,14 @@ An upgrade imports legacy per-account JSON once, leaves the original files in pl
 
 ## Performance checks
 
+**Run details** and `./automod remote DID progress` show the current or most recent attempt. The hosted dashboard streams updates and restores the current phase on reconnect. Local users can run `./automod apply --progress` to print live JSON to standard error while keeping command output on standard output. The same flag works with `tick`, `recover`, `rules once`, `prune apply` and `submit`. Use `./automod rules status` for the latest saved result.
+
+- `lastRun.metrics` counts distinct posts checked, like rows read (including duplicates), candidate accounts, block records read, mute profiles read (including rechecks), and cache hits and misses. A failed post counts as checked and stays visible in the run warnings.
+- Request counts cover the data reads and moderation writes attempted by Automod. They exclude authentication, host discovery and transport retries. A group of 200 blocks counts as one write request.
+- `phaseMs` records elapsed milliseconds per completed phase, including time waiting on Bluesky. A stopped scan retains partial counts. Candidate totals are available once matching finishes.
+
+The hosted inventory cache follows confirmed writes, including partial runs. Every new check still asks the account's data server for the live repository revision. A different host, an outside change or an unconfirmed revision requires a fresh inventory.
+
 Run `node testing/performance.mjs` to time submissions, scheduled checks, previews, history, saved membership and queue discovery against 10,000 synthetic accounts. Pass a different size as the first argument. The benchmark reports the median of seven warm samples. It uses in-memory SQLite, a simulated repository and twelve simulated post reads with 10 ms of latency each. It never contacts Bluesky.
 
 Automod reads up to four independent public posts or handles concurrently per operation. Multiple rules referencing the same post share one lookup per check. Pagination stays sequential within a post.
@@ -506,6 +514,12 @@ Automod sends up to 200 consecutive block additions and removals in a single `co
 Before each request, Automod saves all intended changes in one SQLite transaction. It saves confirmed ownership and individual history entries together before reporting progress. If a response is lost or incomplete, the next check reconciles the saved keys against the repository before continuing.
 
 Private mute settings use separate AppView requests. Automod rechecks up to four accounts together, sends independent changes concurrently and waits for all results before continuing. If one fails, confirmed changes are kept and no new group starts in that attempt.
+
+### Measuring live likes
+
+`node testing/jetstream.mjs 30` samples the public [Jetstream](https://bsky.network/docs/jetstream/) likes feed for 30 seconds. Optionally pass one or more post AT URIs after the duration. Filtering by post happens locally. The script prints aggregate payload size, event counts and a daily bandwidth projection. It uses no credentials, saves no events and makes no moderation changes. The projection measures decoded JSON bytes and will vary with traffic.
+
+The hosted service keeps scheduled scans. The stream can select likes across the network, but it cannot request just the posts in your rules. Deletes omit the original post, and reconnects may replay events. A live consumer would need to coalesce changes, verify the current matches against Bluesky and periodically rescan to cover missed events.
 
 ## Tests
 

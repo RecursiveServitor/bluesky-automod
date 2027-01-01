@@ -20,7 +20,7 @@ export async function canonicalList(input) {
 export async function ownLists(pds, members = true) {
   const origin = pds.resolveOrigin ? await pds.resolveOrigin() : pds.origin;
   const repo = pds.account;
-  const records = name => pages(origin, 'com.atproto.repo.listRecords', { repo, collection: name }, 'records', pds.readFetch);
+  const records = name => pages(origin, 'com.atproto.repo.listRecords', { repo, collection: name }, 'records', pds.readFetch, undefined, pds.scan);
   for (let attempt = 0; attempt < 3; attempt++) {
     const head = await pds.head(origin);
     const lists = new Map();
@@ -63,7 +63,7 @@ async function foreignList(pds, uri) {
     }
     first = list;
   }
-  for await (const item of pages(publicApi, 'app.bsky.graph.getList', { list: uri }, 'items', pds.readFetch, check)) {
+  for await (const item of pages(publicApi, 'app.bsky.graph.getList', { list: uri }, 'items', pds.readFetch, check, pds.scan)) {
     if (!item?.uri?.startsWith('at://' + creator + '/' + collection + 'item/') || records.has(item.uri) ||
         !validSubject(item.subject?.did)) throw new Error('Invalid or repeated list item.');
     records.add(item.uri);

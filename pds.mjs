@@ -48,7 +48,7 @@ export function readConfig(config) {
 }
 
 async function xrpc(origin, method, {
-  query, body, token, proxy, empty, fetcher = globalThis.fetch, methodType = body === undefined ? 'GET' : 'POST',
+  query, body, token, proxy, empty, scan, fetcher = globalThis.fetch, methodType = body === undefined ? 'GET' : 'POST',
 } = {}) {
   const url = new URL('/xrpc/' + method, origin);
   url.search = new URLSearchParams(query);
@@ -56,18 +56,34 @@ async function xrpc(origin, method, {
   if (body !== undefined) headers['content-type'] = 'application/json';
   if (proxy) headers['atproto-proxy'] = proxy;
   if (token) headers.authorization = 'Bearer ' + token;
-  const response = await fetcher(url, {
-    method: methodType,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-    redirect: 'error',
-    signal: AbortSignal.timeout(30_000),
-  });
+  // A read can be abandoned immediately. A write must reach its durable
+  // checkpoint even if Stop was pressed while waiting for the response.
+  const read = methodType === 'GET';
+  const signal = read ? scan?.signal : undefined;
+  signal?.throwIfAborted();
+  if (scan?.metrics) scan.metrics[read ? 'readRequests' : 'writeRequests']++;
+  const timeout = AbortSignal.timeout(30_000);
+  let response;
+  try {
+    response = await fetcher(url, {
+      method: methodType,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: 'error',
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  }
+  signal?.throwIfAborted();
   if (empty && response.ok) return;
   const result = await response.json().catch(error => {
+    signal?.throwIfAborted();
     if (response.ok) throw error;
     return {};
   });
+  signal?.throwIfAborted();
   if (!response.ok) {
     const code = typeof result?.error === 'string' && /^[A-Za-z0-9_]{1,60}$/.test(result.error)
       ? ' ' + result.error
@@ -102,15 +118,20 @@ export async function resolveAccount(value) {
   return profile.did;
 }
 
-export async function* pages(origin, method, query, field, fetcher, validate) {
+export async function* pages(origin, method, query, field, fetcher, validate, scan) {
   const seen = new Set();
   let cursor;
   do {
     const params = { ...query, limit: 100 };
     if (cursor) params.cursor = cursor;
-    const result = await xrpc(origin, method, { query: params, fetcher });
+    const result = await xrpc(origin, method, { query: params, fetcher, scan });
     if (!Array.isArray(result[field])) throw new Error('Invalid response from ' + method);
     validate?.(result);
+    if (scan?.metrics) {
+      if (field === 'likes') scan.metrics.likes += result[field].length;
+      if (query.collection === blockCollection) scan.metrics.blockRecords += result[field].length;
+      scan.progress();
+    }
     yield* result[field];
     cursor = result.cursor;
     if (cursor === undefined) break;
@@ -142,7 +163,7 @@ export async function publicReads(inputs, read, signal) {
   return values;
 }
 
-export async function matches(config, listLikes = likes, { submissions = [], includeDisabled = false, onUnavailable, signal } = {}) {
+export async function matches(config, listLikes = likes, { submissions = [], includeDisabled = false, onUnavailable, scan, signal = scan?.signal } = {}) {
   const result = new Map();
   const lists = config.lists ?? [];
   const routes = destinations(lists, includeDisabled);
@@ -172,12 +193,22 @@ export async function matches(config, listLikes = likes, { submissions = [], inc
   }
   const enabled = config.rules.filter(rule => !rule.list || routes.get(rule.list).size);
   const posts = [...new Set(enabled.flatMap(rule => rule.likesOf ?? []))];
+  if (scan && posts.length) {
+    scan.metrics.posts = posts.length;
+    scan.phase('likes');
+  }
   const observed = new Map(await publicReads(posts, async post => {
     try {
-      return [post, { dids: await listLikes(post) }];
+      return [post, { dids: await listLikes(post, scan ?? { signal }) }];
     } catch (error) {
+      signal?.throwIfAborted();
       if (!onUnavailable) throw error;
       return [post, { error: error.message }];
+    } finally {
+      if (scan && !signal?.aborted) {
+        scan.metrics.postsChecked++;
+        scan.progress();
+      }
     }
   }, signal));
   for (const rule of enabled) {
@@ -219,9 +250,9 @@ export async function profiles(dids) {
     typeof profile.handle === 'string').map(profile => [profile.did, profile.handle]));
 }
 
-async function likes(uri) {
+async function likes(uri, scan) {
   const subjects = [];
-  for await (const like of pages(publicApi, 'app.bsky.feed.getLikes', { uri }, 'likes')) {
+  for await (const like of pages(publicApi, 'app.bsky.feed.getLikes', { uri }, 'likes', undefined, undefined, scan)) {
     if (typeof like.actor?.did !== 'string' || !didPattern.test(like.actor.did)) {
       throw new Error('Invalid like actor from Bluesky.');
     }
@@ -248,12 +279,14 @@ export class Pds {
 
   async head(origin = this.origin) {
     const result = await xrpc(origin, 'com.atproto.sync.getLatestCommit', {
-      query: { did: this.account }, fetcher: this.readFetch,
+      query: { did: this.account }, fetcher: this.readFetch, scan: this.scan,
     });
     return contentId(result.cid);
   }
 
   async snapshot() {
+    this.scan?.signal?.throwIfAborted();
+    this.scan?.phase('blocks');
     const origin = this.resolveOrigin ? await this.resolveOrigin() : this.origin;
     this.snapshotOrigin = origin;
     const prefix = this.uri('');
@@ -261,11 +294,12 @@ export class Pds {
       // Resolve the host and ask the PDS for its live head on every read.
       const commit = await this.head(origin);
       const cached = this.inventory?.get(this.account, origin, commit);
+      if (this.scan && this.inventory) this.scan.metrics[cached ? 'cacheHits' : 'cacheMisses']++;
       if (cached) return cached;
       const records = new Map();
       const subjects = new Set();
       const query = { repo: this.account, collection: blockCollection };
-      for await (const record of pages(origin, 'com.atproto.repo.listRecords', query, 'records', this.readFetch)) {
+      for await (const record of pages(origin, 'com.atproto.repo.listRecords', query, 'records', this.readFetch, undefined, this.scan)) {
         const { uri, value } = record;
         if (typeof uri !== 'string' || !uri.startsWith(prefix) ||
             typeof value?.subject !== 'string' || !didPattern.test(value.subject) ||
@@ -282,6 +316,32 @@ export class Pds {
       }
     }
     throw new Error('The account changed during all three inventory reads. Try again.');
+  }
+
+  // Build one private copy for the entire write sequence. The shared cache
+  // holds serialized snapshots, so readers retain their original revision.
+  inventoryUpdate(snapshot) {
+    if (!this.inventory || !this.snapshotOrigin || snapshot.records.size > 100_000) return;
+    let records, commit = snapshot.commit;
+    return {
+      confirmed: (operations, result) => {
+        records ??= new Map(snapshot.records);
+        for (const [i, { action, did, entry }] of operations.entries()) {
+          const uri = this.uri(entry.key);
+          if (action === 'delete') records.delete(uri);
+          else records.set(uri, { cid: result.cids[i],
+            value: { $type: blockCollection, subject: did, createdAt: entry.createdAt } });
+        }
+        commit = result.commit;
+      },
+      publish: () => {
+        if (!records || commit === snapshot.commit) return;
+        // A second record for a subject can survive the removal of our own.
+        const subjects = new Set();
+        for (const { value } of records.values()) subjects.add(value.subject);
+        this.inventory.put(this.account, this.snapshotOrigin, { commit, records, subjects });
+      },
+    };
   }
 
   async login(password) {
@@ -319,7 +379,7 @@ export class Pds {
     await this.login(password);
     if (!this.oauthSession) await this.refreshPasswordSession();
     return xrpc(this.snapshotOrigin ?? this.origin, 'app.bsky.' + method, {
-      ...options, proxy: 'did:web:api.bsky.app#bsky_appview',
+      ...options, scan: this.scan, proxy: 'did:web:api.bsky.app#bsky_appview',
       ...(this.oauthSession ? { fetcher: (url, init) => this.oauthSession.fetchHandler(url.href, init) }
         : { token: this.session.accessJwt }),
     });
@@ -327,10 +387,16 @@ export class Pds {
 
   async muteStates(dids) {
     const states = new Map();
+    if (this.scan && this.scan.metrics.phase !== 'writes') this.scan.phase('mutes');
     for (let i = 0; i < dids.length; i += 25) {
+      this.scan?.signal?.throwIfAborted();
       const group = dids.slice(i, i + 25);
       const { profiles } = await this.appView('actor.getProfiles', { query: group.map(did => ['actors', did]) });
       if (!Array.isArray(profiles)) throw new Error('Could not read private mute settings.');
+      if (this.scan) {
+        this.scan.metrics.muteProfiles += profiles.length;
+        this.scan.progress();
+      }
       for (const { did, viewer } of profiles) {
         if (!group.includes(did) || typeof viewer?.muted !== 'boolean') continue;
         if (!viewer.muted && (typeof viewer.mutedOnlyReposts !== 'boolean' || typeof viewer.mutedOnlyQuoteposts !== 'boolean')) {
@@ -352,13 +418,13 @@ export class Pds {
     const input = { repo: this.account, ...body };
     if (this.oauthSession) {
       return xrpc(this.snapshotOrigin, 'com.atproto.repo.' + method, {
-        body: input,
+        body: input, scan: this.scan,
         fetcher: (url, init) => this.oauthSession.fetchHandler(url.href, init),
       });
     }
     await this.refreshPasswordSession();
     return xrpc(this.origin, 'com.atproto.repo.' + method, {
-      body: input,
+      body: input, scan: this.scan,
       token: this.session.accessJwt,
     });
   }
@@ -387,8 +453,7 @@ export class Pds {
     if (!Array.isArray(result.results) || result.results.length !== writes.length) {
       throw new Error('Incomplete block batch results. Recheck the repository before continuing.');
     }
-    const next = contentId(result.commit?.cid);
-    if (next === commit) throw new Error('Block batch did not advance the repository.');
+    const next = advancedCommit(result, commit);
     const cids = writes.map((write, index) => {
       const row = result.results[index];
       if (row?.$type !== write.$type + 'Result') throw new Error('Unexpected block batch result.');
@@ -405,15 +470,21 @@ export class Pds {
       record: { $type: blockCollection, subject: did, createdAt: entry.createdAt },
     });
     if (result.uri !== this.uri(entry.key)) throw new Error('Unexpected URI for created block.');
-    return { cid: contentId(result.cid), commit: contentId(result.commit?.cid) };
+    return { cid: contentId(result.cid), commit: advancedCommit(result, commit) };
   }
 
   async remove(entry, commit) {
     const result = await this.write('deleteRecord', {
       collection: blockCollection, rkey: entry.key, swapRecord: entry.cid, swapCommit: commit,
     });
-    return contentId(result.commit?.cid);
+    return advancedCommit(result, commit);
   }
+}
+
+function advancedCommit(result, before) {
+  const next = contentId(result.commit?.cid);
+  if (next === before) throw new Error('Block change did not advance the repository.');
+  return next;
 }
 
 function contentId(cid) {

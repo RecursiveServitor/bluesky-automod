@@ -42,7 +42,7 @@ export function editorRevision(configRevision, policy) {
 export async function inspect(policy, pds, state, { prune = false, excluded = false, submissions, allowPartial = false, loadMatches, signal } = {}) {
   const unavailable = [];
   const evidence = await matches(policy, undefined, {
-    submissions, signal, onUnavailable: allowPartial ? source => unavailable.push(source) : undefined,
+    submissions, signal, scan: pds.scan, onUnavailable: allowPartial ? source => unavailable.push(source) : undefined,
   });
   const desired = eligibleTargets(policy, evidence);
   if (loadMatches) Object.assign(state, loadMatches([...desired.keys()]));
@@ -59,7 +59,10 @@ export async function inspect(policy, pds, state, { prune = false, excluded = fa
       desired.delete(did);
     }
   }
+  if (pds.scan) pds.scan.metrics.accounts = desired.size;
+  signal?.throwIfAborted();
   const snapshot = await pds.snapshot();
+  pds.scan?.phase('planning');
   const plan = (await planActions(pds, state, snapshot, desired, evidence, { prune: prune && !unavailable.length }))
     .filter(row => !(excluded && evidence.has(row.did) && !desired.has(row.did)))
     .map(row => ({ ...row, evidence: evidence.get(row.did) }));

@@ -1,3 +1,4 @@
+import { RunScan } from './scan.mjs';
 import { randomUUID } from 'node:crypto';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -23,15 +24,15 @@ const usage = `Usage:
   ./automod [--config FILE] release-mute|keep-mute|resume-mute DID
   ./automod [--config FILE] plan [--prune]
   ./automod [--config FILE] prune preview
-  ./automod [--config FILE] prune apply REVISION
-  ./automod [--config FILE] apply [--prune]
-  ./automod [--config FILE] tick|recover
+  ./automod [--config FILE] prune apply REVISION [--progress]
+  ./automod [--config FILE] apply [--prune] [--progress]
+  ./automod [--config FILE] tick|recover [--progress]
   ./automod [--config FILE] pause|unpause
   ./automod [--config FILE] history [DID]
   ./automod [--config FILE] history page [account=HANDLE_OR_DID] [tracked=N] [changes=N] [through=N] [group=runs|run=RUN_ID] [batch=PREVIEW_ID] [candidates=N]
   ./automod [--config FILE] keep|release|resume DID
   ./automod [--config FILE] undo RUN_ID
-  ./automod [--config FILE] submit FILE [LIST]
+  ./automod [--config FILE] submit FILE [LIST] [--progress]
   ./automod [--config FILE] lists
   ./automod [--config FILE] lists inspect LIST [PAGE [snapshot=ID]]
   ./automod [--config FILE] lists rename LIST NEW_NAME [REVISION]
@@ -55,7 +56,8 @@ const usage = `Usage:
   ./automod [--config FILE] rules preview FILE [rule=NAME]
   ./automod [--config FILE] rules snapshot FILE rule=NAME
   ./automod [--config FILE] rules activate FILE
-  ./automod [--config FILE] rules once|queue|discard PREVIEW_ID
+  ./automod [--config FILE] rules once PREVIEW_ID [--progress]
+  ./automod [--config FILE] rules queue|discard PREVIEW_ID
   ./automod serve [--config FILE] [--port PORT]
   ./automod host --origin HTTPS_ORIGIN [--port PORT] [--interval-seconds SECONDS]
   ./automod remote invite|uninvite DID
@@ -82,7 +84,7 @@ export async function runCommand(args, {
 } = {}) {
   const { values, positionals } = parseArgs({
     args,
-    options: { config: { type: 'string', default: 'rules.json' }, prune: { type: 'boolean' }, help: { type: 'boolean' } },
+    options: { config: { type: 'string', default: 'rules.json' }, prune: { type: 'boolean' }, progress: { type: 'boolean' }, help: { type: 'boolean' } },
     allowPositionals: true,
   });
   if (values.help || !positionals.length) {
@@ -91,6 +93,13 @@ export async function runCommand(args, {
   }
   if (!validInvocation(positionals, values.prune)) {
     throw new Error(usage.trim());
+  }
+
+  if (values.progress) {
+    if (accounts || !(positionals[0] === 'rules' && positionals[1] === 'once' ||
+        ['apply', 'tick', 'recover', 'submit'].includes(positionals[0]) ||
+        positionals[0] === 'prune' && positionals[1] === 'apply')) throw new Error(usage.trim());
+    activity = terminalProgress();
   }
 
   const configPath = accounts ? undefined : await realpath(values.config);
@@ -128,7 +137,11 @@ export async function runCommand(args, {
       });
       if (state.paused) return emit({ action: 'skipped', reason: 'Scheduled runs are paused' });
       if (mirrors.length) {
-        const results = await syncMirrors(activeConfig(config, state), makePds(config), mirrors, state, save, undefined, true);
+        const reader = makePds(config);
+        context.mirrorScan = reader.scan = new RunScan(signal, activity);
+        reader.scan.phase('mirrors');
+        const results = await syncMirrors(activeConfig(config, state), reader, mirrors, state, save, undefined, true);
+        reader.scan.phase();
         for (const result of results) emit({ action: 'mirror', ...result });
         context.staleMirrors = results.filter(result => result.error).map(({ list, error, syncedAt }) => ({ list, error, syncedAt }));
       }
@@ -154,11 +167,27 @@ export async function runCommand(args, {
   }
 }
 
+// Leave machine-readable command results on stdout untouched.
+function terminalProgress() {
+  let phase, next = 0;
+  function report(force) {
+    if (!activity.run) return;
+    const { id, status, metrics, progress } = activity.run;
+    const now = performance.now();
+    if (!force && phase === metrics.phase && now < next) return;
+    phase = metrics.phase;
+    next = now + 250;
+    console.error(JSON.stringify({ runId: id, status, metrics, progress }));
+  }
+  const activity = { progress: () => report(false), publish: () => report(true) };
+  return activity;
+}
+
 function activeConfig(config, state) {
   return state.activePolicy ? readConfig({ ...config, lists: [], ...state.activePolicy }) : config;
 }
 
-async function runAccountCommand({ values, automatic, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, activity, submissionRule, allowedActions, staleMirrors }) {
+async function runAccountCommand({ values, automatic, positionals, config, configPath, original, accounts, makePds, emit, inputText, signal, activity, submissionRule, allowedActions, staleMirrors, mirrorScan }) {
   const [command, argument, input] = positionals;
   const did = config.accountDid;
   const page = command === 'history' && argument === 'page'
@@ -184,6 +213,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     subjects: submission?.dids, previewSubjects: command === 'rules' && argument === 'once',
     trackReplacements: ['apply', 'tick', 'prune'].includes(command) });
   const pds = makePds(config);
+  pds.scan = command === 'tick' && mirrorScan ? mirrorScan : new RunScan(signal, activity);
   const active = activeConfig(config, state);
   const submissions = () => [...accounts.members(did), ...importedMemberships(accounts.imports(did))];
   const activeRevision = policyRevision(active);
@@ -260,9 +290,11 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
         emit({ queued: true, runId: run.id, previewId: input, paused: !!state.paused });
         return;
       }
-      await runWithStatus(state, run, save, activity, async () => {
+      await runWithStatus(state, run, save, activity, pds.scan, async () => {
         try {
+          pds.scan.metrics.accounts = preview.plan.length;
           const snapshot = await pds.snapshot();
+          pds.scan.phase('planning');
           const plan = await reviewedPlan(preview, pds, state, snapshot);
           for (const row of plan) {
             if (row.moderation && row.action === 'hold') {
@@ -467,8 +499,10 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     if (key) state.submission = { key, value: { digest, runId: run.id, moderation,
       ...(previous?.membersRegistered && { membersRegistered: true }) } };
     let receipt;
-    await runWithStatus(state, run, save, activity, async () => {
+    await runWithStatus(state, run, save, activity, pds.scan, async () => {
+      pds.scan.metrics.accounts = dids.length;
       const snapshot = await pds.snapshot();
+      pds.scan.phase('planning');
       // A late retry cannot restore removed members or overwrite an action
       // since changed by a newer submission to the same list.
       const current = list && previous?.membersRegistered && new Set(accounts.members(did, input, dids)
@@ -691,7 +725,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
     await checkConfig();
     const run = startRun('apply', activeRevision);
     if (unavailable.length) run.unavailable = unavailable;
-    await runWithStatus(state, run, save, activity, () =>
+    await runWithStatus(state, run, save, activity, pds.scan, () =>
       applyPlan(pds, state, snapshot, plan, save, emit, { run, signal, activity }));
     return;
   }
@@ -707,7 +741,7 @@ async function runAccountCommand({ values, automatic, positionals, config, confi
 
   const run = startRun(command, activeRevision);
   if (staleMirrors?.length) run.staleMirrors = staleMirrors;
-  await runWithStatus(state, run, save, activity, async () => {
+  await runWithStatus(state, run, save, activity, pds.scan, async () => {
     signal?.throwIfAborted();
     const { snapshot, plan, unavailable } = await inspect(active, pds, state, {
       signal, prune: values.prune, submissions: submissions(), allowPartial: true,
@@ -750,7 +784,8 @@ function startRun(kind, revision) {
   return { id: randomUUID(), startedAt: new Date().toISOString(), status: 'running', kind, revision };
 }
 
-async function runWithStatus(state, run, save, activity, work) {
+async function runWithStatus(state, run, save, activity, scan, work) {
+  run.metrics = scan.metrics;
   if (activity?.started && run.kind === 'apply') run.background = true;
   state.lastRun = run;
   await save();
@@ -764,10 +799,11 @@ async function runWithStatus(state, run, save, activity, work) {
     run.status = run.waiting ? 'waiting' :
       run.unavailable?.length || run.staleMirrors?.length || run.progress?.skipped ? 'partial' : 'complete';
   } catch (error) {
-    run.status = activity?.stopped && error === activity.stopped ? 'stopped' : 'failed';
+    run.status = scan.signal?.aborted && error === scan.signal.reason ? 'stopped' : 'failed';
     if (run.status !== 'stopped') run.error = error.message;
     throw error;
   } finally {
+    scan.phase();
     run.finishedAt = new Date().toISOString();
     try {
       await save();
@@ -816,6 +852,7 @@ async function applyPlan(pds, state, snapshot, plan, save, emit, { run, signal, 
       }
     }
   }
+  if (run) pds.scan.phase('writes');
   for (const item of plan) emit(item);
   await save();
   activity?.progress?.();

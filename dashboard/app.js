@@ -681,8 +681,42 @@ function showBatches(batches) {
   }));
 }
 
+const phaseNames = {
+  mirrors: 'Mirrors', likes: 'Likes', blocks: 'Block inventory', planning: 'Planning',
+  mutes: 'Mute settings', writes: 'Applying changes',
+};
+
+$('run-details').addEventListener('click', () => {
+  const button = $('run-details');
+  button.ariaExpanded = String(button.ariaExpanded !== 'true');
+  $('run-metrics').hidden = button.ariaExpanded !== 'true';
+});
+
+function showRunDetails(metrics) {
+  $('run-details').hidden = !metrics;
+  $('run-metrics').hidden = !metrics || $('run-details').ariaExpanded !== 'true';
+  if (!metrics) return;
+  const { posts, postsChecked, likes, accounts, muteProfiles, readRequests, writeRequests,
+    cacheHits, cacheMisses, blockRecords, phaseMs } = metrics;
+  const display = (id, value) => {
+    const field = $('metric-' + id);
+    if (field.textContent !== value) field.textContent = value;
+  };
+  display('sources', posts ? postsChecked + ' of ' + posts + ' posts · ' + likes + ' likes read' : 'No posts scanned');
+  display('accounts', (metrics.phase === 'likes' ? 'Matching…' : accounts + ' candidates') +
+    (muteProfiles ? ' · ' + muteProfiles + ' mute settings read' : ''));
+  display('requests', readRequests + ' read · ' + writeRequests + ' write');
+  display('cache', (cacheHits ? 'Reused cache' : cacheMisses ? 'Cache miss' : 'No cache lookup') +
+    (blockRecords ? ' · ' + blockRecords + ' records read' : ''));
+  const time = ms => ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(2) + ' s';
+  display('timing', Object.entries(phaseMs).map(([name, ms]) => phaseNames[name] + ' ' + time(ms))
+    .concat(metrics.phase ? [phaseNames[metrics.phase] + '…'] : []).join(' · ') || 'No timings recorded');
+}
+
 function showProgress({ paused, lastRun }) {
   latestRun = lastRun;
+  const metrics = lastRun?.metrics;
+  showRunDetails(metrics);
   $('schedule').textContent = paused ? 'Automation paused' : 'Automation unpaused';
   $('schedule').hidden = hosted && !paused;
   $('schedule').classList.toggle('paused', paused);
@@ -707,9 +741,19 @@ function showProgress({ paused, lastRun }) {
       label = name + ' · ' + (created + removed) + ' of ' + total +
         (progress.muted !== undefined ? ' changes · ' + (created - progress.muted) + ' blocked · ' + progress.muted + ' muted' +
           (removed ? ' · ' + removed + ' removed' : '') : includesRemovals ? ' changes · ' + created + ' blocked · ' + removed + ' removed' : ' blocked');
+    } else if (metrics?.phase === 'likes') {
+      bar.max = metrics.posts;
+      bar.value = metrics.postsChecked;
+      label = name + ' · ' + metrics.postsChecked + ' of ' + metrics.posts + ' posts checked · ' + metrics.likes + ' likes read';
     } else {
       bar.removeAttribute('value');
-      label = name + ' · Checking accounts…';
+      const phase = {
+        blocks: 'Checking blocks · ' + (metrics?.blockRecords ?? 0) + ' records read',
+        mutes: 'Checking mutes · ' + (metrics?.muteProfiles ?? 0) + ' profiles read',
+        planning: 'Planning changes…', mirrors: 'Refreshing mirrors…',
+      }[metrics?.phase];
+      label = name + ' · ' + (phase ?? 'Checking accounts…');
+      if (metrics?.accounts) label += ' · ' + metrics.accounts + ' candidates';
     }
   } else if (lastRun) {
     const result = { waiting: 'waiting to retry', review: 'was deferred', partial: lastRun.unavailable?.length ? 'completed with unavailable posts' : 'completed with warnings' }[lastRun.status] ?? lastRun.status;

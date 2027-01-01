@@ -15,7 +15,7 @@ import { unpack } from './archive.mjs';
 import { extensionArchive } from '../extension/build.mjs';
 import { alice, bob, target, mockOAuth } from './mock-oauth.mjs';
 
-async function host(t, { importedMembers = ['did:plc:imported'] } = {}) {
+async function host(t, { importedMembers = ['did:plc:imported'], readLikes } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'automod-browser-'));
   const store = openStore(directory);
   t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
@@ -48,7 +48,7 @@ async function host(t, { importedMembers = ['did:plc:imported'] } = {}) {
   });
   t.after(() => app.closeEvents());
   await app.admin({ did: alice, args: ['invite'] });
-  t.mock.method(globalThis, 'fetch', async url => {
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (url.pathname.endsWith('.getList')) {
       const uri = 'at://' + target + '/app.bsky.graph.list/source';
       assert.equal(url.searchParams.get('list'), uri);
@@ -58,6 +58,7 @@ async function host(t, { importedMembers = ['did:plc:imported'] } = {}) {
       ] });
     }
     if (url.pathname.endsWith('.getLikes')) {
+      if (readLikes) return readLikes(url, init);
       assert.equal(url.searchParams.get('uri'), 'at://' + target + '/app.bsky.feed.post/liked');
       return Response.json({ likes: [{ actor: { did: 'did:plc:liker' } }] });
     }
@@ -1679,5 +1680,61 @@ for (const engine of [chromium, firefox]) {
     assert.match(question, /Cancel remaining work/);
     assert.equal(repo.records.size, 0);
     assert.deepEqual((await admin(['history']))[0].interruptedBatches, []);
+  });
+}
+
+for (const engine of [chromium, firefox]) {
+  test(engine.name() + ' streams scan counts, stops a blocked read and reuses the confirmed inventory', { timeout: 35000 }, async t => {
+    let calls = 0, aborted = false;
+    const { app, origin, repo, polls } = await host(t, { readLikes: async (url, { signal }) => {
+      calls++;
+      if (calls === 2) {
+        assert.equal(url.searchParams.get('cursor'), 'page2');
+        return new Promise((_, reject) => signal.addEventListener('abort', () => {
+          aborted = true;
+          reject(signal.reason);
+        }, { once: true }));
+      }
+      return Response.json({ likes: [target, bob].map(did => ({ actor: { did } })),
+        ...(calls === 1 && { cursor: 'page2' }) });
+    } });
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width: 390, height: 800 } });
+    page.setDefaultTimeout(7500);
+    await page.goto(origin);
+    await page.fill('#account', alice);
+    await page.click('#sign-in');
+    await page.click('#connect');
+    await page.getByText('Blocks enabled', { exact: true }).waitFor();
+    await app.admin({ did: alice, args: ['rules', 'activate', '-'], draft: {
+      rules: [{ name: 'Stream', likesOf: ['at://' + target + '/app.bsky.feed.post/liked'] }],
+    } });
+    await page.reload();
+    const label = hasText => page.locator('#last-run').filter({ hasText }).waitFor();
+    await page.click('#apply');
+    await label('0 of 1 posts checked · 2 likes read');
+    await page.reload();
+    await label('0 of 1 posts checked · 2 likes read');
+    await page.click('#run-details');
+    await page.locator('#run-metrics').waitFor();
+    assert.match(await page.innerText('#metric-requests'), /2 read · 0 write/);
+    await page.click('#stop');
+    await label('Active rules stopped');
+    assert.equal(aborted, true);
+    assert.equal(calls, 2);
+    assert.equal(repo.records.size, 0);
+    await page.click('#apply');
+    await label('complete · 2 blocked');
+    assert.equal(await page.innerText('#metric-requests'), '4 read · 1 write');
+    assert.match(await page.innerText('#metric-sources'), /1 of 1 posts · 2 likes/);
+    assert.match(await page.innerText('#metric-accounts'), /2 candidates/);
+    assert.match(await page.innerText('#metric-timing'), /Block inventory/);
+    await page.click('#apply');
+    await label('complete · 0 blocked');
+    assert.equal(await page.innerText('#metric-cache'), 'Reused cache');
+    assert.equal(await page.innerText('#metric-requests'), '2 read · 0 write');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false);
+    assert.equal(polls(), 0);
   });
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as fc from 'fast-check';
+import { inventoryCache } from '../hosted/inventory.mjs';
 import { Pds } from '../pds.mjs';
 import { execute, reconcile } from '../reconcile.mjs';
 import { fixture, owner } from './fixture.mjs';
@@ -174,4 +175,70 @@ test('overlapping mute calls share a single app-password refresh', async t => {
   await Promise.all(subjects(4).map(did => client.setMute(did, 1)));
   assert.equal(refreshes, 1);
   assert.equal(writes, 4);
+});
+
+test('confirmed batches advance the cache once and preserve duplicate subjects through deletes', async () => {
+  const { client, remote, apply } = service();
+  const state = { entries: {} };
+  const ids = subjects(400);
+  const cache = inventoryCache();
+  let puts = 0;
+  client.inventory = { get: cache.get, put(...args) { puts++; cache.put(...args); } };
+  const initial = await client.snapshot();
+  await apply(state, ids);
+  assert.equal(puts, 2, 'publish only once after the initial read and two commits');
+  assert.equal(initial.records.size, 0);
+  const check = () => {
+    const cached = cache.get(owner, origin, remote.head);
+    assert.ok(cached);
+    assert.deepEqual(cached.subjects, new Set([...remote.records.values()].map(row => row.value.subject)));
+    assert.deepEqual(cached.records, new Map([...remote.records].map(([uri, { cid, value }]) => [uri, { cid, value }])));
+  };
+  check();
+  // Someone also blocked the first account by hand. Re-read on this new head.
+  const uri = client.uri('manual');
+  const manual = { ...[...remote.records.values()][0], uri, cid: 'manual' };
+  remote.records.set(uri, manual);
+  remote.head = 'outside';
+  await apply(state, []);
+  assert.equal(puts, 4);
+  assert.equal(remote.records.size, 1);
+  check();
+  assert.ok((await client.snapshot()).subjects.has(ids[0]));
+  assert.equal(puts, 4);
+});
+
+test('lost batch responses never advance the inventory past the last confirmed head', async () => {
+  const { client, remote, apply } = service();
+  const state = { entries: {} };
+  const ids = subjects(400);
+  client.inventory = inventoryCache();
+  remote.after = () => { if (remote.requests.length === 2) throw Error('Disconnected'); };
+  await assert.rejects(apply(state, ids), /Disconnected/);
+  assert.equal(client.inventory.get(owner, origin, 'head-1').records.size, 200);
+  assert.equal(client.inventory.get(owner, origin, remote.head), undefined);
+  await apply(state, ids);
+  assert.equal(client.inventory.get(owner, origin, remote.head).records.size, 400);
+  assert.equal(remote.requests.length, 2);
+});
+
+test('cached inventories agree with fresh reads across changes and ambiguous responses', async () => {
+  await check(fc.asyncProperty(fc.array(fc.tuple(fc.integer({ min: 0, max: 7 }), fc.boolean()),
+    { minLength: 2, maxLength: 12 }), async steps => {
+    const { client, remote, apply } = service();
+    const cache = inventoryCache();
+    client.inventory = cache;
+    const state = { entries: {} };
+    for (const [mask, fail] of steps) {
+      // Pairs keep every change in the multi-record path of this simulated PDS.
+      const ids = subjects(6).filter((_, i) => mask & (1 << Math.floor(i / 2)));
+      remote.after = () => { if (fail) throw Error('Lost'); };
+      try { await apply(state, ids); }
+      catch (error) { assert.equal(error.message, 'Lost'); }
+      const cached = await client.snapshot();
+      client.inventory = undefined;
+      assert.deepEqual(cached, await client.snapshot());
+      client.inventory = cache;
+    }
+  }), 50);
 });

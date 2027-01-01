@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as fc from 'fast-check';
 import { inventoryCache } from '../hosted/inventory.mjs';
+import { RunScan } from '../scan.mjs';
 import { Pds } from '../pds.mjs';
 import { check } from './property.mjs';
 
@@ -209,4 +210,53 @@ test('OAuth writes pin the inventory origin and send only account block records 
     assert.equal(await pds.remove({ key, cid: created.cid }, created.commit), commit);
     assert.deepEqual(writes, ['/xrpc/com.atproto.repo.createRecord', '/xrpc/com.atproto.repo.deleteRecord']);
   }), 120);
+});
+
+test('cancelled block inventory and mute lookups discard partial pages and preserve the stop reason', async () => {
+  for (const kind of ['blocks', 'mutes']) {
+    const controller = new AbortController();
+    const reason = new Error('Stopped');
+    const inventory = inventoryCache();
+    let pages = 0;
+    async function read(url, { signal }) {
+      if (String(url).includes('.getLatestCommit')) return Response.json({ cid: 'v1' });
+      pages++;
+      controller.abort(reason);
+      assert.equal(signal.reason, reason);
+      if (kind === 'mutes') return Response.json({ profiles: [] });
+      return Response.json({ records: [], cursor: 'next' });
+    }
+    const pds = new Pds(config, { inventory, readFetch: read, openOAuthSession: async () => ({ fetchHandler: read }) });
+    pds.scan = new RunScan(controller.signal);
+    await assert.rejects(kind === 'blocks' ? pds.snapshot() :
+      pds.muteStates(Array.from({ length: 60 }, (_, i) => did + i)), error => error === reason);
+    assert.equal(pages, 1);
+    assert.equal(inventory.get(did, origin, 'v1'), undefined);
+  }
+});
+
+test('a single record write cannot confirm an unchanged head or populate the inventory for that revision', async () => {
+  const pds = new Pds(config);
+  const entry = { key: 'key', createdAt: date, cid: 'owned' };
+  pds.write = async () => ({ commit: { cid: 'same' }, cid: 'new', uri: pds.uri(entry.key) });
+  await assert.rejects(pds.create('did:plc:a', entry, 'same'), /did not advance/);
+  await assert.rejects(pds.remove(entry, 'same'), /did not advance/);
+});
+
+test('Stop cancels read requests but leaves an in-flight conditional write connected', async () => {
+  const controller = new AbortController();
+  const entry = { key: 'test', createdAt: date };
+  const pds = new Pds(config, {
+    openOAuthSession: async () => ({ fetchHandler: async (url, init) => {
+      controller.abort(new Error('Stopped'));
+      assert.equal(init.signal.aborted, false);
+      return Response.json({ uri: pds.uri(entry.key), cid: 'record', commit: { cid: 'after' } });
+    } }),
+  });
+  pds.scan = new RunScan(controller.signal);
+  pds.snapshotOrigin = origin;
+  await pds.login();
+  assert.equal((await pds.create('did:plc:a', entry, 'before')).commit, 'after');
+  assert.equal(pds.scan.metrics.writeRequests, 1);
+  await assert.rejects(pds.snapshot(), /Stopped/);
 });

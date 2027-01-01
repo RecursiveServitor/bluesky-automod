@@ -138,6 +138,15 @@ const muteConcurrency = 4;
 const isMute = row => !!row.moderation && row.moderation !== 'block';
 
 export async function execute(pds, state, snapshot, plan, save, emit = value => console.log(JSON.stringify(value)), run, signal) {
+  const update = pds.inventoryUpdate?.(snapshot);
+  try {
+    await executeGroups(pds, state, snapshot, plan, save, emit, run, signal, update);
+  } finally {
+    update?.publish();
+  }
+}
+
+async function executeGroups(pds, state, snapshot, plan, save, emit, run, signal, update) {
   let commit = snapshot.commit;
   const writes = plan.filter(row => row.action === 'create' || row.action === 'delete');
   for (let index = 0; index < writes.length;) {
@@ -154,7 +163,7 @@ export async function execute(pds, state, snapshot, plan, save, emit = value => 
       index++;
     }
     if (mute) await writeMutes(pds, state, group, save, emit, run, signal);
-    else commit = await writeBlocks(pds, state, snapshot, group, commit, save, emit, run);
+    else commit = await writeBlocks(pds, state, snapshot, group, commit, save, emit, run, update);
   }
 }
 
@@ -189,7 +198,7 @@ async function sendBlocks(pds, operations, commit) {
   return { commit: result.commit, cids: [result.cid] };
 }
 
-async function writeBlocks(pds, state, snapshot, group, commit, save, emit, run) {
+async function writeBlocks(pds, state, snapshot, group, commit, save, emit, run, update) {
   const operations = group.map(row => prepareBlock(pds, state, snapshot, row, commit, run));
   const subjects = group.map(row => row.did);
   const checkpoint = subjects.length === 1 ? subjects[0] : subjects;
@@ -219,6 +228,7 @@ async function writeBlocks(pds, state, snapshot, group, commit, save, emit, run)
     else delete state.entries[did];
   }
   await save(checkpoint);
+  update?.confirmed(operations, result);
   for (const { action, did, mode } of group) emit({ applied: mode === 'release' ? 'release' : action, did });
   return result.commit;
 }

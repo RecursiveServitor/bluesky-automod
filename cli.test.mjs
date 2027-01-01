@@ -100,7 +100,7 @@ function installMock(applyBatch) {
       assert.equal(repo.records[uri], undefined);
       assert.deepEqual(Object.keys(body.record).sort(), ['$type', 'createdAt', 'subject']);
       repo.records[uri] = { uri, cid: 'created-cid', value: body.record };
-      repo.commit = 'after-create';
+      repo.commit += '-create';
       writeFileSync(path, JSON.stringify(repo));
       if (repo.disconnectOnCreate) throw new Error('test disconnected after remote create');
       return respond({ uri, cid: 'created-cid', commit: { cid: repo.commit } });
@@ -108,7 +108,7 @@ function installMock(applyBatch) {
     if (method === 'com.atproto.repo.deleteRecord') {
       assert.equal(body.swapRecord, repo.records[uri]?.cid);
       delete repo.records[uri];
-      repo.commit = 'after-delete';
+      repo.commit += '-delete';
       writeFileSync(path, JSON.stringify(repo));
       return respond({ commit: { cid: repo.commit } });
     }
@@ -602,4 +602,28 @@ test('standalone jobs survive process exits and disabling a list withdraws its q
   assert.deepEqual(plan(run('history'))[0].interruptedBatches, []);
   assert.deepEqual(plan(run('lists', 'why', later))[0].lists, [{ name: list, enabled: false }]);
   assert.ok(!JSON.stringify(JSON.parse(readFileSync(repositoryPath, 'utf8')).records).includes(later));
+});
+
+test('standalone progress reports phase counts separately and persists the final run metrics', t => {
+  const post = 'at://' + manual + '/app.bsky.feed.post/3jzfcijpj2z2a';
+  const { run, configure } = fixture(t, { post, likers: [automated, automated, manual, account] });
+  configure([{ name: 'A', likesOf: [post] }, { name: 'B', likesOf: [post] }]);
+  const result = run('apply', '--progress');
+  const rows = plan(result);
+  assert.deepEqual(rows.filter(row => row.applied).map(row => row.did), [automated]);
+  const reports = result.stderr.trim().split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line));
+  const last = reports.at(-1);
+  assert.equal(last.status, 'complete');
+  assert.ok(reports.some(row => row.metrics.phase === 'likes'));
+  assert.ok(reports.some(row => row.metrics.phase === 'blocks' && row.metrics.accounts === 2));
+  assert.equal(last.metrics.posts, 1);
+  assert.equal(last.metrics.postsChecked, 1);
+  assert.equal(last.metrics.likes, 4);
+  assert.equal(last.metrics.blockRecords, 1);
+  assert.equal(last.metrics.readRequests, 4);
+  assert.equal(last.metrics.writeRequests, 1);
+  assert.equal(last.metrics.phase, undefined);
+  for (const phase of ['likes', 'blocks', 'planning', 'writes']) assert.ok(last.metrics.phaseMs[phase] >= 0);
+  assert.deepEqual(plan(run('rules', 'status'))[0].lastRun.metrics, last.metrics);
+  assert.deepEqual(plan(run('history'))[0].lastRun.metrics, last.metrics);
 });

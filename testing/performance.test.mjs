@@ -204,3 +204,43 @@ test('queue scans select each due account once and ignore delayed, suspended, pa
   save();
   assert.deepEqual(store.dueAccounts(), []);
 });
+
+test('stop inside the first page of a twelve-page like scan prevents every later request', async t => {
+  const stop = new AbortController();
+  const reason = new Error('Stopped');
+  let calls = 0, unavailable = 0, firstSignal;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url.pathname, '/xrpc/app.bsky.feed.getLikes');
+    calls++;
+    if (calls === 1) {
+      firstSignal = init.signal;
+      stop.abort(reason);
+    }
+    return Response.json({ likes: [{ actor: { did: target } }], ...(calls < 12 && { cursor: String(calls) }) });
+  });
+  await assert.rejects(matches({ rules: [{ name: 'Scan', likesOf: [posts[0]] }] }, undefined,
+    { signal: stop.signal, onUnavailable: () => unavailable++ }), error => error === reason);
+  assert.equal(firstSignal.reason, reason);
+  assert.equal(unavailable, 0);
+  assert.equal(calls, 1);
+});
+
+test('stopping a scan aborts every pending source and does not start more', async t => {
+  const stop = new AbortController();
+  const reason = new Error('Stopped');
+  let calls = 0, drained = 0;
+  t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+    calls++;
+    return new Promise((_, reject) => {
+      signal.addEventListener('abort', () => {
+        drained++;
+        reject(new Error('Transport cancelled'));
+      }, { once: true });
+    });
+  });
+  const result = matches({ rules: [{ name: 'Scan', likesOf: posts }] }, undefined, { signal: stop.signal });
+  assert.equal(calls, 4);
+  stop.abort(reason);
+  await assert.rejects(result, error => error === reason);
+  assert.equal(drained, 4);
+});

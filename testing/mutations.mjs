@@ -13,6 +13,14 @@ const moderation = 'testing/moderation.test.mjs';
 const perf = 'testing/performance.test.mjs';
 const batches = 'testing/batched.property.test.mjs';
 const cases = [
+  ['cancel-likes', 'pds.mjs', 'listLikes(post, scan ?? { signal })', 'listLikes(post)',
+    perf, 'stop inside the first page'],
+  ['cache-publish', 'reconcile.mjs', 'update?.publish();', 'void update;',
+    batches, 'confirmed batches advance the cache'],
+  ['cache-unknown', 'pds.mjs', 'commit = result.commit;', 'commit = snapshot.commit;',
+    batches, 'lost batch responses never advance'],
+  ['scan-count', 'pds.mjs', 'scan.metrics.likes += result[field].length', 'scan.metrics.likes++',
+    'cli.test.mjs', 'standalone progress reports phase counts'],
   ['batch-commit', 'pds.mjs', 'swapCommit: contentId(commit)', "swapCommit: 'stale'",
     batches, '1000 blocks and unblocks'],
   ['batch-result-uri', 'pds.mjs', 'row.uri !== this.uri(write.rkey)', 'false',
@@ -31,7 +39,7 @@ const cases = [
     perf, 'cached history rechecks ownership'],
   ['dirty-rollback', 'state.mjs', 'if (rows[id] !== value) dirty.add(id);', 'if (false) dirty.add(id);',
     perf, 'selective checkpoints preserve independent scopes'],
-  ['pause-recovery', 'hosted/app.mjs', 'if (activity) activity.stopped', "if (activity && worker.command === 'apply') activity.stopped",
+  ['pause-recovery', 'hosted/app.mjs', 'worker.controller.abort(reason);', "if (worker.command === 'apply') worker.controller.abort(reason);",
     host, 'pause waits for a write'],
   ['pending-undo', 'reconcile.mjs', 'if (state.pendingUndos?.some', 'if (false && state.pendingUndos?.some',
     recovery, 'an offline Undo prevents replay before'],

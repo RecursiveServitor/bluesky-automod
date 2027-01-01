@@ -158,8 +158,6 @@ export function createHostedApp({ origin, store, oauth, findAccount = resolveAcc
     const worker = workers.get(did);
     if (!worker) return;
     const reason = new Error(worker.command === 'apply' ? 'Run stopped by operator.' : 'Automatic work stopped by operator.');
-    const activity = running.get(did);
-    if (activity) activity.stopped ??= reason;
     worker.controller.abort(reason);
     await worker.done;
   }
